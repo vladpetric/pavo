@@ -101,7 +101,8 @@ while it is mounted.
   - Ephemeral file: passthrough for both reads and writes, to its memfd, or to
     the lower file once it has been spilled. This is tmpfs speed for build
     outputs. The daemon checksums the file when its last writer closes (§10.3).
-    At integrity level `paranoid`, ephemeral writes go through `pavod` instead.
+    At integrity level `end-to-end`, ephemeral writes go through `pavod`
+    instead.
   - Clean file opened read-only: passthrough to the lower file.
   - Fully resident file opened read-only: passthrough to its memfd only at
     integrity level `persist`. At the default level `serve`, `pavod` serves
@@ -274,16 +275,17 @@ The guarantees:
 |---|---|---|---|
 | `persist` | Passthrough; checksummed at last close | Passthrough to the memfd, not verified at read time | ECC machines that want maximum speed |
 | `serve` (default) | Passthrough; checksummed at last close | Served by `pavod` and verified | Every host |
-| `paranoid` | Through `pavod`, checksummed on arrival | Served by `pavod` and verified, with FOPEN_DIRECT_IO so that re-reads cannot come from the kernel page cache unverified | Suspect hardware, or confirming a suspicion |
+| `end-to-end` | Through `pavod`, checksummed on arrival | Served by `pavod` and verified, with FOPEN_DIRECT_IO so that re-reads cannot come from the kernel page cache unverified | Suspect hardware, or confirming a suspicion |
 
 - **Clean files.** At every level, reads of clean files pass through to the
   lower file. Those pages belong to the lower filesystem, exactly as they would
   without PAVO.
 - **`serve` and the page cache.** At `serve`, a verified read also fills the
   FUSE page cache, and later hits on that cache are kernel memory.
-- **`paranoid` and mmap.** Even at `paranoid`, an mmap of a direct-I/O file
-  (FUSE_DIRECT_IO_ALLOW_MMAP) is served from the page cache, so reads through
-  that mapping are not verified.
+- **What `end-to-end` still misses.** Apart from the short window before a
+  request's CRC pass (§10.1), mmap is the one gap in the RAM tier. An mmap of a
+  direct-I/O file (FUSE_DIRECT_IO_ALLOW_MMAP) is served from the page cache, so
+  reads through that mapping are not verified.
 
 ### 10.3 When CRCs are computed and checked
 
