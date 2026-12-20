@@ -6,7 +6,9 @@ install -m 755 "$here/mount.fuse.pavo" /sbin/mount.fuse.pavo
 # The lowers and logs live on their own ext4, apart from the crash test's disks.
 img=/var/lib/pavo-xfs.img
 if ! mountpoint -q /mnt/xfsbase; then
-    [[ -f $img ]] || { truncate -s 60G "$img"; mkfs.ext4 -q -F "$img"; }
+    # ea_inode: xattr values up to 64 KiB, which xfstests expects of FUSE;
+    # PAVO takes its limits from the lower filesystem.
+    [[ -f $img ]] || { truncate -s 60G "$img"; mkfs.ext4 -q -F -O ea_inode "$img"; }
     mkdir -p /mnt/xfsbase
     mount -o loop "$img" /mnt/xfsbase
 fi

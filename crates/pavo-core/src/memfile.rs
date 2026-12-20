@@ -88,21 +88,31 @@ impl Crcs {
 }
 
 pub struct MemFile {
-    fd: OwnedFd,
+    /// Created with the first non-zero block: a file of holes (empty, or
+    /// only extended) costs no descriptor.
+    fd: Option<OwnedFd>,
     size: u64,
     crcs: Crcs,
 }
 
 impl MemFile {
     pub fn new() -> io::Result<MemFile> {
-        Ok(MemFile { fd: sys::memfd("pavo")?, size: 0, crcs: Crcs::default() })
+        Ok(MemFile { fd: None, size: 0, crcs: Crcs::default() })
+    }
+
+    fn ensure_fd(&mut self) -> io::Result<BorrowedFd<'_>> {
+        if self.fd.is_none() {
+            let fd = sys::memfd("pavo")?;
+            sys::ftruncate(fd.as_fd(), self.size)?;
+            self.fd = Some(fd);
+        }
+        Ok(self.fd.as_ref().unwrap().as_fd())
     }
 
     /// Copies the first `size` bytes of `src` in, checksumming as it goes.
     /// Blocks of zeros stay holes.
     pub fn copy_from(src: BorrowedFd, size: u64) -> io::Result<MemFile> {
         let mut m = MemFile::new()?;
-        sys::ftruncate(m.fd.as_fd(), size)?;
         m.size = size;
         let mut buf = vec![0u8; 256 * BLOCK_USIZE];
         let mut off = 0u64;
@@ -121,7 +131,7 @@ impl MemFile {
                     continue;
                 }
                 let len = ((size - block * BLOCK) as usize).min(BLOCK_USIZE);
-                sys::pwrite_all(m.fd.as_fd(), &blk[..len], block * BLOCK)?;
+                sys::pwrite_all(m.ensure_fd()?, &blk[..len], block * BLOCK)?;
                 m.crcs.set(block, Some(crc(blk)));
             }
             off += want as u64;
@@ -133,13 +143,16 @@ impl MemFile {
         self.size
     }
 
-    pub fn fd(&self) -> BorrowedFd<'_> {
-        self.fd.as_fd()
+    pub fn fd(&self) -> Option<BorrowedFd<'_>> {
+        self.fd.as_ref().map(|f| f.as_fd())
     }
 
     /// Allocated bytes, for st_blocks.
     pub fn allocated(&self) -> u64 {
-        sys::fstat(self.fd.as_fd()).map(|st| st.st_blocks as u64 * 512).unwrap_or(0)
+        match &self.fd {
+            Some(fd) => sys::fstat(fd.as_fd()).map(|st| st.st_blocks as u64 * 512).unwrap_or(0),
+            None => 0,
+        }
     }
 
     /// Reads one whole block (zeros past EOF and in holes) and verifies it.
@@ -150,7 +163,8 @@ impl MemFile {
                 Ok(())
             }
             Some(expect) => {
-                let n = sys::pread(self.fd.as_fd(), buf, block * BLOCK)?;
+                let fd = self.fd.as_ref().expect("a block with a CRC has a memfd");
+                let n = sys::pread(fd.as_fd(), buf, block * BLOCK)?;
                 buf[n..].fill(0);
                 if crc(buf) != expect {
                     return Err(Error::Corrupt(Corrupt { block }));
@@ -165,9 +179,9 @@ impl MemFile {
     fn write_block(&mut self, block: u64, buf: &[u8; BLOCK_USIZE]) -> io::Result<()> {
         let start = block * BLOCK;
         if buf.iter().all(|&b| b == 0) {
-            if self.crcs.get(block).is_some() {
+            if let (Some(_), Some(fd)) = (self.crcs.get(block), &self.fd) {
                 sys::fallocate(
-                    self.fd.as_fd(),
+                    fd.as_fd(),
                     libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
                     start,
                     BLOCK,
@@ -178,7 +192,7 @@ impl MemFile {
         }
         let len = ((self.size.saturating_sub(start)) as usize).min(BLOCK_USIZE);
         debug_assert!(buf[len..].iter().all(|&b| b == 0), "data beyond EOF");
-        sys::pwrite_all(self.fd.as_fd(), &buf[..len], start)?;
+        sys::pwrite_all(self.ensure_fd()?, &buf[..len], start)?;
         self.crcs.set(block, Some(crc(buf)));
         Ok(())
     }
@@ -211,7 +225,9 @@ impl MemFile {
         }
         let end = off.checked_add(data.len() as u64).ok_or(io::Error::from_raw_os_error(libc::EFBIG))?;
         if end > self.size {
-            sys::ftruncate(self.fd.as_fd(), end)?;
+            if let Some(fd) = &self.fd {
+                sys::ftruncate(fd.as_fd(), end)?;
+            }
             self.size = end;
         }
         let mut blk = [0u8; BLOCK_USIZE];
@@ -250,7 +266,9 @@ impl MemFile {
                 self.crcs.truncate(last);
             }
         }
-        sys::ftruncate(self.fd.as_fd(), size)?;
+        if let Some(fd) = &self.fd {
+            sys::ftruncate(fd.as_fd(), size)?;
+        }
         self.size = size;
         Ok(())
     }
@@ -311,10 +329,11 @@ impl MemFile {
     /// Test hook: flips one bit in the stored bytes, behind the CRC's back.
     #[doc(hidden)]
     pub fn flip_bit(&self, byte: u64, bit: u8) -> io::Result<()> {
+        let fd = self.fd.as_ref().ok_or(io::Error::from_raw_os_error(libc::EINVAL))?;
         let mut b = [0u8; 1];
-        sys::pread(self.fd.as_fd(), &mut b, byte)?;
+        sys::pread(fd.as_fd(), &mut b, byte)?;
         b[0] ^= 1 << bit;
-        sys::pwrite_all(self.fd.as_fd(), &b, byte)
+        sys::pwrite_all(fd.as_fd(), &b, byte)
     }
 
     #[cfg(test)]
@@ -322,7 +341,10 @@ impl MemFile {
         let mut blk = [0u8; BLOCK_USIZE];
         let blocks = self.size.div_ceil(BLOCK);
         for b in 0..blocks {
-            let n = sys::pread(self.fd.as_fd(), &mut blk, b * BLOCK).unwrap();
+            let n = match &self.fd {
+                Some(fd) => sys::pread(fd.as_fd(), &mut blk, b * BLOCK).unwrap(),
+                None => 0,
+            };
             blk[n..].fill(0);
             match self.crcs.get(b) {
                 Some(c) => assert_eq!(crc(&blk), c, "block {b}"),
