@@ -16,7 +16,7 @@ LOGFILE=${LOGFILE:-/var/log/pavo.log}
 LOG_SIZE=${LOG_SIZE:-1G}
 here=$(cd "$(dirname "$0")" && pwd)
 
-daemon_pid() { pgrep -x pavo || true; }
+daemon_pid() { pgrep -f "pavo mount --lower $LOWER " || true; }
 
 wait_exit() {
     for _ in $(seq 1 600); do
@@ -58,7 +58,7 @@ case ${1:-} in
         wait_exit
         ;;
     kill)
-        pkill -KILL -x pavo || true
+        pkill -KILL -f "pavo mount --lower $LOWER " || true
         umount -l "$MNT" 2>/dev/null || true
         wait_exit
         ;;

@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""Power-cut test for PAVO, with dm-log-writes. Runs inside the VM as root.
+
+PAVO's log and its lower ext4 share one dm-log-writes device (split with
+dm-linear), so one write log records the order of every write to both.
+The crash test's workload runs on top; after each operation a mark goes
+into the write log. Then, for many cut points N, the disk is rebuilt the
+way a power cut at N could have left it:
+
+  * every write before the last FLUSH before N (the flush made them durable),
+  * every FUA write before N,
+  * a random subset of the other writes after that flush, in 4 KiB units
+    (a volatile write cache may persist any of them, in any combination),
+
+then mounted, recovered with `pavo recover`, and compared: the state must be
+one the workload passed through, no older than the last fsync before N and
+no newer than the operation in flight at N.
+"""
+
+import argparse
+import os
+import random
+import shutil
+import struct
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import crashtest as ct  # noqa: E402
+
+WORK = "/var/lib/pavo-pcut"
+SIZE = 4 << 30
+LOG_SECTORS = (256 << 20) // 512
+MAGIC = 0x6A736677736872
+FLUSH, FUA, DISCARD, MARK = 1, 2, 4, 8
+UNIT = 4096
+REFSUB = "pcut-ref"  # apart from the crash test's reference
+
+
+def sh(*a, check=True):
+    return subprocess.run(a, check=check, capture_output=True, text=True)
+
+
+def losetup(path):
+    return sh("losetup", "--find", "--show", path).stdout.strip()
+
+
+def linear_pair(dev, prefix):
+    total = SIZE // 512
+    sh("dmsetup", "create", f"{prefix}log", "--table", f"0 {LOG_SECTORS} linear {dev} 0")
+    sh("dmsetup", "create", f"{prefix}lower", "--table", f"0 {total - LOG_SECTORS} linear {dev} {LOG_SECTORS}")
+    return f"/dev/mapper/{prefix}log", f"/dev/mapper/{prefix}lower"
+
+
+def remove_dm(*names):
+    for n in names:
+        sh("dmsetup", "remove", "--retry", n, check=False)
+
+
+def parse_log(path):
+    """Entries of a dm-log-writes log: (flags, offset, length, data_pos, mark)."""
+    with open(path, "rb") as f:
+        sup = f.read(32)
+        magic, version, nr, secsize = struct.unpack("<QQQI", sup[:28])
+        assert magic == MAGIC, "not a dm-log-writes log"
+        pos = secsize
+        entries = []
+        for _ in range(nr):
+            f.seek(pos)
+            hdr = f.read(secsize)
+            sector, nr_sectors, flags, data_len = struct.unpack("<QQQQ", hdr[:32])
+            mark = hdr[32:32 + data_len].decode() if flags & MARK else None
+            pos += secsize
+            entries.append((flags, sector * secsize, nr_sectors * secsize, pos, mark))
+            pos += nr_sectors * secsize
+    return entries
+
+
+def build_image(base, lw_path, entries, start, cut, rng, subset):
+    """Writes the image a power cut at entry `cut` could leave."""
+    img = os.path.join(WORK, "point.img")
+    sh("cp", "--sparse=always", base, img)
+    last_flush = start
+    for i in range(start, cut):
+        if entries[i][0] & FLUSH:
+            last_flush = i + 1
+    with open(lw_path, "rb") as lw, open(img, "r+b") as out:
+        for i in range(start, cut):
+            flags, off, ln, dpos, _ = entries[i]
+            if flags & MARK or ln == 0:
+                continue
+            if flags & DISCARD:
+                if i < last_flush or rng.random() < 0.5:
+                    out.seek(off)
+                    out.write(b"\0" * ln)
+                continue
+            lw.seek(dpos)
+            data = lw.read(ln)
+            if i < last_flush or flags & FUA or not subset:
+                out.seek(off)
+                out.write(data)
+                continue
+            for u in range(0, ln, UNIT):
+                if rng.random() < 0.5:
+                    out.seek(off + u)
+                    out.write(data[u:u + UNIT])
+    return img
+
+
+def check_point(img, op_done, durable, history):
+    dev = losetup(img)
+    logdev, lowerdev = linear_pair(dev, "pcr")
+    mnt = "/mnt/pc-lower"
+    os.makedirs(mnt, exist_ok=True)
+    try:
+        sh("mount", lowerdev, mnt)
+        r = sh("pavo", "recover", "--lower", mnt, "--log", logdev, check=False)
+        if r.returncode != 0:
+            return f"recover failed: {r.stderr.strip()}"
+        got = ct.manifest(os.path.join(mnt, ct.SUB))
+        ok = [k for k in range(durable, min(op_done + 1, len(history) - 1) + 1) if history[k] == got]
+        if not ok:
+            with open("/var/tmp/pcut-got.txt", "w") as f:
+                f.write(got)
+            older = [k for k, h in enumerate(history) if h == got]
+            return f"state matches no op in {durable}..{op_done + 1} (matches {older[:5]})"
+        return None
+    finally:
+        sh("umount", mnt, check=False)
+        remove_dm("pcrlog", "pcrlower")
+        sh("losetup", "-d", dev, check=False)
+
+
+def run(seed, n_ops, n_cuts):
+    rng = random.Random(seed)
+    shutil.rmtree(WORK, ignore_errors=True)
+    os.makedirs(WORK)
+    base, lw = os.path.join(WORK, "base.img"), os.path.join(WORK, "lw.img")
+    with open(base, "wb") as f:
+        f.truncate(SIZE)
+    with open(lw, "wb") as f:
+        f.truncate(16 << 30)
+    lb, llw = losetup(base), losetup(lw)
+    sh("dmsetup", "create", "pclw", "--table", f"0 {SIZE // 512} log-writes {lb} {llw}")
+    logdev, lowerdev = linear_pair("/dev/mapper/pclw", "pcw")
+    mnt, lower = "/mnt/pc-pavo", "/mnt/pc-wlower"
+    os.makedirs(mnt, exist_ok=True)
+    os.makedirs(lower, exist_ok=True)
+    # Reference, as in the crash test.
+    ref = ct.REF_MNT
+    os.makedirs(ref, exist_ok=True)
+    if not os.path.ismount(ref):
+        sh("mkfs.ext4", "-q", "-F", ct.REF_DEV)
+        sh("mount", ct.REF_DEV, ref)
+    shutil.rmtree(os.path.join(ref, REFSUB), ignore_errors=True)
+    os.makedirs(os.path.join(ref, REFSUB))
+    ct.seed(os.path.join(ref, REFSUB), rng)
+
+    sh("mkfs.ext4", "-q", "-F", lowerdev)
+    sh("mount", lowerdev, lower)
+    os.makedirs(os.path.join(lower, ct.SUB))
+    ct.seed(os.path.join(lower, ct.SUB), rng)
+    sh("pavo", "format-log", logdev, "--size", "200M")
+    sh("umount", lower)
+    sh("sync")
+    sh("dmsetup", "message", "pclw", "0", "mark", "start")
+    sh("mount", lowerdev, lower)
+    with open("/var/log/pavo-pcut.log", "ab") as logf:
+        subprocess.Popen(["pavo", "mount", "--lower", lower, "--log", logdev, mnt],
+                         stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, start_new_session=True)
+    for _ in range(400):
+        if os.path.ismount(mnt):
+            break
+        time.sleep(0.025)
+    history = [ct.manifest(os.path.join(ref, REFSUB))]
+    durable_after = [0]  # durable_after[i]: last fsync index once op i is done
+    wl = ct.Workload(rng)
+    for i in range(n_ops):
+        op = wl.op()
+        rm = ct.run_op(os.path.join(mnt, ct.SUB), op)
+        rr = ct.run_op(os.path.join(ref, REFSUB), op)
+        if rm != rr:
+            print(f"FAIL: op {i} {op}: mount {rm}, reference {rr}")
+            return 1
+        history.append(ct.manifest(os.path.join(ref, REFSUB)))
+        durable_after.append(len(history) - 1 if op[0] in ("fsync", "syncfs") and rm == "ok" else durable_after[-1])
+        sh("dmsetup", "message", "pclw", "0", "mark", f"op{i + 1}")
+    sh("umount", mnt)
+    for _ in range(600):
+        if subprocess.run(["pgrep", "-f", f"pavo mount --lower {lower} "], capture_output=True).returncode:
+            break
+        time.sleep(0.05)
+    sh("umount", lower)
+    remove_dm("pcwlog", "pcwlower", "pclw")
+    sh("losetup", "-d", lb)
+    sh("losetup", "-d", llw)
+
+    entries = parse_log(lw)
+    start = next(i for i, e in enumerate(entries) if e[4] == "start") + 1
+    # The state at the start mark is the base for every point.
+    start_img = os.path.join(WORK, "start.img")
+    with open(start_img, "wb") as f:
+        f.truncate(SIZE)
+    with open(lw, "rb") as src, open(start_img, "r+b") as out:
+        for flags, off, ln, dpos, _ in entries[:start]:
+            if flags & MARK or ln == 0:
+                continue
+            if flags & DISCARD:
+                out.seek(off)
+                out.write(b"\0" * ln)
+            else:
+                src.seek(dpos)
+                out.seek(off)
+                out.write(src.read(ln))
+    # Ops completed before each entry.
+    done_before = []
+    done = 0
+    for e in entries:
+        done_before.append(done)
+        if e[4] and e[4].startswith("op"):
+            done = int(e[4][2:])
+    flush_points = [i + 1 for i, e in enumerate(entries) if i >= start and e[0] & (FLUSH | FUA)]
+    cuts = sorted(set(rng.sample(flush_points, min(len(flush_points), n_cuts // 2)) +
+                      [rng.randrange(start, len(entries) + 1) for _ in range(n_cuts // 2)]))
+    print(f"pcut seed {seed}: {len(entries) - start} logged writes, {len(cuts)} cut points")
+    for n, cut in enumerate(cuts):
+        op_done = done_before[cut] if cut < len(entries) else done
+        durable = durable_after[op_done]
+        for subset in (False, True):
+            img = build_image(start_img, lw, entries, start, cut, random.Random(seed * 7919 + cut), subset)
+            err = check_point(img, op_done, durable, history)
+            if err:
+                print(f"FAIL (seed {seed}) cut {cut} (ops done {op_done}, durable {durable}, subset {subset}): {err}")
+                return 1
+    print(f"pcut seed {seed}: all {len(cuts)} cut points recovered correctly")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--seed", type=int, default=None)
+    ap.add_argument("--ops", type=int, default=120)
+    ap.add_argument("--cuts", type=int, default=60)
+    ap.add_argument("--runs", type=int, default=1)
+    a = ap.parse_args()
+    seed0 = a.seed if a.seed is not None else random.randrange(1 << 30)
+    for r in range(a.runs):
+        if run(seed0 + r, a.ops, a.cuts):
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

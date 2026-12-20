@@ -3,9 +3,17 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 install -m 755 "$here/mount.fuse.pavo" /sbin/mount.fuse.pavo
+# The lowers and logs live on their own ext4, apart from the crash test's disks.
+img=/var/lib/pavo-xfs.img
+if ! mountpoint -q /mnt/xfsbase; then
+    [[ -f $img ]] || { truncate -s 60G "$img"; mkfs.ext4 -q -F "$img"; }
+    mkdir -p /mnt/xfsbase
+    mount -o loop "$img" /mnt/xfsbase
+fi
 mkdir -p /mnt/xt-test /mnt/xt-scratch
 cat > /var/lib/xfstests/local.config <<CFG
 export FSTYP=fuse
+export PAVO_XFS_BASE=/mnt/xfsbase
 export FUSE_SUBTYP=.pavo
 export TEST_DEV=pavo-test
 export TEST_DIR=/mnt/xt-test

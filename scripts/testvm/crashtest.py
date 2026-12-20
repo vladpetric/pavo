@@ -236,8 +236,12 @@ def sh(*args, check=True):
     return subprocess.run(args, check=check, capture_output=True, text=True)
 
 
+# Only the daemon serving our lower; other tests may run their own.
+OURS = f"pavo mount --lower {LOWER} "
+
+
 def pavo_running():
-    return subprocess.run(["pgrep", "-x", "pavo"], capture_output=True).returncode == 0
+    return subprocess.run(["pgrep", "-f", OURS], capture_output=True).returncode == 0
 
 
 def wait_no_pavo():
@@ -261,7 +265,7 @@ def mount_pavo():
 
 
 def crash():
-    subprocess.run(["pkill", "-KILL", "-x", "pavo"])
+    subprocess.run(["pkill", "-KILL", "-f", OURS])
     subprocess.run(["umount", "-l", MNT], capture_output=True)
     wait_no_pavo()
 
