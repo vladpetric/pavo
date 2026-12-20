@@ -217,8 +217,26 @@ fn apply_one(lower: &Lower, rec: &Record, dirty: &Dirty) -> io::Result<Outcome> 
 
         Record::Create { path, obj, kind, mode, uid, gid, rdev, target, mtime, parent_mtime } => {
             let Some((dir, name)) = parent(lower, path)? else { return Ok(Skipped("parent gone")) };
-            if exists(dir.as_fd(), &name)?.is_some() {
-                return Ok(Skipped("name taken"));
+            if let Some(st) = exists(dir.as_fd(), &name)? {
+                if Lower::matches(dir.as_fd(), &name, *obj)? {
+                    return Ok(Skipped("already created"));
+                }
+                // Anything else here is a stale copy of an ignored object
+                // (the overlay saw the name free, and replay is exact up to
+                // one operation, rule 1). A directory keeps its contents and
+                // takes over the identity; anything else is replaced.
+                if st.st_mode & libc::S_IFMT == libc::S_IFDIR && *kind == Kind::Dir {
+                    Lower::set_id(dir.as_fd(), &name, obj.id)?;
+                    let dfd = std::os::fd::AsRawFd::as_raw_fd(&dir);
+                    // SAFETY: valid C string and descriptor.
+                    sys::cvt(unsafe { libc::fchownat(dfd, name.as_ptr(), *uid, *gid, libc::AT_SYMLINK_NOFOLLOW) })?;
+                    // SAFETY: as above.
+                    sys::cvt(unsafe { libc::fchmodat(dfd, name.as_ptr(), *mode & 0o7777, 0) })?;
+                    sys::utimensat(dir.as_fd(), &name, None, Some((mtime.sec, mtime.nsec)))?;
+                    set_dir_mtime(lower, path, *parent_mtime)?;
+                    return Ok(Applied);
+                }
+                remove_tree(dir.as_fd(), &name)?;
             }
             let staging = lower.open_path(crate::lower::STAGING, libc::O_PATH | libc::O_DIRECTORY)?;
             let sname = staging_name(*obj);
@@ -308,9 +326,14 @@ fn apply_one(lower: &Lower, rec: &Record, dirty: &Dirty) -> io::Result<Outcome> 
             if !*is_dir {
                 sync_file(dir.as_fd(), &name, *obj, dirty, true)?;
             }
-            let flags = if *is_dir { libc::AT_REMOVEDIR } else { 0 };
-            // SAFETY: valid C string and descriptor.
-            sys::cvt(unsafe { libc::unlinkat(std::os::fd::AsRawFd::as_raw_fd(&dir), name.as_ptr(), flags) })?;
+            if *is_dir {
+                // The overlay saw it empty; what remains in the lower copy are
+                // stale ignored objects.
+                remove_tree(dir.as_fd(), &name)?;
+            } else {
+                // SAFETY: valid C string and descriptor.
+                sys::cvt(unsafe { libc::unlinkat(std::os::fd::AsRawFd::as_raw_fd(&dir), name.as_ptr(), 0) })?;
+            }
             set_dir_mtime(lower, path, *parent_mtime)?;
             Ok(Applied)
         }
@@ -453,8 +476,10 @@ fn apply_one(lower: &Lower, rec: &Record, dirty: &Dirty) -> io::Result<Outcome> 
 pub fn is_permanent(rec: &Record, e: &io::Error) -> bool {
     match e.raw_os_error() {
         Some(libc::EFBIG | libc::E2BIG | libc::ENAMETOOLONG | libc::EINVAL | libc::EOPNOTSUPP | libc::ERANGE | libc::EMLINK) => true,
-        // A full xattr block is permanent for that inode; a full disk is not.
-        Some(libc::ENOSPC) => matches!(rec, Record::SetXattr { .. }),
+        // A full xattr block is permanent for that inode, and so is an
+        // allocation the overlay should have refused; a full disk under
+        // writes is not.
+        Some(libc::ENOSPC) => matches!(rec, Record::SetXattr { .. } | Record::Fallocate { .. }),
         _ => false,
     }
 }
@@ -471,6 +496,29 @@ pub fn report_divergence(lower: &Lower, lsn: u64, rec: &Record, e: &io::Error) {
     if let Err(e) = r {
         log::error!("cannot record divergence: {e}");
     }
+}
+
+/// Removes `dir/name` and, for a directory, everything below it. Missing is
+/// fine.
+pub fn remove_tree(dir: BorrowedFd, name: &CStr) -> io::Result<()> {
+    let raw = std::os::fd::AsRawFd::as_raw_fd(&dir);
+    // SAFETY: valid C string.
+    if unsafe { libc::unlinkat(raw, name.as_ptr(), 0) } == 0 {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::ENOENT) => return Ok(()),
+        Some(libc::EISDIR) => {}
+        _ => return Err(e),
+    }
+    let sub = sys::openat_beneath(dir, name.to_bytes(), libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+    for e in sys::read_dir(sub.as_fd())? {
+        remove_tree(sub.as_fd(), &cstr(&e.name)?)?;
+    }
+    // SAFETY: valid C string.
+    sys::cvt(unsafe { libc::unlinkat(raw, name.as_ptr(), libc::AT_REMOVEDIR) })?;
+    Ok(())
 }
 
 /// Punch-hole and zero-range on a lower filesystem that lacks them: write

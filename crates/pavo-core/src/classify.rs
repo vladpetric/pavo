@@ -28,7 +28,7 @@ pub enum Class {
 }
 
 /// Reads a file of the overlay by path; None when missing or unreadable.
-pub type ReadFn<'a> = dyn Fn(&[u8]) -> Option<Vec<u8>> + 'a;
+pub type ReadFn<'a> = dyn FnMut(&[u8]) -> Option<Vec<u8>> + 'a;
 
 pub struct Classifier {
     /// The lower root is a git work tree (has `.git`).
@@ -95,7 +95,7 @@ impl Classifier {
         path == b".git/index"
     }
 
-    fn tracked(&mut self, read: &ReadFn) -> Arc<Tracked> {
+    fn tracked(&mut self, read: &mut ReadFn) -> Arc<Tracked> {
         if let Some(t) = &self.tracked {
             return t.clone();
         }
@@ -104,7 +104,7 @@ impl Classifier {
         t
     }
 
-    fn rules(&mut self, dir: &[u8], read: &ReadFn) -> Arc<DirRules> {
+    fn rules(&mut self, dir: &[u8], read: &mut ReadFn) -> Arc<DirRules> {
         if let Some(r) = self.dirs.get(dir) {
             return r.clone();
         }
@@ -144,7 +144,7 @@ impl Classifier {
     }
 
     /// The class of `path` (relative to the root; never empty).
-    pub fn classify(&mut self, path: &[u8], is_dir: bool, read: &ReadFn) -> Class {
+    pub fn classify(&mut self, path: &[u8], is_dir: bool, read: &mut ReadFn) -> Class {
         if !self.enabled || path == b".git" || path.starts_with(b".git/") {
             return Class::Persistent;
         }
@@ -168,7 +168,7 @@ fn matches_ignored(search: &Search, path: &[u8], is_dir: bool) -> bool {
     }
 }
 
-fn load_index(read: &ReadFn) -> Option<Tracked> {
+fn load_index(read: &mut ReadFn) -> Option<Tracked> {
     let data = read(b".git/index")?;
     let (state, _) = gix_index::State::from_bytes(
         &data,
@@ -209,7 +209,7 @@ mod tests {
             ("src/.gitignore", "gen.rs\n"),
             (".git/info/exclude", "*.swp\n"),
         ]);
-        let read = |p: &[u8]| fs.get(p).cloned();
+        let mut read = |p: &[u8]| fs.get(p).cloned();
         let mut c = Classifier::new(true);
         use Class::*;
         for (path, dir, want) in [
@@ -228,7 +228,7 @@ mod tests {
             (".git/x.o", false, Persistent),
             ("src/main.rs", false, Persistent),
         ] {
-            assert_eq!(c.classify(path.as_bytes(), dir, &read), want, "{path}");
+            assert_eq!(c.classify(path.as_bytes(), dir, &mut read), want, "{path}");
         }
     }
 
@@ -307,7 +307,7 @@ mod tests {
             if let Ok(b) = std::fs::read(dir.join(".git/index")) {
                 overlay.insert(b".git/index".to_vec(), b);
             }
-            let read = |p: &[u8]| overlay.get(p).cloned();
+            let mut read = |p: &[u8]| overlay.get(p).cloned();
             let mut c = Classifier::new(true);
             // Every file and every directory above one.
             let mut all: Vec<(String, bool)> = kept.iter().map(|p| (p.clone(), false)).collect();
@@ -320,7 +320,7 @@ mod tests {
             }
             all.sort();
             all.dedup();
-            let tracked_dirs = load_index(&read).unwrap_or_default().dirs;
+            let tracked_dirs = load_index(&mut read).unwrap_or_default().dirs;
             for (p, is_dir) in all {
                 // A directory with tracked files below it is persistent for us
                 // (its tracked children must reach the log); git reports the
@@ -330,7 +330,7 @@ mod tests {
                 }
                 let arg = if is_dir { format!("{p}/") } else { p.clone() };
                 let git_says = Command::new("git").args(["check-ignore", "-q", "--", &arg]).current_dir(&dir).status().unwrap().success();
-                let ours = c.classify(p.as_bytes(), is_dir, &read) == Class::Ephemeral;
+                let ours = c.classify(p.as_bytes(), is_dir, &mut read) == Class::Ephemeral;
                 assert_eq!(ours, git_says, "round {round}: {arg}\nrules: {:?}", overlay.keys().map(|k| String::from_utf8_lossy(k).into_owned()).collect::<Vec<_>>());
             }
             let _ = std::fs::remove_dir_all(&dir);

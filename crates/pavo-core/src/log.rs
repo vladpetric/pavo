@@ -260,6 +260,8 @@ struct State {
     queue: VecDeque<Queued>,
     failed: Option<i32>,
     shutdown: bool,
+    /// Sum of `Record::space_cost` over the queue.
+    pending_space: u64,
 }
 
 #[derive(Clone)]
@@ -306,6 +308,7 @@ impl Log {
                 queue: VecDeque::new(),
                 failed: None,
                 shutdown: false,
+                pending_space: 0,
             }),
             work: Condvar::new(),
             progress: Condvar::new(),
@@ -361,6 +364,7 @@ impl Log {
                     st.pending.extend_from_slice(b);
                     st.next += b.len() as u64;
                     let end = st.next;
+                    st.pending_space += rec.space_cost();
                     st.queue.push_back(Queued { lsn, end, record: Arc::new(rec) });
                 }
                 self.work.notify_one();
@@ -458,8 +462,14 @@ impl Log {
     /// Writeback applied the first `n` queued records.
     pub fn applied(&self, n: usize) {
         let mut st = self.state.lock().unwrap();
-        st.queue.drain(..n);
+        let freed: u64 = st.queue.drain(..n).map(|q| q.record.space_cost()).sum();
+        st.pending_space -= freed;
         self.progress.notify_all();
+    }
+
+    /// Lower-filesystem space the queued records may still consume.
+    pub fn pending_space(&self) -> u64 {
+        self.state.lock().unwrap().pending_space
     }
 
     /// The LSN up to which writeback has applied everything: the start of the

@@ -15,6 +15,12 @@ Each round:
 
 The comparison covers names, types, modes, owners, sizes, contents, symlink
 targets, hard-link groups and user xattrs. It does not cover times.
+
+Both trees live in git repositories with ignore rules, and the workload also
+edits a nested .gitignore. Ignored files are not persisted through the log,
+so after a crash only the paths git does not ignore must match; ignored ones
+may have reverted. A cycle may instead end with a clean unmount, after which
+everything, ignored files included, must match.
 """
 
 import argparse
@@ -45,6 +51,8 @@ LOG_DEV = "/dev/disk/by-id/virtio-pavolog"
 SUB = "ct/w"
 SKIP_TOP = {".pavo", "lost+found"}
 REF_DEV = "/dev/disk/by-id/virtio-pavoscratch"
+ROOT_IGNORE = b"*.o\nbuild/\n"
+IGNORE_PATTERNS = ["x", "*.o", "f2", "c/", "!x.o", "a/f1", "zz"]
 REF_MNT = "/mnt/ref"
 
 
@@ -102,6 +110,31 @@ def digest(root):
     return manifest(root)
 
 
+def git_ignored(repo, paths):
+    """The subset of `paths` (relative to repo) that git ignores."""
+    if not paths:
+        return set()
+    r = subprocess.run(["git", "-C", repo, "check-ignore", "--no-index", "--stdin", "-z"],
+                       input="\0".join(paths) + "\0", capture_output=True, text=True)
+    return set(p for p in r.stdout.split("\0") if p)
+
+
+def kept_manifest(repo, sub, m):
+    """`m` without the lines of paths git ignores (and their link groups)."""
+    lines = m.splitlines()
+    paths = [l.split(" ", 1)[0] for l in lines if not l.startswith("LINKS ")]
+    ign = {p[len(sub) + 1:] for p in git_ignored(repo, [f"{sub}/{p}" for p in paths])}
+    out = []
+    for l in lines:
+        if l.startswith("LINKS "):
+            names = [n for n in l.split()[1:] if n not in ign]
+            if len(names) > 1:
+                out.append("LINKS " + " ".join(names))
+        elif l.split(" ", 1)[0] not in ign:
+            out.append(l)
+    return "\n".join(out)
+
+
 def _size(line):
     parts = line.split()
     return int(parts[4]) if len(parts) > 5 and parts[1].startswith("0o100") else None
@@ -149,8 +182,8 @@ def partial_write_ok(got, before, after, op):
 class Workload:
     """Random operations on a small namespace, so they collide often."""
 
-    DIRS = ["", "a", "b", "a/c", "b/d"]
-    NAMES = ["f0", "f1", "f2", "f3", "x", "y", "zz"]
+    DIRS = ["", "a", "b", "a/c", "b/d", "build", "a/build"]
+    NAMES = ["f0", "f1", "f2", "f3", "x", "y", "zz", "x.o", "build"]
 
     def __init__(self, rng):
         self.rng = rng
@@ -164,8 +197,8 @@ class Workload:
         r = self.rng
         k = r.choices(
             ["write", "create", "truncate", "unlink", "mkdir", "rmdir", "rename", "rename2", "link", "symlink",
-             "chmod", "setxattr", "rmxattr", "punch", "fsync", "syncfs", "append"],
-            weights=[20, 8, 5, 6, 5, 3, 8, 3, 4, 3, 3, 3, 2, 3, 3, 1, 4])[0]
+             "chmod", "setxattr", "rmxattr", "punch", "fsync", "syncfs", "append", "ignore-add", "ignore-clear"],
+            weights=[20, 8, 5, 6, 5, 3, 8, 3, 4, 3, 3, 3, 2, 3, 3, 1, 4, 2, 1])[0]
         p = self.path()
         if k == "write":
             return (k, p, r.randrange(0, 200_000), r.randrange(1, 65536), r.randrange(256))
@@ -191,6 +224,8 @@ class Workload:
             return (k, p, "user." + r.choice("abc"))
         if k == "punch":
             return (k, p, r.randrange(0, 200_000), r.randrange(1, 50_000), r.choice([True, False]))
+        if k == "ignore-add":
+            return (k, r.choice(IGNORE_PATTERNS))
         return (k,)
 
 
@@ -255,6 +290,12 @@ def run_op(root, op):
                 os.fsync(fd)
             finally:
                 os.close(fd)
+        elif k == "ignore-add":
+            with open(j(".gitignore"), "ab") as f:
+                f.write(op[1].encode() + b"\n")
+        elif k == "ignore-clear":
+            with open(j(".gitignore"), "wb"):
+                pass
         elif k == "syncfs":
             fd = os.open(root, os.O_RDONLY)
             try:
@@ -330,6 +371,10 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
         sh("mount", REF_DEV, ref)
     shutil.rmtree(os.path.join(ref, SUB.split("/")[0]), ignore_errors=True)
     os.makedirs(os.path.join(ref, SUB))
+    if not os.path.isdir(os.path.join(ref, ".git")):
+        sh("git", "init", "-q", ref)
+    with open(os.path.join(ref, ".gitignore"), "wb") as f:
+        f.write(ROOT_IGNORE)
     # Fresh lower and log.
     if os.path.ismount(MNT):
         sh("umount", MNT)
@@ -338,13 +383,22 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
     sh("mkfs.ext4", "-q", "-F", "/dev/disk/by-id/virtio-pavotest")
     sh("mount", "/dev/disk/by-id/virtio-pavotest", LOWER)
     os.makedirs(os.path.join(LOWER, SUB))
+    sh("git", "init", "-q", LOWER)
+    with open(os.path.join(LOWER, ".gitignore"), "wb") as f:
+        f.write(ROOT_IGNORE)
     sh("pavo", "format-log", LOG_DEV, "--size", "256M")
     seed(os.path.join(ref, SUB), rng)
     seed(os.path.join(LOWER, SUB), rng)
 
     wl = Workload(rng)
     oplog = []  # (history index after the op, op, outcome)
-    history = [digest(os.path.join(ref, SUB))]
+    refsub = os.path.join(ref, SUB)
+
+    def record():
+        m = digest(refsub)
+        return m, kept_manifest(ref, SUB, m)
+
+    history, kept = map(list, zip(record()))
     durable = 0  # index into history that must survive
     for cycle in range(cycles):
         mount_pavo()
@@ -352,26 +406,37 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
         # Before any new op, the mount must show the recovered state.
         got = digest(mroot)
         if got != history[-1]:
+            import difflib
+            for l in list(difflib.unified_diff(history[-1].splitlines(), got.splitlines(), "expected", "mount", lineterm=""))[:30]:
+                print("   ", l)
             raise Failure(f"round {round_no} cycle {cycle}: mount does not show the recovered state")
         ops = [wl.op() for _ in range(n_ops)]
         kill_at = rng.randrange(1, n_ops + 1)
-        async_kill = rng.random() < 0.5
+        mode = rng.choices(["async", "sync", "clean"], weights=[4, 4, 2])[0]
         inflight = None
         start = len(history) - 1
         for i, op in enumerate(ops):
-            if async_kill and i == kill_at - 1:
+            if mode == "async" and i == kill_at - 1:
                 # Kill while this op runs (or just before or after it).
                 t = threading.Timer(rng.random() * 0.003, crash)
                 t.start()
             rm = run_op(mroot, op)
-            rr = run_op(os.path.join(ref, SUB), op)
-            if async_kill and i == kill_at - 1:
+            rr = run_op(refsub, op)
+            if op[0] == "rename2" and op[3] == RENAME_EXCHANGE and rm == "EXDEV" and rr == "ok":
+                # PAVO refuses an exchange it cannot express (one side stays
+                # persistent while the other crosses the ignore boundary).
+                # An exchange is its own inverse: undo it on the reference.
+                run_op(refsub, op)
+                rr = "EXDEV"
+            if mode == "async" and i == kill_at - 1:
                 t.join()
                 # The op raced with the crash: its outcome on the mount is
                 # unknown, and the reference may be one op ahead.
                 if verbose:
                     print(f"  async kill during op {i}: {op[:2]} mount={rm} ref={rr}")
-                history.append(digest(os.path.join(ref, SUB)))
+                m, kp = record()
+                history.append(m)
+                kept.append(kp)
                 inflight = op
                 break
             if rm != rr:
@@ -382,36 +447,53 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
                 for idx, o, res in oplog[-8:]:
                     print(f"    op->{idx}: {o} {res}")
                 raise Failure(f"round {round_no} cycle {cycle} op {i} {op}: mount {rm}, reference {rr}")
-            history.append(digest(os.path.join(ref, SUB)))
+            m, kp = record()
+            history.append(m)
+            kept.append(kp)
             oplog.append((len(history) - 1, op[:4], rm))
             if op[0] in ("fsync", "syncfs") and rm == "ok":
                 durable = len(history) - 1
-            if not async_kill and i == kill_at - 1:
+            if mode == "sync" and i == kill_at - 1:
                 crash()
                 break
         else:
-            crash()
-        # Recover and compare.
+            if mode != "clean":
+                crash()
+        if mode == "clean":
+            # A clean unmount: writeback drains and ignored files are spilled,
+            # so the lower tree must be exactly the mount's.
+            sh("umount", MNT)
+            wait_no_pavo()
+            got = digest(os.path.join(LOWER, SUB))
+            if got != history[-1]:
+                import difflib
+                for l in list(difflib.unified_diff(history[-1].splitlines(), got.splitlines(), "mount", "lower after clean unmount", lineterm=""))[:40]:
+                    print("   ", l)
+                raise Failure(f"round {round_no} cycle {cycle}: lower differs from the mount after a clean unmount")
+            if verbose:
+                print(f"  cycle {cycle}: clean unmount, lower matches")
+            durable = len(history) - 1
+            continue
+        # Recover and compare what git does not ignore.
         r = sh("pavo", "recover", "--lower", LOWER, "--log", LOG_DEV, check=False)
         if r.returncode != 0:
             raise Failure(f"round {round_no} cycle {cycle}: recover failed: {r.stderr.strip()}")
-        got = digest(os.path.join(LOWER, SUB))
-        matches = [i for i in range(start, len(history)) if history[i] == got]
-        if not matches and inflight is not None and partial_write_ok(got, history[-2], history[-1], inflight):
-            # Continue from the state actually reached.
+        got_full = digest(os.path.join(LOWER, SUB))
+        got = kept_manifest(LOWER, SUB, got_full)
+        matches = [i for i in range(start, len(history)) if kept[i] == got]
+        if not matches and inflight is not None and partial_write_ok(got, kept[-2], kept[-1], inflight):
             matches = [len(history) - 1]
-            history[-1] = got
         if not matches:
             # Keep the evidence: the closest expected state and the ops.
             import difflib
             best = min(range(start, len(history)),
-                       key=lambda i: sum(1 for l in difflib.unified_diff(history[i].splitlines(), got.splitlines(), lineterm="") if l[:1] in "+-"))
+                       key=lambda i: sum(1 for l in difflib.unified_diff(kept[i].splitlines(), got.splitlines(), lineterm="") if l[:1] in "+-"))
             with open("/var/tmp/crash-got.txt", "w") as f:
-                f.write(got)
+                f.write(got_full)
             with open("/var/tmp/crash-exp.txt", "w") as f:
                 f.write(history[best])
             print(f"closest expected state: after op {best}")
-            for l in list(difflib.unified_diff(history[best].splitlines(), got.splitlines(), "expected", "recovered", lineterm=""))[:40]:
+            for l in list(difflib.unified_diff(kept[best].splitlines(), got.splitlines(), "expected", "recovered", lineterm=""))[:40]:
                 print("   ", l)
             for idx, o, res in oplog:
                 if idx >= max(start, best - 12):
@@ -423,14 +505,16 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
             raise Failure(f"round {round_no} cycle {cycle}: recovered state {k} is older than the last fsync {durable}")
         if verbose:
             print(f"  cycle {cycle}: recovered to op {k} of {start}..{len(history) - 1} (durable {durable})")
-        # The reference continues from the recovered state.
-        if k != len(history) - 1:
-            # Rebuild the reference from the lower state.
-            shutil.rmtree(os.path.join(ref, SUB))
-            shutil.copytree(os.path.join(LOWER, SUB), os.path.join(ref, SUB), symlinks=True)
-            history.append(digest(os.path.join(ref, SUB)))
-            if history[-1] != got:
-                raise Failure("reference copy does not reproduce the recovered state")
+        # The reference continues from the recovered state, ignored files and
+        # all.
+        shutil.rmtree(refsub)
+        # cp -a keeps hard links, owners and xattrs; copytree does not.
+        sh("cp", "-a", os.path.join(LOWER, SUB), refsub)
+        m, kp = record()
+        if m != got_full:
+            raise Failure("reference copy does not reproduce the recovered state")
+        history.append(m)
+        kept.append(kp)
         durable = len(history) - 1
     return True
 

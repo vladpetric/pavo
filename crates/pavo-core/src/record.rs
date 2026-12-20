@@ -277,6 +277,23 @@ impl Record {
         matches!(self, Record::Create { .. } | Record::Link { .. } | Record::Remove { .. } | Record::Rename { .. })
     }
 
+    /// Bytes of lower-filesystem space applying this record may consume (an
+    /// upper bound): the overlay reserves it before accepting the change, so
+    /// writeback never meets a full disk the overlay did not foresee.
+    pub fn space_cost(&self) -> u64 {
+        const BLOCK: u64 = 4096;
+        match self {
+            Record::Write { data, .. } => (data.len() as u64).next_multiple_of(BLOCK) + BLOCK,
+            Record::Fallocate { mode, len, .. } if mode & (libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_ZERO_RANGE) == 0 => {
+                len.next_multiple_of(BLOCK) + BLOCK
+            }
+            Record::Create { target, .. } => BLOCK + target.len() as u64,
+            Record::Link { .. } | Record::Rename { .. } => BLOCK,
+            Record::SetXattr { value, .. } => BLOCK + value.len() as u64,
+            _ => 0,
+        }
+    }
+
     /// A rename that moves a directory: writeback syncs the lower filesystem
     /// and checkpoints before applying it.
     pub fn moves_dir(&self) -> bool {

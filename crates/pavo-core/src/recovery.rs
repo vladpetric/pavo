@@ -46,6 +46,7 @@ pub struct Report {
 /// Afterwards the lower filesystem is a plain, complete clone.
 pub fn recover(lower: &Lower, log_path: &Path) -> io::Result<Report> {
     lower.ensure_meta()?;
+    discard_torn_spill(lower)?;
     let r = log::recover(log_path)?;
     let uuid = hex(&r.sb.uuid);
     match read_bound_uuid(lower)? {
@@ -106,27 +107,36 @@ pub fn recover(lower: &Lower, log_path: &Path) -> io::Result<Report> {
 fn clean_staging(lower: &Lower) -> io::Result<()> {
     let dir = lower.open_path(lower::STAGING, libc::O_RDONLY | libc::O_DIRECTORY)?;
     for e in sys::read_dir(dir.as_fd())? {
-        remove_tree(dir.as_fd(), &e.name)?;
+        crate::apply::remove_tree(dir.as_fd(), &sys::cstr(&e.name)?)?;
     }
     Ok(())
 }
 
-fn remove_tree(dir: std::os::fd::BorrowedFd, name: &[u8]) -> io::Result<()> {
-    let c = sys::cstr(name)?;
-    let raw = std::os::fd::AsRawFd::as_raw_fd(&dir);
+/// A spill (fs.rs) that did not finish: delete what it was writing, rather
+/// than trust a half-written copy of ignored files.
+fn discard_torn_spill(lower: &Lower) -> io::Result<()> {
+    let fd = match lower.open_path(b".pavo/spilling", libc::O_RDONLY) {
+        Ok(fd) => fd,
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut buf = vec![0u8; 1 << 20];
+    let n = sys::pread(fd.as_fd(), &mut buf, 0)?;
+    for line in String::from_utf8_lossy(&buf[..n]).lines() {
+        let path: Vec<u8> = (0..line.len() / 2).filter_map(|i| u8::from_str_radix(&line[2 * i..2 * i + 2], 16).ok()).collect();
+        if path.is_empty() || !crate::record::valid_path(&path) {
+            continue;
+        }
+        ::log::warn!("discarding the half-written spill of {}", String::from_utf8_lossy(&path));
+        match lower.parent(&path) {
+            Ok((dir, name)) => crate::apply::remove_tree(dir.as_fd(), &name)?,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    lower.syncfs()?;
+    let c = sys::cstr(b".pavo/spilling")?;
     // SAFETY: valid C string.
-    if unsafe { libc::unlinkat(raw, c.as_ptr(), 0) } == 0 {
-        return Ok(());
-    }
-    let e = io::Error::last_os_error();
-    if e.raw_os_error() != Some(libc::EISDIR) {
-        return Err(e);
-    }
-    let sub = sys::openat_beneath(dir, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
-    for e in sys::read_dir(sub.as_fd())? {
-        remove_tree(sub.as_fd(), &e.name)?;
-    }
-    // SAFETY: valid C string.
-    sys::cvt(unsafe { libc::unlinkat(raw, c.as_ptr(), libc::AT_REMOVEDIR) })?;
+    sys::cvt(unsafe { libc::unlinkat(std::os::fd::AsRawFd::as_raw_fd(&lower.root()), c.as_ptr(), 0) })?;
     Ok(())
 }

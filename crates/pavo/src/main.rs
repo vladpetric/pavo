@@ -157,9 +157,13 @@ fn run(cli: Cli) -> Result<(), String> {
             let session = Session::mount(&mountpoint, &opts)
                 .map_err(|e| format!("mount {}: {e}", mountpoint.display()))?;
             log::info!("mounted {} over {}", mountpoint.display(), lower.display());
-            let served = session.run(fs, threads);
+            let served = session.run(fs.clone(), threads);
             if let Some(wb) = wb {
                 wb.finish();
+                // Writeback has drained; now the ignored files go down too.
+                if let Err(e) = fs.spill() {
+                    log::error!("spilling ignored files to {}: {e}", lower.display());
+                }
             }
             if let Some(lg) = plog_ {
                 lg.shutdown();

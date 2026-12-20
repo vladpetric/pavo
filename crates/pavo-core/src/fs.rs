@@ -13,6 +13,7 @@
 //! A node's `st` is never held while taking `ns` or `nodes`.
 
 use crate::acl::{self, Acl};
+use crate::classify::{Class, Classifier};
 use crate::limits::Limits;
 use crate::log::Log;
 use crate::lower::{self, Lower};
@@ -20,7 +21,7 @@ use crate::memfile::{self, MemFile};
 use crate::record::{Kind, Obj, Record, Time};
 use crate::sys::{self, Handle, cstr};
 use pavo_fuse::{Ctx, DirBuf, Entry, Errno, FileAttr, Filesystem, Opened, Result, SetAttr, Statfs, TimeSet, Timespec, Xattr};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
@@ -72,12 +73,21 @@ struct NodeState {
     opens: u32,
     /// Lower descriptor for reading `Content::Lower` while open.
     lower_fd: Option<Arc<OwnedFd>>,
+    /// The object's identity in log records.
+    obj: Obj,
+    /// Persistent or ephemeral, once computed (`Pavo::class_of`).
+    class: Option<Class>,
+    /// Ephemeral only: changed since it was loaded, so the lower copy (if
+    /// any) is stale and the next spill must write it.
+    eph_dirty: bool,
+    /// Ephemeral only: moved since it was loaded, so its lower copy, if any,
+    /// sits at the old path.
+    moved: bool,
 }
 
 pub struct Node {
     ino: u64,
     kind: Kind,
-    obj: Obj,
     /// The lower object as loaded; None for objects the overlay created.
     handle: Option<Handle>,
     st: Mutex<NodeState>,
@@ -193,6 +203,7 @@ pub struct Pavo {
     id_hi: u64,
     id_lo: AtomicU64,
     limits: Limits,
+    classifier: Mutex<Classifier>,
     pub counters: Counters,
 }
 
@@ -220,6 +231,8 @@ impl Pavo {
     pub fn new(lower: Arc<Lower>, log: Option<Arc<Log>>, limits: Limits) -> io::Result<Pavo> {
         let root_handle = sys::name_to_handle(lower.root(), c"", libc::AT_EMPTY_PATH)?;
         let st = sys::fstatat(lower.root(), c"", libc::AT_EMPTY_PATH)?;
+        // Ignore rules apply when the lower root is a git work tree.
+        let git_repo = sys::fstatat(lower.root(), c".git", libc::AT_SYMLINK_NOFOLLOW).is_ok();
         let fs = Pavo {
             lower,
             log,
@@ -230,21 +243,18 @@ impl Pavo {
             id_hi: sys::random_u64(),
             id_lo: AtomicU64::new(1),
             limits,
+            classifier: Mutex::new(Classifier::new(git_repo)),
             counters: Counters::default(),
         };
-        let root = Node {
-            ino: ROOT,
-            kind: Kind::Dir,
-            obj: Obj { id: 0, base: true },
-            handle: Some(root_handle),
-            st: Mutex::new(Self::state_from_stat(&st, Kind::Dir)),
-        };
+        let mut rst = Self::state_from_stat(&st, Kind::Dir, Obj { id: 0, base: true });
+        rst.class = Some(Class::Persistent);
+        let root = Node { ino: ROOT, kind: Kind::Dir, handle: Some(root_handle), st: Mutex::new(rst) };
         fs.nodes.write().unwrap().insert(ROOT, Arc::new(root));
         fs.ns.write().unwrap().dirs.insert(ROOT, Dir::default());
         Ok(fs)
     }
 
-    fn state_from_stat(st: &libc::stat, kind: Kind) -> NodeState {
+    fn state_from_stat(st: &libc::stat, kind: Kind, obj: Obj) -> NodeState {
         NodeState {
             mode: st.st_mode,
             uid: st.st_uid,
@@ -262,6 +272,10 @@ impl Pavo {
             nlookup: 0,
             opens: 0,
             lower_fd: None,
+            obj,
+            class: None,
+            eph_dirty: false,
+            moved: false,
         }
     }
 
@@ -284,6 +298,22 @@ impl Pavo {
                 log::error!("log append: {e}");
                 Errno::EIO
             })?;
+        }
+        Ok(())
+    }
+
+    /// Fails with ENOSPC unless the lower filesystem can take `bytes` more,
+    /// on top of what queued records will consume and a safety margin. Only
+    /// persistent data counts: ignored files reach the lower filesystem at a
+    /// spill, not through writeback.
+    fn reserve(&self, bytes: u64) -> Result<()> {
+        let Some(log) = &self.log else { return Ok(()) };
+        let s = self.lower.statfs()?;
+        let unit = s.f_frsize.max(1) as u64;
+        let free = s.f_bavail as u64 * unit;
+        let margin = (s.f_blocks as u64 * unit / 100).max(64 << 20);
+        if log.pending_space() + bytes + margin > free {
+            return Err(err(libc::ENOSPC));
         }
         Ok(())
     }
@@ -374,7 +404,7 @@ impl Pavo {
                 Err(e) => return Err(e.into()),
             };
             let ino = self.next_ino.fetch_add(1, Ordering::Relaxed);
-            let mut nst = Self::state_from_stat(&st, kind);
+            let mut nst = Self::state_from_stat(&st, kind, obj);
             if !matches!(kind, Kind::File | Kind::Dir) {
                 // These cannot be opened later, so read their xattrs now.
                 nst.xattrs = Some(read_xattrs(fd.as_fd(), &name)?);
@@ -384,7 +414,7 @@ impl Pavo {
                 // until then, but never report less than 2.
                 nst.nlink = nst.nlink.max(2);
             }
-            let node = Node { ino, kind, obj, handle: Some(handle), st: Mutex::new(nst) };
+            let node = Node { ino, kind, handle: Some(handle), st: Mutex::new(nst) };
             self.nodes.write().unwrap().insert(ino, Arc::new(node));
             if kind != Kind::Dir && st.st_nlink > 1 {
                 ns.hardlinks.insert((st.st_dev, st.st_ino), ino);
@@ -466,6 +496,7 @@ impl Pavo {
             let d = self.load_xattrs(&pnode, &mut p)?.get(acl::DEFAULT).and_then(|v| Acl::parse(v));
             (p.mode, p.gid, d)
         };
+        let class = self.classify_path(ns, &path, kind == Kind::Dir);
         let mut gid = ctx.gid;
         let mut perm = mode & 0o7777;
         // New xattrs: an access ACL from the parent's default ACL, and for a
@@ -518,24 +549,30 @@ impl Pavo {
             nlookup: 0,
             opens: 0,
             lower_fd: None,
-        };
-        let mut recs = vec![Record::Create {
-            path: path.clone(),
             obj,
-            kind,
-            mode: perm,
-            uid: ctx.uid,
-            gid,
-            rdev: rdev as u64,
-            target: target.unwrap_or_default().to_vec(),
-            mtime: ts(t),
-            parent_mtime: ts(t),
-        }];
-        for (name, value) in &xattrs {
-            recs.push(Record::SetXattr { path: path.clone(), obj, name: name.clone(), value: value.clone() });
+            class: Some(class),
+            eph_dirty: class == Class::Ephemeral,
+            moved: false,
+        };
+        if class == Class::Persistent {
+            let mut recs = vec![Record::Create {
+                path: path.clone(),
+                obj,
+                kind,
+                mode: perm,
+                uid: ctx.uid,
+                gid,
+                rdev: rdev as u64,
+                target: target.unwrap_or_default().to_vec(),
+                mtime: ts(t),
+                parent_mtime: ts(t),
+            }];
+            for (name, value) in &xattrs {
+                recs.push(Record::SetXattr { path: path.clone(), obj, name: name.clone(), value: value.clone() });
+            }
+            self.log_group(recs)?;
         }
-        self.log_group(recs)?;
-        let node = Arc::new(Node { ino, kind, obj, handle: None, st: Mutex::new(st) });
+        let node = Arc::new(Node { ino, kind, handle: None, st: Mutex::new(st) });
         self.nodes.write().unwrap().insert(ino, node.clone());
         ns.dirs.get_mut(&parent).unwrap().insert(name.to_os_string(), ino);
         ns.links.entry(ino).or_default().push((parent, name.to_os_string()));
@@ -555,6 +592,92 @@ impl Pavo {
             self.entry(&node, &mut s)
         };
         Ok((node, entry))
+    }
+
+    /// Reads a regular file of the overlay by path, for the classifier
+    /// (.gitignore files, .git/info/exclude, .git/index).
+    fn read_overlay(&self, ns: &mut Ns, path: &[u8]) -> Option<Vec<u8>> {
+        const MAX: u64 = 512 << 20;
+        let mut ino = ROOT;
+        for comp in path.split(|&b| b == b'/') {
+            ino = self.loaded_dir(ns, ino).ok()?.get(OsStr::from_bytes(comp))?;
+        }
+        let node = self.node(ino).ok()?;
+        if node.kind != Kind::File {
+            return None;
+        }
+        let mut st = node.st.lock().unwrap();
+        let size = st.size.min(MAX);
+        let mut out = Vec::with_capacity(size as usize);
+        match &st.content {
+            Content::Mem(m) => m.read(0, size as u32, &mut out).ok()?,
+            Content::Lower => {
+                let fd = self.lower_fd(&node, &mut st).ok()?;
+                out.resize(size as usize, 0);
+                let n = sys::pread(fd.as_fd(), &mut out, 0).ok()?;
+                out.truncate(n);
+            }
+            Content::None => return None,
+        }
+        Some(out)
+    }
+
+    /// The class of a path (DESIGN.md §7). Caller holds `ns` for writing and
+    /// no node's `st`.
+    fn classify_path(&self, ns: &mut Ns, path: &[u8], is_dir: bool) -> Class {
+        if path.is_empty() {
+            return Class::Persistent;
+        }
+        let mut cl = self.classifier.lock().unwrap();
+        if !cl.enabled() {
+            return Class::Persistent;
+        }
+        cl.classify(path, is_dir, &mut |p| self.read_overlay(ns, p))
+    }
+
+    /// The class of a node, computed and cached on first use. A node without
+    /// a name (unlinked) is never logged again, so its class does not matter.
+    fn class_of(&self, ns: &mut Ns, ino: u64) -> Result<Class> {
+        let node = self.node(ino)?;
+        if let Some(c) = node.st.lock().unwrap().class {
+            return Ok(c);
+        }
+        let c = self.classify_node(ns, ino, node.kind == Kind::Dir, None);
+        node.st.lock().unwrap().class = Some(c);
+        Ok(c)
+    }
+
+    /// A node's class from all its names (as they are, or with `extra` added):
+    /// a file with any name git does not ignore is persistent.
+    fn classify_node(&self, ns: &mut Ns, ino: u64, is_dir: bool, extra: Option<&[u8]>) -> Class {
+        let mut paths: Vec<Vec<u8>> = ns
+            .links
+            .get(&ino)
+            .map(|l| l.iter().filter_map(|(p, n)| ns.child_path(*p, n)).collect())
+            .unwrap_or_default();
+        if ino == ROOT {
+            return Class::Persistent;
+        }
+        paths.extend(extra.map(|e| e.to_vec()));
+        if paths.is_empty() {
+            return Class::Persistent;
+        }
+        for p in paths {
+            if self.classify_path(ns, &p, is_dir) == Class::Persistent {
+                return Class::Persistent;
+            }
+        }
+        Class::Ephemeral
+    }
+
+    /// `class_of` for operations that hold only a read lock on `ns`: the
+    /// class is cached first, under a write lock if need be.
+    fn ensure_class(&self, ino: u64) -> Result<()> {
+        if self.node(ino)?.st.lock().unwrap().class.is_some() {
+            return Ok(());
+        }
+        let mut ns = self.ns.write().unwrap();
+        self.class_of(&mut ns, ino).map(|_| ())
     }
 
     /// Moves a file's content into the RAM tier (keeping the first `keep`
@@ -692,64 +815,70 @@ impl Filesystem for Pavo {
     }
 
     fn setattr(&self, _ctx: &Ctx, ino: u64, set: &SetAttr) -> Result<(FileAttr, Duration)> {
-        let ns = self.ns.read().unwrap();
-        let node = self.node(ino)?;
-        let mut st = node.st.lock().unwrap();
-        let t = now();
-        if let Some(size) = set.size {
-            if node.kind != Kind::File {
-                return Err(err(libc::EINVAL));
-            }
-            if size > self.limits.max_file_size {
-                return Err(err(libc::EFBIG));
-            }
-            self.set_size(&node, &mut st, size)?;
-            if set.mtime.is_none() {
-                st.mtime = t;
-            }
-        }
-        if let Some(uid) = set.uid {
-            st.uid = uid;
-        }
-        if let Some(gid) = set.gid {
-            st.gid = gid;
-        }
-        let mut acl_update = None;
-        if let Some(mode) = set.mode {
-            st.mode = (st.mode & libc::S_IFMT) | (mode & 0o7777);
-            if node.kind != Kind::Symlink {
-                let map = self.load_xattrs(&node, &mut st)?;
-                if let Some(mut a) = map.get(acl::ACCESS).and_then(|v| Acl::parse(v)) {
-                    a.chmod(mode);
-                    let b = a.to_bytes();
-                    map.insert(acl::ACCESS.to_vec(), b.clone());
-                    acl_update = Some(b);
+        self.ensure_class(ino)?;
+        let path;
+        let out;
+        {
+            let ns = self.ns.read().unwrap();
+            let node = self.node(ino)?;
+            let mut st = node.st.lock().unwrap();
+            let t = now();
+            if let Some(size) = set.size {
+                if node.kind != Kind::File {
+                    return Err(err(libc::EINVAL));
+                }
+                if size > self.limits.max_file_size {
+                    return Err(err(libc::EFBIG));
+                }
+                self.set_size(&node, &mut st, size)?;
+                if set.mtime.is_none() {
+                    st.mtime = t;
                 }
             }
-        }
-        if set.kill_suidgid && node.kind == Kind::File {
-            st.mode &= !libc::S_ISUID;
-            if st.mode & libc::S_IXGRP != 0 {
-                st.mode &= !libc::S_ISGID;
+            if let Some(uid) = set.uid {
+                st.uid = uid;
             }
-        }
-        let resolve = |s: TimeSet| match s {
-            TimeSet::Now => t,
-            TimeSet::At(x) => x,
-        };
-        if let Some(a) = set.atime {
-            st.atime = resolve(a);
-        }
-        if let Some(m) = set.mtime {
-            st.mtime = resolve(m);
-        }
-        st.ctime = set.ctime.unwrap_or(t);
-        if let Some(path) = ns.path_of(ino) {
-            if !path.is_empty() && st.nlink > 0 {
+            if let Some(gid) = set.gid {
+                st.gid = gid;
+            }
+            let mut acl_update = None;
+            if let Some(mode) = set.mode {
+                st.mode = (st.mode & libc::S_IFMT) | (mode & 0o7777);
+                if node.kind != Kind::Symlink {
+                    let map = self.load_xattrs(&node, &mut st)?;
+                    if let Some(mut a) = map.get(acl::ACCESS).and_then(|v| Acl::parse(v)) {
+                        a.chmod(mode);
+                        let b = a.to_bytes();
+                        map.insert(acl::ACCESS.to_vec(), b.clone());
+                        acl_update = Some(b);
+                    }
+                }
+            }
+            if set.kill_suidgid && node.kind == Kind::File {
+                st.mode &= !libc::S_ISUID;
+                if st.mode & libc::S_IXGRP != 0 {
+                    st.mode &= !libc::S_ISGID;
+                }
+            }
+            let resolve = |s: TimeSet| match s {
+                TimeSet::Now => t,
+                TimeSet::At(x) => x,
+            };
+            if let Some(a) = set.atime {
+                st.atime = resolve(a);
+            }
+            if let Some(m) = set.mtime {
+                st.mtime = resolve(m);
+            }
+            st.ctime = set.ctime.unwrap_or(t);
+            path = ns.path_of(ino);
+            if !Self::logs(&mut st) {
+                // Ephemeral: the next spill writes it.
+            } else if let Some(path) = path.clone().filter(|p| !p.is_empty() && st.nlink > 0) {
                 let changed_owner = set.uid.is_some() || set.gid.is_some();
                 let mut recs = vec![Record::SetAttr {
                     path: path.clone(),
-                    obj: node.obj,
+                    obj: st.obj,
                     // After a chown the lower fs may clear set-id bits; send
                     // the mode again so it ends up as ours.
                     mode: (set.mode.is_some() || set.kill_suidgid || changed_owner).then_some(st.mode & 0o7777),
@@ -760,12 +889,16 @@ impl Filesystem for Pavo {
                     mtime: (set.mtime.is_some() || set.size.is_some()).then_some(ts(st.mtime)),
                 }];
                 if let Some(value) = acl_update {
-                    recs.push(Record::SetXattr { path, obj: node.obj, name: acl::ACCESS.to_vec(), value });
+                    recs.push(Record::SetXattr { path, obj: st.obj, name: acl::ACCESS.to_vec(), value });
                 }
                 self.log_group(recs)?;
             }
+            out = (self.attr_of(&node, &st), TTL);
         }
-        Ok((self.attr_of(&node, &st), TTL))
+        if set.size.is_some() {
+            self.rule_touched(path.as_deref());
+        }
+        Ok(out)
     }
 
     fn readlink(&self, _ctx: &Ctx, ino: u64) -> Result<Vec<u8>> {
@@ -868,16 +1001,120 @@ impl Filesystem for Pavo {
         let from = ns.child_path(parent, name).ok_or(Errno::ENOENT)?;
         let to = ns.child_path(newparent, newname).ok_or(Errno::ENOENT)?;
         let t = now();
-        self.log(Record::Rename {
-            from,
-            to,
-            obj: snode.obj,
-            replaced: dnode.as_ref().map(|d| d.obj),
+        // Classes: of the source where it is and where it goes, and of the
+        // object it replaces (or exchanges with).
+        let c_src = self.class_of(&mut ns, src)?;
+        // Where it goes, together with any other names it keeps.
+        let c_dst = {
+            let saved = ns.links.get(&src).cloned();
+            ns.unlink_name(src, parent, name);
+            let c = self.classify_node(&mut ns, src, snode.kind == Kind::Dir, Some(&to));
+            if let Some(l) = saved {
+                ns.links.insert(src, l);
+            }
+            c
+        };
+        let c_rep = match dst {
+            Some(d) => Some(self.class_of(&mut ns, d)?),
+            None => None,
+        };
+        let sobj = snode.st.lock().unwrap().obj;
+        let dobj = dnode.as_ref().map(|d| d.st.lock().unwrap().obj);
+        let moves_dir = snode.kind == Kind::Dir || (exchange && dnode.as_ref().is_some_and(|d| d.kind == Kind::Dir));
+        let rename_rec = || Record::Rename {
+            from: from.clone(),
+            to: to.clone(),
+            obj: sobj,
+            replaced: dobj,
             exchange,
-            moves_dir: snode.kind == Kind::Dir || (exchange && dnode.as_ref().is_some_and(|d| d.kind == Kind::Dir)),
+            moves_dir,
             from_parent_mtime: ts(t),
             to_parent_mtime: ts(t),
-        })?;
+        };
+        use Class::{Ephemeral as E, Persistent as P};
+        let s_in_place = Self::eph_in_place(&snode, &snode.st.lock().unwrap());
+        let d_in_place = dnode.as_ref().is_some_and(|d| Self::eph_in_place(d, &d.st.lock().unwrap()));
+        let sdir = snode.kind == Kind::Dir;
+        let ddir = dnode.as_ref().is_some_and(|d| d.kind == Kind::Dir);
+        // Removal of an ignored object's own lower copy (see eph_in_place).
+        let remove_from = |recs: &mut Vec<Record>| recs.push(Record::Remove { path: from.clone(), obj: sobj, dir: sdir, parent_mtime: ts(t) });
+        let remove_to = |recs: &mut Vec<Record>| recs.push(Record::Remove { path: to.clone(), obj: dobj.unwrap(), dir: ddir, parent_mtime: ts(t) });
+        let mut recs = Vec::new();
+        if exchange {
+            let c_back = self.classify_path(&mut ns, &from, ddir);
+            let c_rep = c_rep.unwrap();
+            match (c_src, c_dst, c_rep, c_back) {
+                (P, P, P, P) => recs.push(rename_rec()),
+                // Each side stays ignored, or each crosses the boundary:
+                // a side that leaves persistence leaves the lower filesystem
+                // (forsake); a side that stays or becomes ignored takes its
+                // content into RAM, and a side that becomes persistent is
+                // adopted by reclassify, below.
+                (a, b, c, d) if (a == E && b == E && c == E && d == E) || (a != b && c != d) => {
+                    if a == P {
+                        recs.extend(self.forsake(&mut ns, src, &from)?);
+                    } else {
+                        // Content into RAM first: the removals below may
+                        // reach the lower filesystem at once.
+                        self.mark_moved(&mut ns, src)?;
+                        if s_in_place {
+                            remove_from(&mut recs);
+                        }
+                    }
+                    if c == P {
+                        recs.extend(self.forsake(&mut ns, dst.unwrap(), &to)?);
+                    } else {
+                        self.mark_moved(&mut ns, dst.unwrap())?;
+                        if d_in_place {
+                            remove_to(&mut recs);
+                        }
+                    }
+                }
+                // One side persistent in both places while the other crosses
+                // (only a directory-only rule makes this possible): the lower
+                // filesystem cannot express it, so refuse as across devices.
+                _ => return Err(err(libc::EXDEV)),
+            }
+        } else {
+            match (c_src, c_dst) {
+                // Over an ignored victim with a lower copy, the lower rename
+                // replaces that copy too.
+                (P, P) => recs.push(rename_rec()),
+                (E, E) => {
+                    self.mark_moved(&mut ns, src)?;
+                    if s_in_place {
+                        remove_from(&mut recs);
+                    }
+                    if d_in_place {
+                        remove_to(&mut recs);
+                    }
+                }
+                (P, E) => {
+                    // Leaves the persistent world: its content moves into RAM
+                    // and it leaves the lower filesystem, as does the object
+                    // it replaces.
+                    recs = self.forsake(&mut ns, src, &from)?;
+                    if c_rep == Some(P) || d_in_place {
+                        remove_to(&mut recs);
+                    }
+                }
+                (E, P) => {
+                    // Enters the persistent world: once in place, everything
+                    // under it that is not ignored is logged in full (by
+                    // reclassify, below).
+                    self.mark_moved(&mut ns, src)?;
+                    if s_in_place {
+                        remove_from(&mut recs);
+                    }
+                    if c_rep == Some(P) || d_in_place {
+                        remove_to(&mut recs);
+                    }
+                }
+            }
+        }
+        if !recs.is_empty() {
+            self.log_group(recs)?;
+        }
         // Directory entries.
         ns.dirs.get_mut(&parent).unwrap().remove(name);
         if exchange {
@@ -921,6 +1158,11 @@ impl Filesystem for Pavo {
             }
         }
         let replaced_dir = !exchange && dnode.as_ref().is_some_and(|d| d.kind == Kind::Dir);
+        // Classes below the moved object(s) may have changed with their paths.
+        self.reclassify(&mut ns, src)?;
+        if exchange {
+            self.reclassify(&mut ns, dst.unwrap())?;
+        }
         drop(ns);
         {
             let pn = self.node(parent)?;
@@ -952,6 +1194,8 @@ impl Filesystem for Pavo {
         if let Some(ino) = replaced_dead {
             self.maybe_drop(ino);
         }
+        self.rule_touched(Some(&from));
+        self.rule_touched(Some(&to));
         Ok(())
     }
 
@@ -977,8 +1221,19 @@ impl Filesystem for Pavo {
                 return Err(err(libc::EMLINK));
             }
         }
+        // One node, one class: a hard link between an ignored and a kept
+        // path is refused, as across filesystems.
+        let class = self.class_of(&mut ns, ino)?;
+        if self.classify_path(&mut ns, &newpath, false) != class {
+            return Err(err(libc::EXDEV));
+        }
         let t = now();
-        self.log(Record::Link { path, obj: node.obj, newpath, parent_mtime: ts(t) })?;
+        if class == Class::Persistent {
+            let obj = node.st.lock().unwrap().obj;
+            self.log(Record::Link { path, obj, newpath, parent_mtime: ts(t) })?;
+        } else {
+            node.st.lock().unwrap().eph_dirty = true;
+        }
         ns.dirs.get_mut(&newparent).unwrap().insert(newname.to_os_string(), ino);
         ns.links.entry(ino).or_default().push((newparent, newname.to_os_string()));
         drop(ns);
@@ -991,33 +1246,42 @@ impl Filesystem for Pavo {
 
     fn open(&self, _ctx: &Ctx, ino: u64, flags: u32) -> Result<Opened> {
         let trunc = flags as i32 & libc::O_TRUNC != 0;
-        let ns = if trunc { Some(self.ns.read().unwrap()) } else { None };
-        let node = self.node(ino)?;
-        let mut st = node.st.lock().unwrap();
-        if node.kind == Kind::Dir {
-            return Err(err(libc::EISDIR));
+        if trunc {
+            self.ensure_class(ino)?;
         }
-        if trunc && node.kind == Kind::File && (st.size != 0 || matches!(st.content, Content::Lower)) {
-            self.set_size(&node, &mut st, 0)?;
-            let t = now();
-            st.mtime = t;
-            st.ctime = t;
-            if let Some(path) = ns.as_ref().and_then(|ns| ns.path_of(ino)) {
-                if st.nlink > 0 {
-                    self.log(Record::SetAttr {
-                        path,
-                        obj: node.obj,
-                        mode: None,
-                        uid: None,
-                        gid: None,
-                        size: Some(0),
-                        atime: None,
-                        mtime: Some(ts(t)),
-                    })?;
+        let mut path = None;
+        let opened = {
+            let ns = if trunc { Some(self.ns.read().unwrap()) } else { None };
+            let node = self.node(ino)?;
+            let mut st = node.st.lock().unwrap();
+            if node.kind == Kind::Dir {
+                return Err(err(libc::EISDIR));
+            }
+            if trunc && node.kind == Kind::File && (st.size != 0 || matches!(st.content, Content::Lower)) {
+                self.set_size(&node, &mut st, 0)?;
+                let t = now();
+                st.mtime = t;
+                st.ctime = t;
+                path = ns.as_ref().and_then(|ns| ns.path_of(ino));
+                if Self::logs(&mut st) && st.nlink > 0 {
+                    if let Some(path) = path.clone() {
+                        self.log(Record::SetAttr {
+                            path,
+                            obj: st.obj,
+                            mode: None,
+                            uid: None,
+                            gid: None,
+                            size: Some(0),
+                            atime: None,
+                            mtime: Some(ts(t)),
+                        })?;
+                    }
                 }
             }
-        }
-        Ok(self.open_common(&mut st))
+            self.open_common(&mut st)
+        };
+        self.rule_touched(path.as_deref());
+        Ok(opened)
     }
 
     fn read(&self, _ctx: &Ctx, ino: u64, _fh: u64, offset: u64, size: u32, out: &mut Vec<u8>) -> Result<()> {
@@ -1041,33 +1305,44 @@ impl Filesystem for Pavo {
     }
 
     fn write(&self, _ctx: &Ctx, ino: u64, _fh: u64, offset: u64, data: &[u8], _wflags: u32, flags: u32) -> Result<u32> {
-        let ns = self.ns.read().unwrap();
-        let node = self.node(ino)?;
-        let mut st = node.st.lock().unwrap();
-        if node.kind != Kind::File {
-            return Err(err(libc::EINVAL));
-        }
-        let offset = if flags as i32 & libc::O_APPEND != 0 { st.size } else { offset };
-        // As generic_write_checks: refuse at the size limit, cut short before it.
-        let max = self.limits.max_file_size;
-        if offset >= max {
-            return Err(err(libc::EFBIG));
-        }
-        let data = &data[..data.len().min((max - offset) as usize)];
-        self.copy_up(&node, &mut st, u64::MAX)?;
-        let Content::Mem(m) = &mut st.content else { unreachable!() };
-        m.write(offset, data).map_err(|e| self.mem_err(ino, e))?;
-        let size = m.size();
-        let t = now();
-        st.size = size;
-        st.mtime = t;
-        st.ctime = t;
-        if st.nlink > 0 {
-            if let Some(path) = ns.path_of(ino) {
-                self.log(Record::Write { path, obj: node.obj, offset, mtime: ts(t), data: data.to_vec() })?;
+        self.ensure_class(ino)?;
+        let path;
+        let n;
+        {
+            let ns = self.ns.read().unwrap();
+            let node = self.node(ino)?;
+            let mut st = node.st.lock().unwrap();
+            if node.kind != Kind::File {
+                return Err(err(libc::EINVAL));
             }
+            let offset = if flags as i32 & libc::O_APPEND != 0 { st.size } else { offset };
+            // As generic_write_checks: refuse at the size limit, cut short before it.
+            let max = self.limits.max_file_size;
+            if offset >= max {
+                return Err(err(libc::EFBIG));
+            }
+            let data = &data[..data.len().min((max - offset) as usize)];
+            if st.class != Some(Class::Ephemeral) {
+                self.reserve(data.len() as u64 + 4096)?;
+            }
+            self.copy_up(&node, &mut st, u64::MAX)?;
+            let Content::Mem(m) = &mut st.content else { unreachable!() };
+            m.write(offset, data).map_err(|e| self.mem_err(ino, e))?;
+            let size = m.size();
+            let t = now();
+            st.size = size;
+            st.mtime = t;
+            st.ctime = t;
+            path = ns.path_of(ino);
+            if Self::logs(&mut st) && st.nlink > 0 {
+                if let Some(path) = path.clone() {
+                    self.log(Record::Write { path, obj: st.obj, offset, mtime: ts(t), data: data.to_vec() })?;
+                }
+            }
+            n = data.len() as u32;
         }
-        Ok(data.len() as u32)
+        self.rule_touched(path.as_deref());
+        Ok(n)
     }
 
     fn release(&self, _ctx: &Ctx, ino: u64, _fh: u64, _flags: u32) -> Result<()> {
@@ -1104,10 +1379,13 @@ impl Filesystem for Pavo {
 
     fn statfs(&self, _ctx: &Ctx, _ino: u64) -> Result<Statfs> {
         let s = self.lower.statfs()?;
+        // Space the queued records will take is as good as used.
+        let unit = s.f_frsize.max(1) as u64;
+        let pending = self.log.as_ref().map(|l| l.pending_space()).unwrap_or(0).div_ceil(unit);
         Ok(Statfs {
             blocks: s.f_blocks,
-            bfree: s.f_bfree,
-            bavail: s.f_bavail,
+            bfree: s.f_bfree.saturating_sub(pending),
+            bavail: s.f_bavail.saturating_sub(pending),
             files: s.f_files,
             ffree: s.f_ffree,
             bsize: s.f_bsize as u32,
@@ -1124,6 +1402,7 @@ impl Filesystem for Pavo {
         if value.len() > self.limits.max_xattr_value {
             return Err(err(libc::ENOSPC));
         }
+        self.ensure_class(ino)?;
         let ns = self.ns.read().unwrap();
         let node = self.node(ino)?;
         let mut st = node.st.lock().unwrap();
@@ -1161,18 +1440,18 @@ impl Filesystem for Pavo {
             st.mode = m;
         }
         st.ctime = now();
-        if st.nlink > 0 || ino == ROOT {
+        if Self::logs(&mut st) && st.nlink > 0 {
             if let Some(path) = ns.path_of(ino).filter(|p| !p.is_empty()) {
                 let mut recs = Vec::new();
                 if store {
-                    recs.push(Record::SetXattr { path: path.clone(), obj: node.obj, name: n.to_vec(), value: value.to_vec() });
+                    recs.push(Record::SetXattr { path: path.clone(), obj: st.obj, name: n.to_vec(), value: value.to_vec() });
                 } else if existed {
-                    recs.push(Record::RemoveXattr { path: path.clone(), obj: node.obj, name: n.to_vec() });
+                    recs.push(Record::RemoveXattr { path: path.clone(), obj: st.obj, name: n.to_vec() });
                 }
                 if let Some(m) = new_mode {
                     recs.push(Record::SetAttr {
                         path,
-                        obj: node.obj,
+                        obj: st.obj,
                         mode: Some(m & 0o7777),
                         uid: None,
                         gid: None,
@@ -1218,15 +1497,16 @@ impl Filesystem for Pavo {
         if n.starts_with(lower::RESERVED_PREFIX) {
             return Err(err(libc::EPERM));
         }
+        self.ensure_class(ino)?;
         let ns = self.ns.read().unwrap();
         let node = self.node(ino)?;
         let mut st = node.st.lock().unwrap();
         let map = self.load_xattrs(&node, &mut st)?;
         map.remove(n).ok_or(err(libc::ENODATA))?;
         st.ctime = now();
-        if st.nlink > 0 {
+        if Self::logs(&mut st) && st.nlink > 0 {
             if let Some(path) = ns.path_of(ino).filter(|p| !p.is_empty()) {
-                self.log(Record::RemoveXattr { path, obj: node.obj, name: n.to_vec() })?;
+                self.log(Record::RemoveXattr { path, obj: st.obj, name: n.to_vec() })?;
             }
         }
         Ok(())
@@ -1242,11 +1522,15 @@ impl Filesystem for Pavo {
             return Err(err(libc::EOPNOTSUPP));
         }
         let end = offset.checked_add(length).filter(|&e| e <= self.limits.max_file_size).ok_or(err(libc::EFBIG))?;
+        self.ensure_class(ino)?;
         let ns = self.ns.read().unwrap();
         let node = self.node(ino)?;
         let mut st = node.st.lock().unwrap();
         if node.kind != Kind::File {
             return Err(err(libc::ENODEV));
+        }
+        if !(punch || zero) && st.class != Some(Class::Ephemeral) {
+            self.reserve(length + 4096)?;
         }
         self.copy_up(&node, &mut st, u64::MAX)?;
         let Content::Mem(m) = &mut st.content else { unreachable!() };
@@ -1263,9 +1547,9 @@ impl Filesystem for Pavo {
             st.mtime = t;
             st.ctime = t;
         }
-        if st.nlink > 0 {
+        if Self::logs(&mut st) && st.nlink > 0 {
             if let Some(path) = ns.path_of(ino) {
-                self.log(Record::Fallocate { path, obj: node.obj, mode, offset, len: length, mtime: ts(st.mtime) })?;
+                self.log(Record::Fallocate { path, obj: st.obj, mode, offset, len: length, mtime: ts(st.mtime) })?;
             }
         }
         Ok(())
@@ -1311,8 +1595,15 @@ impl Pavo {
             return Err(err(libc::EISDIR));
         }
         let path = ns.child_path(parent, name).ok_or(Errno::ENOENT)?;
+        let class = self.class_of(&mut ns, ino)?;
         let t = now();
-        self.log(Record::Remove { path, obj: node.obj, dir: is_dir, parent_mtime: ts(t) })?;
+        let (obj, in_place) = {
+            let st = node.st.lock().unwrap();
+            (st.obj, Self::eph_in_place(&node, &st))
+        };
+        if class == Class::Persistent || in_place {
+            self.log(Record::Remove { path: path.clone(), obj, dir: is_dir, parent_mtime: ts(t) })?;
+        }
         ns.dirs.get_mut(&parent).unwrap().remove(name);
         ns.unlink_name(ino, parent, name);
         if is_dir {
@@ -1337,7 +1628,433 @@ impl Pavo {
         if dead {
             self.maybe_drop(ino);
         }
+        self.rule_touched(Some(&path));
         Ok(())
+    }
+
+    /// An ephemeral node whose lower copy (from an earlier spill, or from
+    /// before PAVO) sits at the node's path. Deleting or moving such a node
+    /// logs the removal of that copy, so that a stale ignored file can never
+    /// come back after a crash under a name that is no longer ignored.
+    fn eph_in_place(node: &Node, st: &NodeState) -> bool {
+        st.class == Some(Class::Ephemeral) && node.handle.is_some() && !st.moved
+    }
+
+    /// Whether a change to this node is logged; an ephemeral node is marked
+    /// for the next spill instead. A class not yet known logs: an extra
+    /// record is harmless, a missing one would lose data.
+    fn logs(st: &mut NodeState) -> bool {
+        if st.class == Some(Class::Ephemeral) {
+            st.eph_dirty = true;
+            false
+        } else {
+            true
+        }
+    }
+
+    /// After a change to `path`: if it is an ignore file or the index,
+    /// classes may have changed everywhere.
+    fn rule_touched(&self, path: Option<&[u8]>) {
+        let Some(path) = path else { return };
+        let rules = Classifier::is_rule_file(path);
+        let index = Classifier::is_index(path);
+        if !rules && !index {
+            return;
+        }
+        let mut ns = self.ns.write().unwrap();
+        {
+            let mut cl = self.classifier.lock().unwrap();
+            if !cl.enabled() {
+                return;
+            }
+            if rules {
+                cl.invalidate_rules();
+            }
+            if index {
+                cl.invalidate_index();
+            }
+        }
+        if let Err(e) = self.reclassify(&mut ns, ROOT) {
+            log::error!("reclassifying after a change to {}: {e}", String::from_utf8_lossy(path));
+        }
+    }
+
+    /// Recomputes the class of `top` and of every loaded node below it, and
+    /// carries out the transitions (DESIGN.md §7). A node whose class was
+    /// never computed was never changed, so it is in place in the lower
+    /// filesystem; it inherits the old class of its parent.
+    fn reclassify(&self, ns: &mut Ns, top: u64) -> Result<()> {
+        let mut stack: Vec<(u64, Option<Class>)> = vec![(top, None)];
+        while let Some((ino, inherited)) = stack.pop() {
+            let Ok(node) = self.node(ino) else { continue };
+            let cached = node.st.lock().unwrap().class;
+            let old = cached.or(inherited);
+            if ino != ROOT {
+                if ns.path_of(ino).is_some() {
+                    let new = self.classify_node(ns, ino, node.kind == Kind::Dir, None);
+                    match (old, new) {
+                        (Some(Class::Ephemeral), Class::Persistent) => self.adopt(ns, ino)?,
+                        (Some(Class::Persistent), Class::Ephemeral) => {
+                            // The lower copy (after pending writeback) is current.
+                            let mut st = node.st.lock().unwrap();
+                            st.class = Some(Class::Ephemeral);
+                            st.eph_dirty = false;
+                            st.moved = false;
+                        }
+                        _ => {
+                            if cached.is_some() || old.is_some() {
+                                node.st.lock().unwrap().class = Some(new);
+                            }
+                        }
+                    }
+                }
+            }
+            if node.kind == Kind::Dir {
+                if let Some(d) = ns.dirs.get(&ino).filter(|d| d.loaded) {
+                    for (child, _) in d.entries.values() {
+                        stack.push((*child, old));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// An ephemeral node becomes persistent. In place and unchanged, the
+    /// lower filesystem already has it; otherwise it is logged in full, under
+    /// a fresh identity, as a create that replaces whatever stale copy the
+    /// lower filesystem holds at its path (apply.rs).
+    fn adopt(&self, ns: &mut Ns, ino: u64) -> Result<()> {
+        let node = self.node(ino)?;
+        let Some(path) = ns.path_of(ino) else { return Ok(()) };
+        let links: Vec<Vec<u8>> = ns
+            .links
+            .get(&ino)
+            .map(|l| l.iter().skip(1).filter_map(|(p, n)| ns.child_path(*p, n)).collect())
+            .unwrap_or_default();
+        let parent_mtime = self.node(ns.parent_of(ino)).map(|p| p.st.lock().unwrap().mtime).unwrap_or(now());
+        let mut st = node.st.lock().unwrap();
+        if node.handle.is_some() && !st.eph_dirty && !st.moved {
+            st.class = Some(Class::Persistent);
+            return Ok(());
+        }
+        if node.kind == Kind::File {
+            self.copy_up(&node, &mut st, u64::MAX)?;
+        }
+        if node.kind == Kind::Symlink && st.target.is_none() {
+            let h = node.handle.as_ref().ok_or(Errno::EIO)?;
+            let fd = self.lower.open_handle(h, libc::O_PATH | libc::O_NOFOLLOW)?;
+            st.target = Some(sys::readlinkat(fd.as_fd(), c"")?);
+        }
+        let xattrs = self.load_xattrs(&node, &mut st)?.clone();
+        let obj = self.new_obj();
+        st.obj = obj;
+        let mut group = vec![Record::Create {
+            path: path.clone(),
+            obj,
+            kind: node.kind,
+            mode: st.mode & 0o7777,
+            uid: st.uid,
+            gid: st.gid,
+            rdev: st.rdev as u64,
+            target: st.target.clone().unwrap_or_default(),
+            mtime: ts(st.mtime),
+            parent_mtime: ts(parent_mtime),
+        }];
+        let mut group_bytes = 0usize;
+        if let Content::Mem(m) = &st.content {
+            let mut off = 0u64;
+            while off < st.size {
+                let mut chunk = Vec::new();
+                m.read(off, 1 << 20, &mut chunk).map_err(|e| self.mem_err(ino, e))?;
+                if chunk.is_empty() {
+                    break;
+                }
+                let n = chunk.len() as u64;
+                if chunk.iter().any(|&b| b != 0) {
+                    group_bytes += chunk.len();
+                    group.push(Record::Write { path: path.clone(), obj, offset: off, mtime: ts(st.mtime), data: chunk });
+                }
+                // Keep groups well within the log; the whole file is then not
+                // atomic, which only matters for files of many megabytes.
+                if group_bytes >= 32 << 20 {
+                    self.log_group(std::mem::take(&mut group))?;
+                    group_bytes = 0;
+                }
+                off += n;
+            }
+            group.push(Record::SetAttr {
+                path: path.clone(),
+                obj,
+                mode: None,
+                uid: None,
+                gid: None,
+                size: Some(st.size),
+                atime: None,
+                mtime: Some(ts(st.mtime)),
+            });
+        }
+        for (name, value) in xattrs {
+            group.push(Record::SetXattr { path: path.clone(), obj, name, value });
+        }
+        for newpath in links {
+            group.push(Record::Link { path: path.clone(), obj, newpath, parent_mtime: ts(parent_mtime) });
+        }
+        self.log_group(group)?;
+        st.class = Some(Class::Persistent);
+        st.eph_dirty = false;
+        st.moved = false;
+        Ok(())
+    }
+
+    /// The nodes of the subtree at `top`, loaded completely, parents first.
+    fn load_subtree(&self, ns: &mut Ns, top: u64) -> Result<Vec<u64>> {
+        let mut out = Vec::new();
+        let mut stack = vec![top];
+        while let Some(ino) = stack.pop() {
+            out.push(ino);
+            if self.node(ino)?.kind == Kind::Dir {
+                for (child, _) in self.loaded_dir(ns, ino)?.entries.values() {
+                    stack.push(*child);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Brings everything a node needs into memory, so that it no longer
+    /// depends on its lower copy.
+    fn detach(&self, node: &Node, st: &mut NodeState) -> Result<()> {
+        if node.kind == Kind::File {
+            self.copy_up(node, st, u64::MAX)?;
+        }
+        if node.kind == Kind::Symlink && st.target.is_none() {
+            if let Some(h) = &node.handle {
+                let fd = self.lower.open_handle(h, libc::O_PATH | libc::O_NOFOLLOW)?;
+                st.target = Some(sys::readlinkat(fd.as_fd(), c"")?);
+            }
+        }
+        self.load_xattrs(node, st)?;
+        Ok(())
+    }
+
+    /// An ephemeral subtree moves: its lower copies stay behind (and go at
+    /// the next spill), so its content moves into RAM.
+    fn mark_moved(&self, ns: &mut Ns, top: u64) -> Result<()> {
+        for ino in self.load_subtree(ns, top)? {
+            let node = self.node(ino)?;
+            let mut st = node.st.lock().unwrap();
+            self.detach(&node, &mut st)?;
+            st.moved = true;
+        }
+        Ok(())
+    }
+
+    /// A persistent subtree at `path` moves into an ignored place: its
+    /// content moves into RAM, and the returned records remove it from the
+    /// lower filesystem, children first.
+    fn forsake(&self, ns: &mut Ns, top: u64, path: &[u8]) -> Result<Vec<Record>> {
+        let nodes = self.load_subtree(ns, top)?;
+        let mut recs = Vec::new();
+        let base = ns.path_of(top).ok_or(Errno::ENOENT)?;
+        let t = ts(now());
+        for &ino in nodes.iter().rev() {
+            let class = self.class_of(ns, ino)?;
+            let node = self.node(ino)?;
+            let mut st = node.st.lock().unwrap();
+            self.detach(&node, &mut st)?;
+            if class == Class::Persistent {
+                let p = ns.path_of(ino).ok_or(Errno::ENOENT)?;
+                let mut rel = path.to_vec();
+                rel.extend_from_slice(&p[base.len()..]);
+                recs.push(Record::Remove { path: rel, obj: st.obj, dir: node.kind == Kind::Dir, parent_mtime: t });
+            }
+            st.class = Some(Class::Ephemeral);
+            st.eph_dirty = true;
+            st.moved = true;
+        }
+        Ok(recs)
+    }
+
+    /// Writes the ephemeral state to the lower filesystem at a clean unmount,
+    /// after writeback has drained (DESIGN.md §7). The lower filesystem then
+    /// holds exactly what the mount showed, ignored files included.
+    ///
+    /// Every lower entry the overlay does not have is a leftover ephemeral
+    /// object (the persistent ones are all applied by now) and is deleted.
+    /// Ephemeral objects that are new, changed or moved are rewritten whole.
+    /// Their paths go to `.pavo/spilling` first, so that recovery can delete
+    /// a half-written spill instead of trusting it.
+    pub fn spill(&self) -> io::Result<()> {
+        if !self.classifier.lock().unwrap().enabled() {
+            return Ok(());
+        }
+        let mut ns = self.ns.write().unwrap();
+        let mut deletes: Vec<Vec<u8>> = Vec::new();
+        let mut writes: Vec<u64> = Vec::new();
+        let mut touch: Vec<u64> = Vec::new();
+        let mut stack = vec![ROOT];
+        while let Some(d) = stack.pop() {
+            if !ns.dirs.get(&d).is_some_and(|x| x.loaded) {
+                continue;
+            }
+            let Some(dpath) = ns.path_of(d) else { continue };
+            let lower_names: HashSet<Vec<u8>> = match self.lower.open_path(&dpath, libc::O_RDONLY | libc::O_DIRECTORY) {
+                Ok(fd) => sys::read_dir(fd.as_fd())?
+                    .into_iter()
+                    .map(|e| e.name)
+                    .filter(|n| !(d == ROOT && n == lower::META_DIR))
+                    .collect(),
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => HashSet::new(),
+                Err(e) => return Err(e),
+            };
+            let entries: Vec<(Vec<u8>, u64)> =
+                ns.dirs[&d].entries.iter().map(|(n, (i, _))| (n.as_bytes().to_vec(), *i)).collect();
+            let names: HashSet<&Vec<u8>> = entries.iter().map(|(n, _)| n).collect();
+            for n in &lower_names {
+                if !names.contains(n) {
+                    deletes.push(join_path(&dpath, n));
+                }
+            }
+            for (name, ino) in &entries {
+                let class = self.class_of(&mut ns, *ino).map_err(errno_io)?;
+                let node = self.node(*ino).map_err(errno_io)?;
+                let (dirty, moved) = {
+                    let st = node.st.lock().unwrap();
+                    (st.eph_dirty, st.moved)
+                };
+                let in_place = node.handle.is_some() && !moved && lower_names.contains(name);
+                if class == Class::Ephemeral && !(in_place && (!dirty || node.kind == Kind::Dir)) {
+                    if lower_names.contains(name) {
+                        deletes.push(join_path(&dpath, name));
+                    }
+                    writes.push(*ino);
+                    continue;
+                }
+                if class == Class::Ephemeral && dirty {
+                    touch.push(*ino); // a directory whose attributes changed
+                }
+                if node.kind == Kind::Dir {
+                    stack.push(*ino);
+                }
+            }
+        }
+        if deletes.is_empty() && writes.is_empty() && touch.is_empty() {
+            return Ok(());
+        }
+        // Everything to be written must not depend on lower copies we are
+        // about to delete.
+        let mut subtrees: Vec<(u64, Vec<u8>)> = Vec::new();
+        for &ino in &writes {
+            for n in self.load_subtree(&mut ns, ino).map_err(errno_io)? {
+                let node = self.node(n).map_err(errno_io)?;
+                let mut st = node.st.lock().unwrap();
+                self.detach(&node, &mut st).map_err(errno_io)?;
+            }
+            subtrees.push((ino, ns.path_of(ino).ok_or(io::Error::from_raw_os_error(libc::ENOENT))?));
+        }
+        let mut marker = String::new();
+        for (_, p) in &subtrees {
+            marker.push_str(&hex(p));
+            marker.push('\n');
+        }
+        let mfd = sys::openat_beneath(self.lower.root(), SPILLING, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o600)?;
+        sys::pwrite_all(mfd.as_fd(), marker.as_bytes(), 0)?;
+        sys::fdatasync(mfd.as_fd())?;
+        drop(mfd);
+        self.lower.syncfs()?;
+        for p in &deletes {
+            remove_lower(&self.lower, p)?;
+        }
+        let mut written: HashMap<u64, Vec<u8>> = HashMap::new();
+        for (ino, path) in &subtrees {
+            self.spill_subtree(&ns, *ino, path, &mut written)?;
+        }
+        for ino in touch {
+            if let Some(path) = ns.path_of(ino) {
+                let node = self.node(ino).map_err(errno_io)?;
+                let st = node.st.lock().unwrap();
+                let (dir, name) = self.lower.parent(&path)?;
+                set_attrs(dir.as_fd(), &name, node.kind, &st)?;
+            }
+        }
+        self.lower.syncfs()?;
+        let c = cstr(SPILLING)?;
+        // SAFETY: valid C string.
+        sys::cvt(unsafe { libc::unlinkat(std::os::fd::AsRawFd::as_raw_fd(&self.lower.root()), c.as_ptr(), 0) })?;
+        self.lower.syncfs()?;
+        Ok(())
+    }
+
+    fn spill_subtree(&self, ns: &Ns, ino: u64, path: &[u8], written: &mut HashMap<u64, Vec<u8>>) -> io::Result<()> {
+        let node = self.node(ino).map_err(errno_io)?;
+        let (dir, name) = self.lower.parent(path)?;
+        let dfd = std::os::fd::AsRawFd::as_raw_fd(&dir);
+        if let Some(first) = written.get(&ino) {
+            // Another name of a file already written: a hard link.
+            let (fdir, fname) = self.lower.parent(first)?;
+            // SAFETY: valid C strings and descriptors.
+            sys::cvt(unsafe {
+                libc::linkat(std::os::fd::AsRawFd::as_raw_fd(&fdir), fname.as_ptr(), dfd, name.as_ptr(), 0)
+            })?;
+            return Ok(());
+        }
+        let st = node.st.lock().unwrap();
+        // SAFETY (all calls below): valid C strings and descriptors.
+        match node.kind {
+            Kind::Dir => {
+                sys::cvt(unsafe { libc::mkdirat(dfd, name.as_ptr(), 0o700) })?;
+            }
+            Kind::File => {
+                let fd = sys::cvt(unsafe {
+                    libc::openat(dfd, name.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, 0o600)
+                })?;
+                // SAFETY: fresh descriptor we own.
+                let fd: OwnedFd = unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) };
+                if let Content::Mem(m) = &st.content {
+                    let mut off = 0u64;
+                    while off < st.size {
+                        let mut chunk = Vec::new();
+                        m.read(off, 1 << 20, &mut chunk).map_err(|e| match e {
+                            memfile::Error::Io(e) => e,
+                            memfile::Error::Corrupt(_) => io::Error::from_raw_os_error(libc::EIO),
+                        })?;
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        if chunk.iter().any(|&b| b != 0) {
+                            sys::pwrite_all(fd.as_fd(), &chunk, off)?;
+                        }
+                        off += chunk.len() as u64;
+                    }
+                }
+                sys::ftruncate(fd.as_fd(), st.size)?;
+                written.insert(ino, path.to_vec());
+            }
+            Kind::Symlink => {
+                let t = cstr(st.target.as_deref().unwrap_or_default())?;
+                sys::cvt(unsafe { libc::symlinkat(t.as_ptr(), dfd, name.as_ptr()) })?;
+                written.insert(ino, path.to_vec());
+            }
+            Kind::Fifo | Kind::Socket | Kind::Char | Kind::Block => {
+                sys::cvt(unsafe { libc::mknodat(dfd, name.as_ptr(), st.mode, st.rdev as libc::dev_t) })?;
+                written.insert(ino, path.to_vec());
+            }
+        }
+        if node.kind == Kind::Dir {
+            let children: Vec<(Vec<u8>, u64)> = ns
+                .dirs
+                .get(&ino)
+                .map(|d| d.entries.iter().map(|(n, (i, _))| (n.as_bytes().to_vec(), *i)).collect())
+                .unwrap_or_default();
+            drop(st);
+            for (n, child) in children {
+                self.spill_subtree(ns, child, &join_path(path, &n), written)?;
+            }
+            let st = node.st.lock().unwrap();
+            return set_attrs(dir.as_fd(), &name, node.kind, &st);
+        }
+        set_attrs(dir.as_fd(), &name, node.kind, &st)
     }
 
     fn readdir_common(&self, _ctx: &Ctx, ino: u64, _fh: u64, offset: u64, out: &mut DirBuf) -> Result<()> {
@@ -1391,6 +2108,52 @@ fn read_xattrs(dir: std::os::fd::BorrowedFd, name: &std::ffi::CStr) -> io::Resul
         }
     }
     Ok(map)
+}
+
+const SPILLING: &[u8] = b".pavo/spilling";
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn join_path(dir: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut p = dir.to_vec();
+    if !p.is_empty() {
+        p.push(b'/');
+    }
+    p.extend_from_slice(name);
+    p
+}
+
+fn errno_io(e: Errno) -> io::Error {
+    io::Error::from_raw_os_error(e.0)
+}
+
+/// Removes a lower path and everything below it; a missing path is fine.
+fn remove_lower(lower: &Lower, path: &[u8]) -> io::Result<()> {
+    let (dir, name) = match lower.parent(path) {
+        Ok(p) => p,
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    crate::apply::remove_tree(dir.as_fd(), &name)
+}
+
+/// Sets owner, mode, xattrs and times of `dir/name` from a node's state.
+fn set_attrs(dir: std::os::fd::BorrowedFd, name: &std::ffi::CStr, kind: Kind, st: &NodeState) -> io::Result<()> {
+    let dfd = std::os::fd::AsRawFd::as_raw_fd(&dir);
+    // SAFETY: valid C strings and descriptors.
+    sys::cvt(unsafe { libc::fchownat(dfd, name.as_ptr(), st.uid, st.gid, libc::AT_SYMLINK_NOFOLLOW) })?;
+    if kind != Kind::Symlink {
+        // SAFETY: as above; not a symlink, so following is harmless.
+        sys::cvt(unsafe { libc::fchmodat(dfd, name.as_ptr(), st.mode & 0o7777, 0) })?;
+    }
+    if let Some(x) = &st.xattrs {
+        for (k, v) in x {
+            sys::setxattrat(dir, name, &cstr(k)?, v, 0)?;
+        }
+    }
+    sys::utimensat(dir, name, Some((st.atime.sec, st.atime.nsec)), Some((st.mtime.sec, st.mtime.nsec)))
 }
 
 fn add_dot(out: &mut DirBuf, plus: bool, ino: u64, cookie: u64, name: &str) -> bool {
