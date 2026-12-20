@@ -7,10 +7,10 @@ copied into the clone underneath later, off the critical path. Files that git
 ignores never touch the log.
 
 License: Apache-2.0 OR MIT. Nothing GPL is linked into PAVO. The git-side
-changes (§10) are GPLv2 like the rest of git, and the two talk only over a
+changes (§11) are GPLv2 like the rest of git, and the two talk only over a
 socket protocol.
 
-Status: design, plus `pavo-probe` (§13), which shows that the kernel features
+Status: design, plus `pavo-probe` (§14), which shows that the kernel features
 the design depends on work on the development host.
 
 ## 1. Goals
@@ -25,6 +25,9 @@ the design depends on work on the development host.
 4. Files ignored by git are not persisted through the log. Losing them in a
    hard reboot is acceptable.
 5. git itself is changed, on its `master` branch, to cooperate with PAVO.
+6. Every block of file data in PAVO's RAM tier carries a crc32c, on machines
+   with and without ECC memory. Corrupt data is repaired or reported, and is
+   never persisted without being detected.
 
 Non-goals: network or distributed operation, sharing one clone between
 machines, and access to the lower filesystem by anything other than PAVO
@@ -38,10 +41,12 @@ while it is mounted.
 | Default durability | `standard`: POSIX, durable at `fsync` (§5) |
 | Log device | A dedicated NVMe partition in production. A preallocated file opened with O_DIRECT is acceptable for development |
 | Ignored files after a crash | `discard-dirty` (§7) |
+| Checksums on RAM data | crc32c per 4 KiB block, level `serve` on every host whether or not it has ECC (§10) |
+| CRC library | `crc-fast` (MIT/Apache), which uses VPCLMULQDQ where available (§10.5) |
 | Privilege | `pavod` runs as root, or with CAP_SYS_ADMIN, because FUSE passthrough requires it |
 | FUSE layer | Our own `/dev/fuse` protocol code, not libfuse |
 | git library inside `pavod` | gitoxide crates (MIT/Apache), not libgit2 |
-| Kernel caching | Long entry and attr timeouts with explicit invalidation. **No `writeback_cache`**, because the kernel refuses passthrough when it is on (§13) |
+| Kernel caching | Long entry and attr timeouts with explicit invalidation. **No `writeback_cache`**, because the kernel refuses passthrough when it is on (§14) |
 
 ## 3. Architecture
 
@@ -95,18 +100,22 @@ while it is mounted.
 - **How passthrough is chosen when a file is opened:**
   - Ephemeral file: passthrough for both reads and writes, to its memfd, or to
     the lower file once it has been spilled. This is tmpfs speed for build
-    outputs.
+    outputs. The daemon checksums the file when its last writer closes (§10.3).
+    At integrity level `paranoid`, ephemeral writes go through `pavod` instead.
   - Clean file opened read-only: passthrough to the lower file.
-  - Fully resident file opened read-only: passthrough to its memfd.
+  - Fully resident file opened read-only: passthrough to its memfd only at
+    integrity level `persist`. At the default level `serve`, `pavod` serves
+    these reads so it can verify them (§10.2).
   - Persistent file opened for writing: served by `pavod`, because the daemon
     must see the bytes to log them.
   - Partly resident large file: served by `pavod`, because its memfd has holes.
 
 ## 5. Write path and durability
 
-- **Critical path.** A `WRITE` copies the data into the inode's memfd, appends a
-  record to the calling worker's log buffer, and replies. No I/O happens before
-  the reply.
+- **Critical path.** A `WRITE` computes the CRCs of the 4 KiB blocks it covers
+  in one pass over the request buffer, copies the data into the inode's memfd,
+  appends a record (data plus those CRCs) to the calling worker's log buffer,
+  and replies. No I/O happens before the reply.
 - **No `writeback_cache`.** Each `write(2)` on a persistent file reaches the
   daemon as its own request. That is the price of keeping passthrough, and it
   also means the log sees the order of writes exactly.
@@ -131,11 +140,15 @@ while it is mounted.
 - Each record header is `{lsn, epoch, type, len, crc32c}`. The epoch counts
   wraps of the log, and replay stops at the first record whose CRC or epoch does
   not match.
+- A data record carries the CRC of each 4 KiB block it covers. The record's own
+  CRC covers the header and that CRC array, not the data, so the data is
+  checksummed only once, on arrival. Recovery checks data by recomputing the
+  block CRCs and comparing them with the array.
 - Records are logical, not block images, because the layer below is a
   filesystem rather than a block device:
   - namespace operations keyed by stable inode id: create, mkdir, symlink,
     link, unlink, rmdir, rename (all flags), tmpfile;
-  - data extents: `{ino, offset, bytes}`;
+  - data extents: `{ino, offset, bytes, block CRCs}`;
   - truncate, fallocate, setattr, setxattr, removexattr;
   - class transitions, writeback progress, checkpoints.
 
@@ -150,7 +163,7 @@ while it is mounted.
   atomic save). The log stores only the 4K blocks that differ from the file
   being replaced. This matters because git rewrites the whole index on most
   commands.
-- **Blob records for lazy checkout** (§10.2). The content is
+- **Blob records for lazy checkout** (§11.2). The content is
   `{blob OID, mode}`, about 100 bytes per file.
 
 ### 6.3 Space
@@ -197,6 +210,9 @@ configurable, with 8–16 GiB as the starting point.
   filesystem.
 - **Ordering.** Namespace operations are applied in LSN order. File data can be
   written in any order once its directory entry exists.
+- **Verification.** Every block is checked against its CRC before it is written
+  to the lower filesystem, and so is every ephemeral block before it is
+  spilled (§10.3).
 - **Atomic replacement.** New content is written with stage + `rename` from
   `.pavo/stage/`. For a large file with a small edit, writeback reflinks the
   file (FICLONE on XFS or btrfs, block cloning on ZFS), patches the changed
@@ -219,14 +235,120 @@ configurable, with 8–16 GiB as the starting point.
 
 1. Read both superblocks and use the newer valid one.
 2. Scan from the checkpoint until the CRC or epoch breaks.
-3. Rebuild the dirty state in RAM. Recovery does not write to the lower
-   filesystem directly.
+3. Rebuild the dirty state in RAM, with block CRCs taken from the records.
+   Recovery does not write to the lower filesystem directly.
 4. Apply the crash policy for ignored files (§7).
 5. Mount. Writeback drains as usual.
 
 `pavo recover` does steps 1–4 and then a full drain, without mounting.
 
-## 10. git integration
+## 10. Integrity of RAM-resident data
+
+PAVO keeps data in RAM longer than a disk filesystem does, and some of it (the
+ephemeral class) has no other copy. It also runs on laptops and desktops
+without ECC memory. So every 4 KiB block of file data in the RAM tier carries a
+crc32c from the moment it enters until it leaves.
+
+### 10.1 What is covered
+
+| Where the bytes are | Covered |
+|---|---|
+| RAM-tier blocks that arrived through `pavod` | Yes, from arrival until they leave |
+| A `/dev/fuse` request buffer before its CRC pass | No. The window is one pass, right after `read(2)` returns |
+| An ephemeral memfd while a passthrough writer has it open | No, until the last writer closes and the file is checksummed |
+| Kernel page cache (FUSE's, the lower filesystem's, passthrough pages) | No. It is kernel memory with the same exposure as under any filesystem; ZFS's ARC is not rechecked either |
+| Log records | Yes, by the record CRC and the block-CRC array |
+| In-memory metadata: inode records, directory blocks, extent maps | Yes. Each record has a CRC, updated on every change and checked before it is logged or written back |
+| The lower filesystem | Its own checksums where it has them (ZFS, btrfs), plus the optional sidecar in §10.6 |
+
+The guarantees:
+
+- Data corrupted in PAVO's RAM never reaches the log or the lower filesystem
+  without being detected.
+- At the default level, every byte that `pavod` hands to an application from
+  the RAM tier is verified as it is handed over.
+
+### 10.2 Levels
+
+| Level | Writes to ephemeral files | Reads of resident persistent files | For |
+|---|---|---|---|
+| `persist` | Passthrough; checksummed at last close | Passthrough to the memfd, not verified at read time | ECC machines that want maximum speed |
+| `serve` (default) | Passthrough; checksummed at last close | Served by `pavod` and verified | Every host |
+| `paranoid` | Through `pavod`, checksummed on arrival | Served by `pavod` and verified, with FOPEN_DIRECT_IO so that re-reads cannot come from the kernel page cache unverified | Suspect hardware, or confirming a suspicion |
+
+- **Clean files.** At every level, reads of clean files pass through to the
+  lower file. Those pages belong to the lower filesystem, exactly as they would
+  without PAVO.
+- **`serve` and the page cache.** At `serve`, a verified read also fills the
+  FUSE page cache, and later hits on that cache are kernel memory.
+- **`paranoid` and mmap.** Even at `paranoid`, an mmap of a direct-I/O file
+  (FUSE_DIRECT_IO_ALLOW_MMAP) is served from the page cache, so reads through
+  that mapping are not verified.
+
+### 10.3 When CRCs are computed and checked
+
+- **Computed:**
+  - when a WRITE arrives: one pass over the request buffer, whose result also
+    goes into the log record (§6.1);
+  - when a block is loaded from the lower filesystem or the log;
+  - when the last writer of an ephemeral file closes it: one pass over its
+    memfd.
+- **Partial-block writes.** The old block is verified before the new bytes are
+  merged and the CRC is recomputed. Otherwise a write could bless corrupt
+  neighbouring bytes.
+- **Checked:**
+  - on every read that `pavod` serves;
+  - before writeback, and before an ephemeral block is spilled;
+  - continuously by the scrubber.
+- **Scrubber.** A background thread walks every resident block under a rate
+  limit, 1 GiB/s by default. At the speeds in §10.5 that is about 3% of one
+  core, and it covers a 64 GiB RAM tier in about a minute.
+
+### 10.4 Repair
+
+| Block | Second copy | On a mismatch |
+|---|---|---|
+| Dirty persistent block | Its log record. The log tail never passes data that has not been written back | Re-read it from the log, check the record, replace the block |
+| Clean resident block (warm set, copied up) | The lower filesystem | Re-read it from the lower filesystem and check it against the stored CRC |
+| Ephemeral block | None | Return EIO for that block, mark the file corrupt and never spill it. The crash-policy machinery deletes it, so the build regenerates it |
+
+- **When the CRC was the flipped bit.** If the re-read data matches the RAM
+  copy, the flipped bit was in the CRC, and the CRC is corrected.
+- **Finding a dirty block's record.** `pavod` keeps the log location of each
+  dirty block, 8 bytes per 4 KiB.
+- **Reporting.** Every event is counted and shown by `pavo status`. Repeated
+  events produce a warning that the machine's RAM may be failing.
+
+### 10.5 Cost
+
+Measured on the development host (AMD EPYC 9354P), one pinned core, a 64 MiB buffer,
+one run per row (indicative only):
+
+| Library | 4 KiB blocks | 64 KiB blocks | 1 MiB blocks |
+|---|---|---|---|
+| `crc-fast` 1.10 (VPCLMULQDQ) | 34.8 GiB/s, 110 ns/block | 41.0 GiB/s | 39.5 GiB/s |
+| `crc32c` 0.6 (SSE4.2) | 19.7 GiB/s, 194 ns/block | 16.3 GiB/s | 16.0 GiB/s |
+
+- **Per write.** One 4 KiB write costs about 110 ns of CRC work. Even with
+  128 KiB requests, the daemon path costs about 2 µs per 4 KiB (§14), so
+  checksums add about 5% at most, and less for small requests, whose round
+  trip costs more.
+- **No CRC combining.** Both libraries' CRC-combine functions take about 10 µs
+  per call, because they recompute the shift operator on every call. That is
+  why log records protect their block-CRC array rather than combining the CRCs
+  into one (§6.1). A combine for a fixed length could use a precomputed
+  constant and one carry-less multiply, should one ever be needed.
+- **Memory.** 4 bytes per 4 KiB block (0.1%), plus 8 bytes per dirty block for
+  the repair pointer.
+
+### 10.6 Optional: CRCs in the lower filesystem
+
+ext4 and XFS do not checksum file data. For those, writeback can store each
+file's block-CRC array in `.pavo/crc/<id>`. A later load from the lower
+filesystem can then be checked end to end, so silent corruption on disk is
+caught too. Off by default; planned for P4.
+
+## 11. git integration
 
 The changes are a patch series on git's `master`, written as generic features
 so they can go upstream. PAVO runs without any of them, just more slowly.
@@ -252,14 +374,14 @@ so they can go upstream. PAVO runs without any of them, just more slowly.
    between PAVO and the lower filesystem. After an unmount, git re-stats each
    changed file once. `core.checkStat=minimal` avoids this.
 
-## 11. FUSE layer
+## 12. FUSE layer
 
 - **Protocol code.** `/dev/fuse` is spoken directly, as `pavo-probe` already
   does. libfuse is LGPL and adds nothing we need. `pavod` runs as root, so it
   calls mount(2) itself and never needs `fusermount3`.
 - **Queues.** One cloned fd per core (`FUSE_DEV_IOC_CLONE`). FUSE-over-io_uring
   comes later: it is compiled into the development host's kernel but switched off
-  (`fuse.enable_uring=N`), so the kernel does not offer it (§13).
+  (`fuse.enable_uring=N`), so the kernel does not offer it (§14).
 - **Passthrough.** Backing files are registered with
   `FUSE_DEV_IOC_BACKING_OPEN` and released at the last close.
 - **Caching.** `pavod` is the only writer, so entry and attr timeouts are
@@ -270,7 +392,7 @@ so they can go upstream. PAVO runs without any of them, just more slowly.
   with an atomic fetch-add, a single group-commit thread drives io_uring, and a
   separate pool of workers does writeback.
 
-## 12. Testing and benchmarks
+## 13. Testing and benchmarks
 
 - **Correctness.** pjdfstest, xfstests' generic group over FUSE, fsx, and
   proptest model checks against an in-memory reference filesystem.
@@ -280,6 +402,10 @@ so they can go upstream. PAVO runs without any of them, just more slowly.
   - The invariant checked: after recovery, everything that was acknowledged
     durable is present, and the lower filesystem is a valid clone after the
     drain.
+- **Integrity.** A debug-only interface flips bits in RAM-tier blocks, in
+  CRCs, and in in-memory metadata. The tests check that each flip is detected,
+  on read, by the scrubber or at writeback, and repaired or reported as §10.4
+  says. No flipped bit may reach the log or the lower filesystem undetected.
 - **Benchmarks.** Against native ext4 and ZFS, tmpfs and overlayfs, always with
   a control arm run alongside:
   - `git status` and `git checkout` on Linux-sized and Chromium-sized repos;
@@ -289,7 +415,7 @@ so they can go upstream. PAVO runs without any of them, just more slowly.
   (ZFS). During development the log is a preallocated O_DIRECT file on the ext4
   array.
 
-## 13. Kernel feature check (`pavo-probe`)
+## 14. Kernel feature check (`pavo-probe`)
 
 `crates/pavo-probe` mounts a one-file FUSE filesystem straight on `/dev/fuse`
 and checks passthrough by counting the READ and WRITE requests that reach the
@@ -320,12 +446,12 @@ Conclusions:
 - **FUSE-over-io_uring is not offered** while `fuse.enable_uring=N`. Testing it
   needs `/sys/module/fuse/parameters/enable_uring` set to `Y`.
 
-## 14. Phases
+## 15. Phases
 
 | Phase | Scope |
 |---|---|
 | P0 | A FUSE filesystem that only passes through to the lower filesystem, covering every operation. Measure the FUSE overhead per operation type |
-| P1 | RAM tier, log, writeback and recovery, with the crash-test harness |
+| P1 | RAM tier with block CRCs, log, writeback, recovery and the scrubber, with the crash-test and bit-flip harnesses |
 | P2 | Classifier and the ephemeral class |
 | P3 | fsmonitor: the hook program first, then the git patch |
 | P4 | Ordered-data mode, delta records, lazy checkout |
