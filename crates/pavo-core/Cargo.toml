@@ -11,4 +11,10 @@ publish = false
 libc.workspace = true
 log.workspace = true
 crc-fast.workspace = true
+gix-ignore.workspace = true
+gix-index.workspace = true
+gix-glob.workspace = true
+bstr.workspace = true
+filetime.workspace = true
+gix-hash.workspace = true
 pavo-fuse = { path = "../pavo-fuse" }

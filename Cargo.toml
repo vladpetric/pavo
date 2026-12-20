@@ -14,6 +14,12 @@ log = "0.4"
 env_logger = "0.11"
 crc-fast = "1.10"
 clap = { version = "4.5", features = ["derive"] }
+gix-ignore = "0.25"
+gix-index = "0.59"
+gix-glob = "0.30"
+bstr = "1.14"
+filetime = "0.2"
+gix-hash = { version = "0.29", features = ["sha1", "sha256"] }
 
 [profile.release]
 debug = 1
