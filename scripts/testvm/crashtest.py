@@ -469,6 +469,13 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
                 import difflib
                 for l in list(difflib.unified_diff(history[-1].splitlines(), got.splitlines(), "mount", "lower after clean unmount", lineterm=""))[:40]:
                     print("   ", l)
+                diffpaths = {l[1:].split(" ", 1)[0] for l in difflib.unified_diff(history[-1].splitlines(), got.splitlines(), lineterm="") if l[:1] in "+-" and not l.startswith(("+++", "---"))}
+                diffpaths |= {p for l in (history[-1] + got).splitlines() if l.startswith("LINKS ") for p in l.split()[1:]}
+                base = lambda p: p.rsplit("/", 1)[-1]
+                names = {base(p) for p in diffpaths if p != "LINKS"}
+                for idx, o, res in oplog:
+                    if any(isinstance(x, str) and (base(x) in names or x in diffpaths) for x in o[1:3]) or o[0].startswith("ignore"):
+                        print(f"    op->{idx}: {o} {res}")
                 raise Failure(f"round {round_no} cycle {cycle}: lower differs from the mount after a clean unmount")
             if verbose:
                 print(f"  cycle {cycle}: clean unmount, lower matches")

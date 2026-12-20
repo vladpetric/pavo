@@ -660,25 +660,37 @@ impl Pavo {
 
     /// A node's class from all its names (as they are, or with `extra` added):
     /// a file with any name git does not ignore is persistent.
+    ///
+    /// Also puts the node's kept names first: log records name a file by its
+    /// first name (`Ns::path_of`), which must be one the lower filesystem has.
     fn classify_node(&self, ns: &mut Ns, ino: u64, is_dir: bool, extra: Option<&[u8]>) -> Class {
-        let mut paths: Vec<Vec<u8>> = ns
-            .links
-            .get(&ino)
-            .map(|l| l.iter().filter_map(|(p, n)| ns.child_path(*p, n)).collect())
-            .unwrap_or_default();
         if ino == ROOT {
             return Class::Persistent;
         }
-        paths.extend(extra.map(|e| e.to_vec()));
-        if paths.is_empty() {
-            return Class::Persistent;
-        }
-        for p in paths {
-            if self.classify_path(ns, &p, is_dir) == Class::Persistent {
-                return Class::Persistent;
+        let links: Vec<(u64, OsString)> = ns.links.get(&ino).cloned().unwrap_or_default();
+        let mut kept = Vec::new();
+        let mut ignored = Vec::new();
+        for (p, n) in links {
+            let Some(path) = ns.child_path(p, &n) else { continue };
+            if self.classify_path(ns, &path, is_dir) == Class::Persistent {
+                kept.push((p, n));
+            } else {
+                ignored.push((p, n));
             }
         }
-        Class::Ephemeral
+        let any_kept = !kept.is_empty();
+        if extra.is_none() && any_kept && !ignored.is_empty() {
+            kept.extend(ignored);
+            ns.links.insert(ino, kept);
+        }
+        if any_kept {
+            return Class::Persistent;
+        }
+        match extra {
+            Some(e) => self.classify_path(ns, e, is_dir),
+            None if ns.links.get(&ino).is_none_or(|l| l.is_empty()) => Class::Persistent,
+            None => Class::Ephemeral,
+        }
     }
 
     /// `class_of` for operations that hold only a read lock on `ns`: the
@@ -1268,6 +1280,8 @@ impl Filesystem for Pavo {
         ns.links.entry(ino).or_default().push((newparent, newname.to_os_string()));
         if class == Class::Ephemeral && name_class == Class::Persistent {
             self.reclassify(&mut ns, ino)?;
+        } else {
+            self.classify_node(&mut ns, ino, false, None);
         }
         drop(ns);
         self.touch_dir(newparent, t)?;
@@ -1766,10 +1780,15 @@ impl Pavo {
             .map(|l| l.iter().filter_map(|(p, n)| ns.child_path(*p, n)).collect())
             .unwrap_or_default();
         let mut links = Vec::new();
+        let mut others = Vec::new();
         for p in all {
-            if p != path && self.classify_path(ns, &p, node.kind == Kind::Dir) == Class::Persistent {
-                links.push(p);
+            if p == path {
+                continue;
             }
+            if self.classify_path(ns, &p, node.kind == Kind::Dir) == Class::Persistent {
+                links.push(p.clone());
+            }
+            others.push(p);
         }
         let parent_mtime = self.node(ns.parent_of(ino)).map(|p| p.st.lock().unwrap().mtime).unwrap_or(now());
         let mut st = node.st.lock().unwrap();
@@ -1786,9 +1805,17 @@ impl Pavo {
             st.target = Some(sys::readlinkat(fd.as_fd(), c"")?);
         }
         let xattrs = self.load_xattrs(&node, &mut st)?.clone();
+        // The old lower copy may still sit under the other names: remove it
+        // there (by its old identity), or the links below would find those
+        // names taken. The create replaces it under `path`.
+        let old = st.obj;
+        let mut group: Vec<Record> = others
+            .iter()
+            .map(|p| Record::Remove { path: p.clone(), obj: old, dir: false, parent_mtime: ts(parent_mtime) })
+            .collect();
         let obj = self.new_obj();
         st.obj = obj;
-        let mut group = vec![Record::Create {
+        group.push(Record::Create {
             path: path.clone(),
             obj,
             kind: node.kind,
@@ -1799,7 +1826,7 @@ impl Pavo {
             target: st.target.clone().unwrap_or_default(),
             mtime: ts(st.mtime),
             parent_mtime: ts(parent_mtime),
-        }];
+        });
         let mut group_bytes = 0usize;
         if let Content::Mem(m) = &st.content {
             let mut off = 0u64;
@@ -1930,7 +1957,8 @@ impl Pavo {
         }
         let mut ns = self.ns.write().unwrap();
         let mut deletes: Vec<Vec<u8>> = Vec::new();
-        let mut writes: Vec<u64> = Vec::new();
+        // (node, the path of this name): a file may have several.
+        let mut writes: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut touch: Vec<u64> = Vec::new();
         let mut links_to_make: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut stack = vec![ROOT];
@@ -1968,16 +1996,24 @@ impl Pavo {
                     if lower_names.contains(name) {
                         deletes.push(join_path(&dpath, name));
                     }
-                    writes.push(*ino);
+                    writes.push((*ino, join_path(&dpath, name)));
                     continue;
                 }
                 if class == Class::Ephemeral && dirty {
                     touch.push(*ino); // a directory whose attributes changed
                 }
-                if class == Class::Persistent && node.kind != Kind::Dir && !lower_names.contains(name) {
-                    // An ignored name of a persistent file: link it to the
-                    // file's lower copy (writeback has made every kept name).
-                    links_to_make.push((*ino, join_path(&dpath, name)));
+                if class == Class::Persistent && node.kind != Kind::Dir {
+                    // An ignored name of a persistent file must be a link to
+                    // the file's lower copy (writeback made every kept name).
+                    let path = join_path(&dpath, name);
+                    if !lower_names.contains(name) {
+                        links_to_make.push((*ino, path));
+                    } else if let Some(kept) = self.persistent_name(&mut ns, *ino).filter(|k| *k != path) {
+                        if !same_lower_inode(&self.lower, &path, &kept) {
+                            deletes.push(path.clone());
+                            links_to_make.push((*ino, path));
+                        }
+                    }
                 }
                 if node.kind == Kind::Dir {
                     stack.push(*ino);
@@ -1993,8 +2029,8 @@ impl Pavo {
         // Persistent files that also have a name inside a rewritten ignored
         // subtree: that name becomes a link to the kept copy.
         let mut persistent_in_subtrees: HashMap<u64, Vec<u8>> = HashMap::new();
-        for &ino in &writes {
-            for n in self.load_subtree(&mut ns, ino).map_err(errno_io)? {
+        for (ino, path) in &writes {
+            for n in self.load_subtree(&mut ns, *ino).map_err(errno_io)? {
                 let node = self.node(n).map_err(errno_io)?;
                 if node.kind != Kind::Dir && self.class_of(&mut ns, n).map_err(errno_io)? == Class::Persistent {
                     if let Some(kept) = self.persistent_name(&mut ns, n) {
@@ -2005,7 +2041,7 @@ impl Pavo {
                 let mut st = node.st.lock().unwrap();
                 self.detach(&node, &mut st).map_err(errno_io)?;
             }
-            subtrees.push((ino, ns.path_of(ino).ok_or(io::Error::from_raw_os_error(libc::ENOENT))?));
+            subtrees.push((*ino, path.clone()));
         }
         let mut marker = String::new();
         for (_, p) in &subtrees {
@@ -2203,6 +2239,16 @@ fn join_path(dir: &[u8], name: &[u8]) -> Vec<u8> {
 
 fn errno_io(e: Errno) -> io::Error {
     io::Error::from_raw_os_error(e.0)
+}
+
+/// Whether two lower paths name the same inode.
+fn same_lower_inode(lower: &Lower, a: &[u8], b: &[u8]) -> bool {
+    let st = |p: &[u8]| -> Option<(u64, u64)> {
+        let (d, n) = lower.parent(p).ok()?;
+        let s = sys::fstatat(d.as_fd(), &n, libc::AT_SYMLINK_NOFOLLOW).ok()?;
+        Some((s.st_dev, s.st_ino))
+    };
+    matches!((st(a), st(b)), (Some(x), Some(y)) if x == y)
 }
 
 /// Removes a lower path and everything below it; a missing path is fine.
