@@ -9,7 +9,10 @@
 //!
 //! Wire format (little endian):
 //!   header: magic u32, crc u32, lsn u64, epoch u32, len u32, kind u16,
-//!           flags u16, reserved u32   (32 bytes)
+//!           flags u16, instance u32   (32 bytes)
+//! `epoch` and `instance` come from the log's `stamp` (log.rs): records
+//! written under another epoch, or by an earlier format of the device, never
+//! validate.
 //!   body:   kind-specific fields; byte strings are u32 length + bytes.
 //! `crc` is crc32c over everything after it, `len` covers header and body.
 
@@ -107,6 +110,10 @@ pub enum Record {
         replaced: Option<Obj>,
         /// RENAME_EXCHANGE.
         exchange: bool,
+        /// A directory changes place (the source, or for an exchange either
+        /// side), so every path below it changes: writeback checkpoints
+        /// before applying it (see apply.rs).
+        moves_dir: bool,
         from_parent_mtime: Time,
         to_parent_mtime: Time,
     },
@@ -264,6 +271,18 @@ pub fn valid_path(p: &[u8]) -> bool {
 }
 
 impl Record {
+    /// Records that change which object a name refers to. Writeback records
+    /// each one's LSN in the lower filesystem as it applies it (apply.rs).
+    pub fn is_namespace(&self) -> bool {
+        matches!(self, Record::Create { .. } | Record::Link { .. } | Record::Remove { .. } | Record::Rename { .. })
+    }
+
+    /// A rename that moves a directory: writeback syncs the lower filesystem
+    /// and checkpoints before applying it.
+    pub fn moves_dir(&self) -> bool {
+        matches!(self, Record::Rename { moves_dir: true, .. })
+    }
+
     fn tag(&self) -> u16 {
         match self {
             Record::Pad { .. } => tag::PAD,
@@ -279,12 +298,13 @@ impl Record {
         }
     }
 
-    /// Encodes with the given LSN and epoch. A Pad's body is zeros.
-    pub fn encode(&self, lsn: u64, epoch: u32) -> Vec<u8> {
-        self.encode_with(lsn, epoch, 0)
+    /// Encodes with the given LSN and stamp (instance << 32 | epoch). A Pad's
+    /// body is zeros.
+    pub fn encode(&self, lsn: u64, stamp: u64) -> Vec<u8> {
+        self.encode_with(lsn, stamp, 0)
     }
 
-    pub fn encode_with(&self, lsn: u64, epoch: u32, flags: u16) -> Vec<u8> {
+    pub fn encode_with(&self, lsn: u64, stamp: u64, flags: u16) -> Vec<u8> {
         let mut e = Enc(vec![0u8; HEADER]);
         match self {
             Record::Pad { len } => e.0.resize(*len as usize, 0),
@@ -312,13 +332,14 @@ impl Record {
                 e.u8(*dir as u8);
                 e.time(*parent_mtime);
             }
-            Record::Rename { from, to, obj, replaced, exchange, from_parent_mtime, to_parent_mtime } => {
+            Record::Rename { from, to, obj, replaced, exchange, moves_dir, from_parent_mtime, to_parent_mtime } => {
                 e.bytes(from);
                 e.bytes(to);
                 e.obj(*obj);
                 e.u8(replaced.is_some() as u8);
                 e.obj(replaced.unwrap_or(Obj { id: 0, base: false }));
                 e.u8(*exchange as u8);
+                e.u8(*moves_dir as u8);
                 e.time(*from_parent_mtime);
                 e.time(*to_parent_mtime);
             }
@@ -363,7 +384,8 @@ impl Record {
         let len = b.len() as u32;
         b[0..4].copy_from_slice(&MAGIC.to_le_bytes());
         b[8..16].copy_from_slice(&lsn.to_le_bytes());
-        b[16..20].copy_from_slice(&epoch.to_le_bytes());
+        b[16..20].copy_from_slice(&(stamp as u32).to_le_bytes());
+        b[28..32].copy_from_slice(&((stamp >> 32) as u32).to_le_bytes());
         b[20..24].copy_from_slice(&len.to_le_bytes());
         b[24..26].copy_from_slice(&self.tag().to_le_bytes());
         b[26..28].copy_from_slice(&flags.to_le_bytes());
@@ -381,7 +403,7 @@ impl Record {
 
     /// Validates the header in `buf` (which must hold at least HEADER bytes)
     /// and returns the record length.
-    pub fn peek_len(buf: &[u8], lsn: u64, epoch: u32) -> Result<usize, DecodeError> {
+    pub fn peek_len(buf: &[u8], lsn: u64, stamp: u64) -> Result<usize, DecodeError> {
         if buf.len() < HEADER {
             return Err(DecodeError::Short);
         }
@@ -393,7 +415,9 @@ impl Record {
         if found != lsn {
             return Err(DecodeError::WrongLsn { expected: lsn, found });
         }
-        if u32::from_le_bytes(buf[16..20].try_into().unwrap()) != epoch {
+        if u32::from_le_bytes(buf[16..20].try_into().unwrap()) != stamp as u32
+            || u32::from_le_bytes(buf[28..32].try_into().unwrap()) != (stamp >> 32) as u32
+        {
             return Err(DecodeError::WrongEpoch);
         }
         let len = u32::from_le_bytes(buf[20..24].try_into().unwrap()) as usize;
@@ -409,8 +433,8 @@ impl Record {
     }
 
     /// Decodes one whole record (`buf.len()` must equal its length).
-    pub fn decode(buf: &[u8], lsn: u64, epoch: u32) -> Result<Record, DecodeError> {
-        let len = Record::peek_len(buf, lsn, epoch)?;
+    pub fn decode(buf: &[u8], lsn: u64, stamp: u64) -> Result<Record, DecodeError> {
+        let len = Record::peek_len(buf, lsn, stamp)?;
         if buf.len() != len {
             return Err(DecodeError::BadLength);
         }
@@ -453,6 +477,7 @@ impl Record {
                     obj,
                     replaced: has.then_some(rep),
                     exchange: d.bool()?,
+                    moves_dir: d.bool()?,
                     from_parent_mtime: d.time()?,
                     to_parent_mtime: d.time()?,
                 }
@@ -521,6 +546,7 @@ mod tests {
                 obj: o,
                 replaced: Some(Obj { id: 9, base: false }),
                 exchange: false,
+                moves_dir: true,
                 from_parent_mtime: t,
                 to_parent_mtime: t,
             },
@@ -560,6 +586,7 @@ mod tests {
             let b = r.encode(8192, 1);
             assert_eq!(Record::decode(&b, 4096, 1), Err(DecodeError::WrongLsn { expected: 4096, found: 8192 }));
             assert_eq!(Record::decode(&b, 8192, 2), Err(DecodeError::WrongEpoch));
+            assert_eq!(Record::decode(&b, 8192, (7 << 32) | 1), Err(DecodeError::WrongEpoch));
             // Every single-bit flip after the magic is caught by the CRC (or
             // an earlier header check), never decoded into something else.
             for i in 4 * 8..b.len() * 8 {

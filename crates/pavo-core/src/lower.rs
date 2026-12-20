@@ -13,6 +13,8 @@ use std::path::Path;
 pub const META_DIR: &[u8] = b".pavo";
 pub const STAGING: &[u8] = b".pavo/staging";
 pub const ID_XATTR: &CStr = c"trusted.pavo.id";
+/// On `.pavo`: the LSN of the last namespace record writeback applied.
+pub const APPLIED_XATTR: &CStr = c"trusted.pavo.applied";
 /// Every xattr name PAVO reserves; the overlay neither shows nor accepts them.
 pub const RESERVED_PREFIX: &[u8] = b"trusted.pavo.";
 
@@ -100,6 +102,21 @@ impl Lower {
 
     pub fn set_id(dir: BorrowedFd, name: &CStr, id: u128) -> io::Result<()> {
         sys::setxattrat(dir, name, ID_XATTR, &id.to_le_bytes(), 0)
+    }
+
+    /// The applied marker (see apply.rs); 0 when never set.
+    pub fn applied(&self) -> io::Result<u64> {
+        let meta = self.open_path(META_DIR, libc::O_RDONLY | libc::O_DIRECTORY)?;
+        match sys::getxattrat(meta.as_fd(), c"", APPLIED_XATTR)? {
+            Some(v) if v.len() == 8 => Ok(u64::from_le_bytes(v.try_into().unwrap())),
+            Some(_) => Err(io::Error::from_raw_os_error(libc::EIO)),
+            None => Ok(0),
+        }
+    }
+
+    pub fn set_applied(&self, lsn: u64) -> io::Result<()> {
+        let meta = self.open_path(META_DIR, libc::O_RDONLY | libc::O_DIRECTORY)?;
+        sys::setxattrat(meta.as_fd(), c"", APPLIED_XATTR, &lsn.to_le_bytes(), 0)
     }
 
     /// Whether `dir/name` is the object `obj` (see apply.rs for the rule).

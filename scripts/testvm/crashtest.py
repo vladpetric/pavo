@@ -2,7 +2,7 @@
 """Crash-consistency test for PAVO. Runs inside the test VM as root.
 
 Each round:
-  1. seeds the lower filesystem and a reference directory (tmpfs) with the
+  1. seeds the lower filesystem and a reference directory (ext4) with the
      same tree (these are PAVO "base" objects: unstamped, pre-existing);
   2. mounts PAVO and runs a random workload against the mount and, in
      lockstep, against the reference. Any difference in an operation's
@@ -42,6 +42,8 @@ MNT = "/mnt/pavo"
 LOG_DEV = "/dev/disk/by-id/virtio-pavolog"
 SUB = "ct"  # test tree inside the mount/lower
 SKIP_TOP = {".pavo", "lost+found"}
+REF_DEV = "/dev/disk/by-id/virtio-pavoscratch"
+REF_MNT = "/mnt/ref"
 
 
 def renameat2(a, b, flags):
@@ -95,7 +97,7 @@ def manifest(root):
 
 
 def digest(root):
-    return hashlib.sha256(manifest(root).encode()).hexdigest()
+    return manifest(root)
 
 
 class Workload:
@@ -186,7 +188,10 @@ def run_op(root, op):
         elif k == "symlink":
             os.symlink(op[2], j(op[1]))
         elif k == "chmod":
-            os.chmod(j(op[1]), op[2], follow_symlinks=False)
+            # Linux has no lchmod; treat a symlink as lchmod would.
+            if os.path.islink(j(op[1])):
+                return "EOPNOTSUPP"
+            os.chmod(j(op[1]), op[2])
         elif k == "setxattr":
             os.setxattr(j(op[1]), op[2], op[3], follow_symlinks=False)
         elif k == "rmxattr":
@@ -266,8 +271,14 @@ class Failure(Exception):
 
 
 def one_round(rng, round_no, n_ops, cycles, verbose):
-    ref = "/dev/shm/pavo-ref"
-    shutil.rmtree(ref, ignore_errors=True)
+    # The reference is ext4, like the lower filesystem: tmpfs differs in
+    # details (no FALLOC_FL_ZERO_RANGE, say) that are not PAVO's to copy.
+    ref = REF_MNT
+    os.makedirs(ref, exist_ok=True)
+    if not os.path.ismount(ref):
+        sh("mkfs.ext4", "-q", "-F", REF_DEV)
+        sh("mount", REF_DEV, ref)
+    shutil.rmtree(os.path.join(ref, SUB), ignore_errors=True)
     os.makedirs(os.path.join(ref, SUB))
     # Fresh lower and log.
     if os.path.ismount(MNT):
@@ -282,6 +293,7 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
     seed(os.path.join(LOWER, SUB), rng)
 
     wl = Workload(rng)
+    oplog = []  # (history index after the op, op, outcome)
     history = [digest(os.path.join(ref, SUB))]
     durable = 0  # index into history that must survive
     for cycle in range(cycles):
@@ -313,6 +325,7 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
             if rm != rr:
                 raise Failure(f"round {round_no} cycle {cycle} op {i} {op}: mount {rm}, reference {rr}")
             history.append(digest(os.path.join(ref, SUB)))
+            oplog.append((len(history) - 1, op[:4], rm))
             if op[0] in ("fsync", "syncfs") and rm == "ok":
                 durable = len(history) - 1
             if not async_kill and i == kill_at - 1:
@@ -327,9 +340,20 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
         got = digest(os.path.join(LOWER, SUB))
         matches = [i for i in range(start, len(history)) if history[i] == got]
         if not matches:
-            # Keep the evidence.
+            # Keep the evidence: the closest expected state and the ops.
+            import difflib
+            best = min(range(start, len(history)),
+                       key=lambda i: sum(1 for l in difflib.unified_diff(history[i].splitlines(), got.splitlines(), lineterm="") if l[:1] in "+-"))
             with open("/var/tmp/crash-got.txt", "w") as f:
-                f.write(manifest(os.path.join(LOWER, SUB)))
+                f.write(got)
+            with open("/var/tmp/crash-exp.txt", "w") as f:
+                f.write(history[best])
+            print(f"closest expected state: after op {best}")
+            for l in list(difflib.unified_diff(history[best].splitlines(), got.splitlines(), "expected", "recovered", lineterm=""))[:40]:
+                print("   ", l)
+            for idx, o, res in oplog:
+                if idx >= max(start, best - 12):
+                    print(f"    op->{idx}: {o} {res}")
             raise Failure(f"round {round_no} cycle {cycle}: recovered state matches no prefix "
                           f"(ops {start}..{len(history) - 1}); see /var/tmp/crash-got.txt")
         k = max(matches)

@@ -1,7 +1,7 @@
 //! Recovery (DESIGN.md §9) and the binding between a log and its lower
 //! filesystem.
 
-use crate::apply::{Outcome, apply};
+use crate::apply::{Dirty, Outcome, apply};
 use crate::log::{self, Superblock};
 use crate::lower::{self, Lower};
 use crate::sys;
@@ -67,8 +67,22 @@ pub fn recover(lower: &Lower, log_path: &Path) -> io::Result<Report> {
         }
     }
     let (mut applied, mut skipped) = (0, 0);
+    let mut sb = r.sb;
+    // Namespace records up to the marker are in the lower filesystem for sure
+    // (apply.rs, rule 1).
+    let marker = lower.applied()?;
+    let mut dirty = Dirty::All;
     for (lsn, rec) in &r.records {
-        match apply(lower, rec) {
+        if rec.is_namespace() && *lsn <= marker {
+            skipped += 1;
+            continue;
+        }
+        if rec.moves_dir() {
+            // Rule 3: a later recovery must not replay anything before this.
+            lower.syncfs()?;
+            sb = log::write_checkpoint(log_path, &sb, *lsn)?;
+        }
+        match apply(lower, *lsn, rec, &mut dirty) {
             Ok(Outcome::Applied) => applied += 1,
             Ok(Outcome::Skipped(why)) => {
                 ::log::debug!("recovery lsn {lsn}: skipped ({why})");
@@ -85,7 +99,7 @@ pub fn recover(lower: &Lower, log_path: &Path) -> io::Result<Report> {
     }
     clean_staging(lower)?;
     lower.syncfs()?;
-    Ok(Report { sb: r.sb, end: r.end, applied, skipped })
+    Ok(Report { sb, end: r.end, applied, skipped })
 }
 
 /// Removes anything left in `.pavo/staging` by an interrupted create.

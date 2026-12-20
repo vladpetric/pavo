@@ -1,7 +1,7 @@
 //! Writeback: applies durable log records to the lower filesystem in LSN
 //! order, off the critical path, and checkpoints (DESIGN.md §8).
 
-use crate::apply::{Outcome, apply};
+use crate::apply::{Dirty, Outcome, apply};
 use crate::log::Log;
 use crate::lower::Lower;
 use std::sync::Arc;
@@ -49,15 +49,27 @@ impl Writeback {
 }
 
 fn run(lower: &Lower, log: &Log, stop: &AtomicBool, stats: &Stats) {
+    let mut dirty = Dirty::Set(Default::default());
     let mut since_checkpoint = 0u64;
     let mut last_checkpoint = Instant::now();
     loop {
         let batch = log.next_durable(256, Duration::from_millis(100));
-        let n = batch.len();
+        // Records applied in this batch but not yet reported to the log.
+        let mut done = 0usize;
         for q in &batch {
+            if q.record.moves_dir() {
+                // Rule 3 (apply.rs): checkpoint right before a directory
+                // move, so no record before it is ever replayed.
+                log.applied(done);
+                done = 0;
+                checkpoint(lower, log, stats, false);
+                dirty.clear();
+                since_checkpoint = 0;
+                last_checkpoint = Instant::now();
+            }
             let mut delay = Duration::from_millis(10);
             loop {
-                match apply(lower, &q.record) {
+                match apply(lower, q.lsn, &q.record, &mut dirty) {
                     Ok(Outcome::Applied) => {
                         stats.applied.fetch_add(1, Ordering::Relaxed);
                         break;
@@ -82,15 +94,15 @@ fn run(lower: &Lower, log: &Log, stop: &AtomicBool, stats: &Stats) {
                     }
                 }
             }
+            done += 1;
         }
-        if n > 0 {
-            log.applied(n);
-            since_checkpoint += n as u64;
-        }
-        let idle = n == 0;
+        log.applied(done);
+        since_checkpoint += done as u64;
+        let idle = batch.is_empty();
         let due = since_checkpoint >= CHECKPOINT_RECORDS || last_checkpoint.elapsed() >= CHECKPOINT_EVERY;
         if since_checkpoint > 0 && (idle || due) {
             checkpoint(lower, log, stats, false);
+            dirty.clear();
             since_checkpoint = 0;
             last_checkpoint = Instant::now();
         }

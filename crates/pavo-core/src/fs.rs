@@ -874,6 +874,7 @@ impl Filesystem for Pavo {
             obj: snode.obj,
             replaced: dnode.as_ref().map(|d| d.obj),
             exchange,
+            moves_dir: snode.kind == Kind::Dir || (exchange && dnode.as_ref().is_some_and(|d| d.kind == Kind::Dir)),
             from_parent_mtime: ts(t),
             to_parent_mtime: ts(t),
         })?;

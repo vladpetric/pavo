@@ -3,39 +3,114 @@
 //!
 //! # Why replay is safe
 //!
-//! Recovery replays every record after the last checkpoint, but the lower
-//! filesystem may already contain some of them (writeback applied them, and
-//! the lower fs made them durable, before the crash). PAVO assumes the lower
-//! filesystem makes metadata operations durable in order (true for ext4,
-//! XFS, btrfs and ZFS), so the lower namespace after a crash is the state
-//! after some prefix of the applied records.
+//! Recovery replays the records after the last checkpoint, but writeback may
+//! already have applied some of them before the crash. Three rules make the
+//! replay exact:
 //!
-//! Each record therefore checks a precondition and is skipped when it does
-//! not hold:
+//! 1. **Applied marker.** After each namespace record (create, link, remove,
+//!    rename) writeback stores the record's LSN as `trusted.pavo.applied` on
+//!    `.pavo`. PAVO assumes the lower filesystem makes metadata changes
+//!    durable in order (ext4, XFS, btrfs and ZFS do), so after a crash the
+//!    lower namespace is exactly the state after the marker's record, or at
+//!    most one namespace record later. Recovery skips namespace records up to
+//!    the marker; the one possibly applied record after it is decided by its
+//!    precondition, which is sound for a single operation:
+//!    create needs the name free, remove, link and rename need the source to
+//!    be the record's object, rename-over needs the target to be the object it
+//!    replaced.
+//! 2. **Data is durable before its object moves.** Data records (write,
+//!    truncate, fallocate, setattr, xattrs) are replayed from the checkpoint
+//!    onward at the path the record names, which is only right if the object
+//!    has not moved since. So before writeback moves or unlinks a file whose
+//!    data it changed since the last sync, it fdatasyncs it (`Dirty`); a replay
+//!    then finds some other object or nothing at the old path and skips.
+//! 3. **Directory moves are checkpoints.** Moving a directory changes the
+//!    path of everything under it, so writeback syncs the lower filesystem and
+//!    checkpoints just before applying such a rename: no earlier record is
+//!    ever replayed.
 //!
-//! * Objects are identified by `trusted.pavo.id`. Objects PAVO creates carry
-//!   it from birth (they are built in `.pavo/staging` and renamed into
-//!   place). An object that predates PAVO is stamped before any operation
-//!   moves, links or exchanges it.
-//! * Hence an unstamped object always sits at the path it had before PAVO
-//!   ever touched it, and `Lower::matches` can accept it for a record whose
-//!   target is such a base object (`Obj::base`).
-//! * Namespace records apply only when the lower state matches what the
-//!   overlay saw: create needs the name free; remove, link and rename need
-//!   the source to be the record's object; rename-over needs the target to be
-//!   the object it replaced. Nothing is ever destroyed that the record did
-//!   not name.
-//! * Data records (write, truncate, fallocate, setattr, xattrs) are blind
-//!   writes on a matched object, so applying them again in order converges.
+//! Objects are identified by `trusted.pavo.id`. Objects PAVO creates carry it
+//! from birth (built in `.pavo/staging`, renamed into place). An object that
+//! predates PAVO is stamped before any operation moves, links or exchanges it.
+//! Under rule 3, an unstamped object at a path a replayed record names is the
+//! object that record meant (`Obj::base`).
 //!
 //! The formal model in `formal/` checks this argument.
 
 use crate::lower::Lower;
 use crate::record::{Kind, Obj, Record, Time};
 use crate::sys::{self, cstr};
+use std::collections::HashSet;
 use std::ffi::CStr;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+
+/// Objects whose data writeback changed since the lower filesystem was last
+/// synced (rule 2). Recovery does not track this and syncs every file it
+/// moves.
+pub enum Dirty {
+    All,
+    Set(HashSet<u128>),
+}
+
+impl Dirty {
+    fn mark(&mut self, obj: Obj) {
+        if let Dirty::Set(s) = self {
+            s.insert(obj.id);
+        }
+    }
+
+    fn contains(&self, obj: Obj) -> bool {
+        match self {
+            Dirty::All => true,
+            Dirty::Set(s) => s.contains(&obj.id),
+        }
+    }
+
+    /// The lower filesystem was synced.
+    pub fn clear(&mut self) {
+        if let Dirty::Set(s) = self {
+            s.clear();
+        }
+    }
+}
+
+/// fdatasyncs `dir/name` if it is a regular file with unsynced data from us,
+/// and (with `only_if_linked`) still reachable under another name.
+fn sync_file(dir: BorrowedFd, name: &CStr, obj: Obj, dirty: &Dirty, only_if_linked: bool) -> io::Result<()> {
+    if !dirty.contains(obj) {
+        return Ok(());
+    }
+    match exists(dir, name)? {
+        Some(st) if st.st_mode & libc::S_IFMT == libc::S_IFREG && (!only_if_linked || st.st_nlink > 1) => {}
+        _ => return Ok(()),
+    }
+    // SAFETY: valid C string and descriptor.
+    let fd = sys::cvt(unsafe {
+        libc::openat(std::os::fd::AsRawFd::as_raw_fd(&dir), name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+    })?;
+    // SAFETY: fresh descriptor we own.
+    let fd: OwnedFd = unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) };
+    sys::fdatasync(fd.as_fd())
+}
+
+/// Applies one record and, for namespace records, advances the applied
+/// marker (rule 1). The caller handles rule 3 (`Record::moves_dir`).
+pub fn apply(lower: &Lower, lsn: u64, rec: &Record, dirty: &mut Dirty) -> io::Result<Outcome> {
+    let out = apply_one(lower, rec, dirty)?;
+    match rec {
+        Record::Write { obj, .. } | Record::Fallocate { obj, .. } | Record::SetAttr { obj, size: Some(_), .. }
+            if out == Outcome::Applied =>
+        {
+            dirty.mark(*obj)
+        }
+        _ => {}
+    }
+    if rec.is_namespace() {
+        lower.set_applied(lsn)?;
+    }
+    Ok(out)
+}
 
 /// How a record was handled.
 #[derive(Debug, PartialEq, Eq)]
@@ -134,7 +209,7 @@ fn remove_any(dir: BorrowedFd, name: &CStr) -> io::Result<()> {
     }
 }
 
-pub fn apply(lower: &Lower, rec: &Record) -> io::Result<Outcome> {
+fn apply_one(lower: &Lower, rec: &Record, dirty: &Dirty) -> io::Result<Outcome> {
     use Outcome::*;
     match rec {
         Record::Pad { .. } => Ok(Skipped("pad")),
@@ -229,6 +304,9 @@ pub fn apply(lower: &Lower, rec: &Record) -> io::Result<Outcome> {
             if !Lower::matches(dir.as_fd(), &name, *obj)? {
                 return Ok(Skipped("not the object"));
             }
+            if !*is_dir {
+                sync_file(dir.as_fd(), &name, *obj, dirty, true)?;
+            }
             let flags = if *is_dir { libc::AT_REMOVEDIR } else { 0 };
             // SAFETY: valid C string and descriptor.
             sys::cvt(unsafe { libc::unlinkat(std::os::fd::AsRawFd::as_raw_fd(&dir), name.as_ptr(), flags) })?;
@@ -236,7 +314,7 @@ pub fn apply(lower: &Lower, rec: &Record) -> io::Result<Outcome> {
             Ok(Applied)
         }
 
-        Record::Rename { from, to, obj, replaced, exchange, from_parent_mtime, to_parent_mtime } => {
+        Record::Rename { from, to, obj, replaced, exchange, from_parent_mtime, to_parent_mtime, .. } => {
             let Some((fdir, fname)) = parent(lower, from)? else { return Ok(Skipped("source gone")) };
             if !Lower::matches(fdir.as_fd(), &fname, *obj)? {
                 return Ok(Skipped("source is not the object"));
@@ -248,6 +326,7 @@ pub fn apply(lower: &Lower, rec: &Record) -> io::Result<Outcome> {
                     return Ok(Skipped("target is not the exchanged object"));
                 }
                 stamp(tdir.as_fd(), &tname, *rep)?;
+                sync_file(tdir.as_fd(), &tname, *rep, dirty, false)?;
                 libc::RENAME_EXCHANGE
             } else {
                 match replaced {
@@ -255,12 +334,14 @@ pub fn apply(lower: &Lower, rec: &Record) -> io::Result<Outcome> {
                         if exists(tdir.as_fd(), &tname)?.is_some() && !Lower::matches(tdir.as_fd(), &tname, *rep)? {
                             return Ok(Skipped("target is another object"));
                         }
+                        sync_file(tdir.as_fd(), &tname, *rep, dirty, true)?;
                         0
                     }
                     None => libc::RENAME_NOREPLACE,
                 }
             };
             stamp(fdir.as_fd(), &fname, *obj)?;
+            sync_file(fdir.as_fd(), &fname, *obj, dirty, false)?;
             // SAFETY: valid C strings and descriptors.
             let r = unsafe {
                 libc::renameat2(

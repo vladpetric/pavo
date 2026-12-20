@@ -41,6 +41,12 @@ pub struct Superblock {
 }
 
 impl Superblock {
+    /// What every record of the current epoch carries: this format's
+    /// instance (from the uuid) and the epoch.
+    pub fn stamp(&self) -> u64 {
+        ((u32::from_le_bytes(self.uuid[..4].try_into().unwrap()) as u64) << 32) | self.epoch as u64
+    }
+
     fn encode(&self) -> Vec<u8> {
         let mut b = vec![0u8; SB_SIZE as usize];
         b[0..8].copy_from_slice(SB_MAGIC);
@@ -132,6 +138,15 @@ pub fn format(path: &Path, capacity: Option<u64>) -> io::Result<Superblock> {
     Ok(sb)
 }
 
+/// Records a checkpoint while no `Log` is running (during recovery).
+pub fn write_checkpoint(path: &Path, sb: &Superblock, lsn: u64) -> io::Result<Superblock> {
+    let f = open_dev(path, false)?;
+    let new = Superblock { seq: sb.seq + 1, checkpoint: lsn, ..*sb };
+    f.write_all_at(&new.encode(), (new.seq % 2) * SB_SIZE)?;
+    f.sync_data()?;
+    Ok(new)
+}
+
 /// What `open` found: the superblock and the records after its checkpoint.
 pub struct Recovered {
     pub sb: Superblock,
@@ -166,13 +181,13 @@ pub fn recover(path: &Path) -> io::Result<Recovered> {
     let mut hdr = [0u8; HEADER];
     while lsn - sb.checkpoint + HEADER as u64 <= sb.capacity {
         read_wrapped(&f, sb.capacity, lsn, &mut hdr)?;
-        let Ok(len) = Record::peek_len(&hdr, lsn, sb.epoch) else { break };
+        let Ok(len) = Record::peek_len(&hdr, lsn, sb.stamp()) else { break };
         if lsn - sb.checkpoint + len as u64 > sb.capacity {
             break;
         }
         let mut rec = vec![0u8; len];
         read_wrapped(&f, sb.capacity, lsn, &mut rec)?;
-        match Record::decode(&rec, lsn, sb.epoch) {
+        match Record::decode(&rec, lsn, sb.stamp()) {
             Ok(Record::Pad { .. }) if group.is_empty() => {}
             Ok(Record::Pad { .. }) => break,
             Ok(r) => {
@@ -257,7 +272,7 @@ pub struct Queued {
 pub struct Log {
     dev: File,
     capacity: u64,
-    epoch: u32,
+    stamp: u64,
     sb: Mutex<Superblock>,
     state: Mutex<State>,
     /// Wakes the flusher.
@@ -280,7 +295,7 @@ impl Log {
         let log = Arc::new(Log {
             dev,
             capacity: sb.capacity,
-            epoch: sb.epoch,
+            stamp: sb.stamp(),
             sb: Mutex::new(*prev),
             state: Mutex::new(State {
                 pending: Vec::new(),
@@ -330,7 +345,7 @@ impl Log {
         let mut encoded: Vec<Vec<u8>> = recs
             .iter()
             .enumerate()
-            .map(|(i, r)| r.encode_with(0, self.epoch, if i + 1 < n { record::FLAG_CONTINUES } else { 0 }))
+            .map(|(i, r)| r.encode_with(0, self.stamp, if i + 1 < n { record::FLAG_CONTINUES } else { 0 }))
             .collect();
         let total: u64 = encoded.iter().map(|b| b.len() as u64).sum();
         let mut st = self.state.lock().unwrap();
@@ -393,7 +408,7 @@ impl Log {
                     pad += BLOCK;
                 }
                 if pad != 0 {
-                    buf.extend_from_slice(&Record::Pad { len: pad as u32 }.encode(end, self.epoch));
+                    buf.extend_from_slice(&Record::Pad { len: pad as u32 }.encode(end, self.stamp));
                 }
                 st.next = end + pad;
                 st.pending_start = st.next;
@@ -586,6 +601,24 @@ mod tests {
         let r = recover(&p).unwrap();
         assert_eq!(r.records.len(), 10);
         assert_eq!(r.end, lsn10);
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn reformat_hides_old_records() {
+        let p = tmp("reformat");
+        for round in 0..2 {
+            let sb = format(&p, Some(64 * BLOCK)).unwrap();
+            let log = Log::start(&p, &sb, 0).unwrap();
+            // Round 0 writes more than round 1, so round 1's records end
+            // where old ones of the same epoch and LSN range continue.
+            for i in 0..(if round == 0 { 40 } else { 5 }) {
+                let end = log.append(write_rec(i, 3000)).unwrap();
+                log.wait_durable(end).unwrap();
+            }
+            log.shutdown();
+        }
+        assert_eq!(recover(&p).unwrap().records.len(), 5);
         std::fs::remove_file(&p).unwrap();
     }
 
