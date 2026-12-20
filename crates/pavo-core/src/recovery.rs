@@ -73,7 +73,7 @@ pub fn recover(lower: &Lower, log_path: &Path) -> io::Result<Report> {
     let marker = lower.applied()?;
     let mut dirty = Dirty::All;
     for (lsn, rec) in &r.records {
-        if rec.is_namespace() && *lsn <= marker {
+        if rec.is_namespace() && *lsn < marker {
             skipped += 1;
             continue;
         }

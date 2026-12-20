@@ -8,8 +8,9 @@
 //! replay exact:
 //!
 //! 1. **Applied marker.** After each namespace record (create, link, remove,
-//!    rename) writeback stores the record's LSN as `trusted.pavo.applied` on
-//!    `.pavo`. PAVO assumes the lower filesystem makes metadata changes
+//!    rename) writeback stores the record's LSN plus one as
+//!    `trusted.pavo.applied` on `.pavo`: every namespace record below the
+//!    marker is applied (0, or no marker, means none is). PAVO assumes the lower filesystem makes metadata changes
 //!    durable in order (ext4, XFS, btrfs and ZFS do), so after a crash the
 //!    lower namespace is exactly the state after the marker's record, or at
 //!    most one namespace record later. Recovery skips namespace records up to
@@ -107,7 +108,7 @@ pub fn apply(lower: &Lower, lsn: u64, rec: &Record, dirty: &mut Dirty) -> io::Re
         _ => {}
     }
     if rec.is_namespace() {
-        lower.set_applied(lsn)?;
+        lower.set_applied(lsn + 1)?;
     }
     Ok(out)
 }

@@ -13,7 +13,8 @@ use std::path::Path;
 pub const META_DIR: &[u8] = b".pavo";
 pub const STAGING: &[u8] = b".pavo/staging";
 pub const ID_XATTR: &CStr = c"trusted.pavo.id";
-/// On `.pavo`: the LSN of the last namespace record writeback applied.
+/// On `.pavo`: one past the LSN of the last namespace record writeback
+/// applied; every namespace record below it is in the lower filesystem.
 pub const APPLIED_XATTR: &CStr = c"trusted.pavo.applied";
 /// Every xattr name PAVO reserves; the overlay neither shows nor accepts them.
 pub const RESERVED_PREFIX: &[u8] = b"trusted.pavo.";

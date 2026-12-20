@@ -40,7 +40,9 @@ AT_FDCWD = -100
 LOWER = "/mnt/lower"
 MNT = "/mnt/pavo"
 LOG_DEV = "/dev/disk/by-id/virtio-pavolog"
-SUB = "ct"  # test tree inside the mount/lower
+# The test tree, one level below an empty directory: symlink targets in the
+# workload escape at most one level, and must find the same nothing there.
+SUB = "ct/w"
 SKIP_TOP = {".pavo", "lost+found"}
 REF_DEV = "/dev/disk/by-id/virtio-pavoscratch"
 REF_MNT = "/mnt/ref"
@@ -98,6 +100,50 @@ def manifest(root):
 
 def digest(root):
     return manifest(root)
+
+
+def _size(line):
+    parts = line.split()
+    return int(parts[4]) if len(parts) > 5 and parts[1].startswith("0o100") else None
+
+
+def partial_write_ok(got, before, after, op):
+    """Whether `got` is `before` with the write `op` partly applied: the
+    kernel may split one write(2) into several FUSE writes, and neither POSIX
+    nor ext4 makes a write atomic across a crash. Every other path must match
+    `before` exactly; the target must exist with a size between its old and
+    its new size."""
+    if op[0] not in ("write", "append"):
+        return False
+    # Follow symlinks, as open() did.
+    links = {}
+    for l in before.splitlines() + after.splitlines():
+        parts = l.split()
+        if len(parts) >= 5 and parts[4].startswith("->"):
+            links[parts[0]] = parts[4][2:]
+    target = op[1]
+    for _ in range(40):
+        if target not in links:
+            break
+        dest = links[target]
+        target = os.path.normpath(os.path.join(os.path.dirname(target), dest)) if not dest.startswith("/") else dest
+    if target.startswith("..") or target.startswith("/"):
+        return False
+    group = {target}
+    for l in before.splitlines() + after.splitlines():
+        if l.startswith("LINKS ") and target in l.split()[1:]:
+            group.update(l.split()[1:])
+    def rest(m):
+        return [l for l in m.splitlines() if l.split(" ", 1)[0] not in group and not (
+            l.startswith("LINKS ") and group & set(l.split()[1:]))]
+    if rest(got) != rest(before):
+        return False
+    line = lambda m: next((l for l in m.splitlines() if l.split(" ", 1)[0] == target), None)
+    g, b, a = line(got), line(before), line(after)
+    if g is None or a is None or _size(g) is None:
+        return False
+    lo = _size(b) if b is not None and _size(b) is not None else 0
+    return min(lo, _size(a)) <= _size(g) <= max(lo, _size(a))
 
 
 class Workload:
@@ -282,7 +328,7 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
     if not os.path.ismount(ref):
         sh("mkfs.ext4", "-q", "-F", REF_DEV)
         sh("mount", REF_DEV, ref)
-    shutil.rmtree(os.path.join(ref, SUB), ignore_errors=True)
+    shutil.rmtree(os.path.join(ref, SUB.split("/")[0]), ignore_errors=True)
     os.makedirs(os.path.join(ref, SUB))
     # Fresh lower and log.
     if os.path.ismount(MNT):
@@ -310,6 +356,7 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
         ops = [wl.op() for _ in range(n_ops)]
         kill_at = rng.randrange(1, n_ops + 1)
         async_kill = rng.random() < 0.5
+        inflight = None
         start = len(history) - 1
         for i, op in enumerate(ops):
             if async_kill and i == kill_at - 1:
@@ -325,8 +372,15 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
                 if verbose:
                     print(f"  async kill during op {i}: {op[:2]} mount={rm} ref={rr}")
                 history.append(digest(os.path.join(ref, SUB)))
+                inflight = op
                 break
             if rm != rr:
+                import difflib
+                mm = manifest(mroot)
+                for l in list(difflib.unified_diff(history[-1].splitlines(), mm.splitlines(), "reference before op", "mount now", lineterm=""))[:30]:
+                    print("   ", l)
+                for idx, o, res in oplog[-8:]:
+                    print(f"    op->{idx}: {o} {res}")
                 raise Failure(f"round {round_no} cycle {cycle} op {i} {op}: mount {rm}, reference {rr}")
             history.append(digest(os.path.join(ref, SUB)))
             oplog.append((len(history) - 1, op[:4], rm))
@@ -343,6 +397,10 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
             raise Failure(f"round {round_no} cycle {cycle}: recover failed: {r.stderr.strip()}")
         got = digest(os.path.join(LOWER, SUB))
         matches = [i for i in range(start, len(history)) if history[i] == got]
+        if not matches and inflight is not None and partial_write_ok(got, history[-2], history[-1], inflight):
+            # Continue from the state actually reached.
+            matches = [len(history) - 1]
+            history[-1] = got
         if not matches:
             # Keep the evidence: the closest expected state and the ops.
             import difflib
@@ -380,6 +438,7 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rounds", type=int, default=20)
+    ap.add_argument("--start-round", type=int, default=0)
     ap.add_argument("--ops", type=int, default=150)
     ap.add_argument("--cycles", type=int, default=4)
     ap.add_argument("--seed", type=int, default=None)
@@ -387,7 +446,7 @@ def main():
     a = ap.parse_args()
     seed0 = a.seed if a.seed is not None else random.randrange(1 << 30)
     print(f"crashtest seed {seed0}")
-    for rnd in range(a.rounds):
+    for rnd in range(a.start_round, a.start_round + a.rounds):
         rng = random.Random(seed0 * 1000 + rnd)
         try:
             one_round(rng, rnd, a.ops, a.cycles, a.verbose)

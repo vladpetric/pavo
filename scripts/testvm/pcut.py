@@ -35,7 +35,7 @@ LOG_SECTORS = (256 << 20) // 512
 MAGIC = 0x6A736677736872
 FLUSH, FUA, DISCARD, MARK = 1, 2, 4, 8
 UNIT = 4096
-REFSUB = "pcut-ref"  # apart from the crash test's reference
+REFSUB = "pcut-ref/w"  # apart from the crash test's reference; see ct.SUB
 
 
 def sh(*a, check=True):
@@ -108,22 +108,34 @@ def build_image(base, lw_path, entries, start, cut, rng, subset):
     return img
 
 
-def check_point(img, op_done, durable, history):
+def check_point(img, op_done, durable, history, ops, debug=False):
     dev = losetup(img)
     logdev, lowerdev = linear_pair(dev, "pcr")
     mnt = "/mnt/pc-lower"
     os.makedirs(mnt, exist_ok=True)
     try:
         sh("mount", lowerdev, mnt)
+        if debug:
+            print(sh("ls", "-laR", os.path.join(mnt, ct.SUB), os.path.join(mnt, ".pavo"), check=False).stdout)
+            print(sh("getfattr", "-d", "-m", "trusted", "-e", "hex", os.path.join(mnt, ".pavo"), check=False).stdout)
+            print(sh("pavo", "dump-log", logdev, check=False).stdout[-3000:])
         r = sh("pavo", "recover", "--lower", mnt, "--log", logdev, check=False)
         if r.returncode != 0:
             return f"recover failed: {r.stderr.strip()}"
         got = ct.manifest(os.path.join(mnt, ct.SUB))
         ok = [k for k in range(durable, min(op_done + 1, len(history) - 1) + 1) if history[k] == got]
+        if not ok and op_done < len(ops) and ct.partial_write_ok(got, history[op_done], history[op_done + 1], ops[op_done]):
+            ok = [op_done]
         if not ok:
             with open("/var/tmp/pcut-got.txt", "w") as f:
                 f.write(got)
             older = [k for k, h in enumerate(history) if h == got]
+            import difflib
+            for best in range(durable, min(op_done + 1, len(history) - 1) + 1):
+                for l in list(difflib.unified_diff(history[best].splitlines(), got.splitlines(),
+                                                   f"expected (op {best})", "recovered", lineterm=""))[:30]:
+                    print("   ", l)
+            print("    recover:", r.stdout.strip(), r.stderr.strip()[-300:])
             return f"state matches no op in {durable}..{op_done + 1} (matches {older[:5]})"
         return None
     finally:
@@ -132,7 +144,7 @@ def check_point(img, op_done, durable, history):
         sh("losetup", "-d", dev, check=False)
 
 
-def run(seed, n_ops, n_cuts):
+def run(seed, n_ops, n_cuts, debug_cut=None):
     rng = random.Random(seed)
     shutil.rmtree(WORK, ignore_errors=True)
     os.makedirs(WORK)
@@ -153,7 +165,7 @@ def run(seed, n_ops, n_cuts):
     if not os.path.ismount(ref):
         sh("mkfs.ext4", "-q", "-F", ct.REF_DEV)
         sh("mount", ct.REF_DEV, ref)
-    shutil.rmtree(os.path.join(ref, REFSUB), ignore_errors=True)
+    shutil.rmtree(os.path.join(ref, REFSUB.split("/")[0]), ignore_errors=True)
     os.makedirs(os.path.join(ref, REFSUB))
     ct.seed(os.path.join(ref, REFSUB), rng)
 
@@ -176,8 +188,10 @@ def run(seed, n_ops, n_cuts):
     history = [ct.manifest(os.path.join(ref, REFSUB))]
     durable_after = [0]  # durable_after[i]: last fsync index once op i is done
     wl = ct.Workload(rng)
+    ops = []
     for i in range(n_ops):
         op = wl.op()
+        ops.append(op)
         rm = ct.run_op(os.path.join(mnt, ct.SUB), op)
         rr = ct.run_op(os.path.join(ref, REFSUB), op)
         if rm != rr:
@@ -223,15 +237,27 @@ def run(seed, n_ops, n_cuts):
     flush_points = [i + 1 for i, e in enumerate(entries) if i >= start and e[0] & (FLUSH | FUA)]
     cuts = sorted(set(rng.sample(flush_points, min(len(flush_points), n_cuts // 2)) +
                       [rng.randrange(start, len(entries) + 1) for _ in range(n_cuts // 2)]))
+    if debug_cut is not None:
+        cuts = [debug_cut]
+        for i in range(start, min(debug_cut + 3, len(entries))):
+            f, off, ln, _, mark = entries[i]
+            print(f"  entry {i}: flags {f:#x} off {off} len {ln} {mark or ''}")
     print(f"pcut seed {seed}: {len(entries) - start} logged writes, {len(cuts)} cut points")
     for n, cut in enumerate(cuts):
         op_done = done_before[cut] if cut < len(entries) else done
         durable = durable_after[op_done]
         for subset in (False, True):
             img = build_image(start_img, lw, entries, start, cut, random.Random(seed * 7919 + cut), subset)
-            err = check_point(img, op_done, durable, history)
+            err = check_point(img, op_done, durable, history, ops, debug_cut is not None and not subset)
             if err:
                 print(f"FAIL (seed {seed}) cut {cut} (ops done {op_done}, durable {durable}, subset {subset}): {err}")
+                # Keep the pre-recovery image and the workload for analysis.
+                img = build_image(start_img, lw, entries, start, cut, random.Random(seed * 7919 + cut), subset)
+                sh("cp", "--sparse=always", img, "/var/tmp/pcut-fail.img")
+                with open("/var/tmp/pcut-fail-ops.txt", "w") as f:
+                    for i, o in enumerate(ops):
+                        f.write(f"op {i + 1}: {o[:4]}\n")
+                print("    saved /var/tmp/pcut-fail.img and /var/tmp/pcut-fail-ops.txt")
                 return 1
     print(f"pcut seed {seed}: all {len(cuts)} cut points recovered correctly")
     return 0
@@ -243,10 +269,11 @@ def main():
     ap.add_argument("--ops", type=int, default=120)
     ap.add_argument("--cuts", type=int, default=60)
     ap.add_argument("--runs", type=int, default=1)
+    ap.add_argument("--debug-cut", type=int, default=None)
     a = ap.parse_args()
     seed0 = a.seed if a.seed is not None else random.randrange(1 << 30)
     for r in range(a.runs):
-        if run(seed0 + r, a.ops, a.cuts):
+        if run(seed0 + r, a.ops, a.cuts, a.debug_cut):
             return 1
     return 0
 
