@@ -1,0 +1,14 @@
+[package]
+name = "pavo-core"
+description = "PAVO: RAM tier, log, writeback and the FUSE filesystem"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+libc.workspace = true
+log.workspace = true
+crc-fast.workspace = true
+pavo-fuse = { path = "../pavo-fuse" }

@@ -1,0 +1,12 @@
+//! PAVO core: the RAM tier, the log, writeback and the FUSE filesystem.
+
+pub mod acl;
+pub mod apply;
+pub mod fs;
+pub mod log;
+pub mod lower;
+pub mod memfile;
+pub mod record;
+pub mod recovery;
+pub mod sys;
+pub mod writeback;

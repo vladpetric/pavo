@@ -1,0 +1,482 @@
+use crate::abi::{self, as_bytes, opcode};
+use crate::request::{self, Op};
+use crate::{Ctx, DirBuf, Errno, Filesystem, InitInfo, SetAttr, Xattr};
+use std::ffi::{CString, OsStr};
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Clone, Debug)]
+pub struct MountOptions {
+    /// Shown as the mount source.
+    pub fsname: String,
+    /// Mount type becomes `fuse.<subtype>`.
+    pub subtype: String,
+    pub allow_other: bool,
+    /// Let the kernel check permissions from the mode bits.
+    pub default_permissions: bool,
+}
+
+impl Default for MountOptions {
+    fn default() -> Self {
+        MountOptions { fsname: "pavo".into(), subtype: "pavo".into(), allow_other: true, default_permissions: true }
+    }
+}
+
+/// The kernel connection, shareable with the filesystem for notifications
+/// and passthrough backing files.
+pub struct Channel {
+    dev: File,
+    dead: AtomicBool,
+}
+
+impl Channel {
+    fn send(&self, parts: &[&[u8]]) -> io::Result<()> {
+        let iov: Vec<libc::iovec> =
+            parts.iter().map(|p| libc::iovec { iov_base: p.as_ptr() as *mut _, iov_len: p.len() }).collect();
+        // SAFETY: iov points at live slices for the duration of the call.
+        let n = unsafe { libc::writev(self.dev.as_raw_fd(), iov.as_ptr(), iov.len() as i32) };
+        if n < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }
+
+    fn notify(&self, code: i32, parts: &[&[u8]]) -> io::Result<()> {
+        if self.dead.load(Ordering::Relaxed) {
+            return Err(io::Error::from_raw_os_error(libc::ENOTCONN));
+        }
+        let len = size_of::<abi::OutHeader>() + parts.iter().map(|p| p.len()).sum::<usize>();
+        let hdr = abi::OutHeader { len: len as u32, error: code, unique: 0 };
+        let mut all = vec![as_bytes(&hdr)];
+        all.extend_from_slice(parts);
+        self.send(&all)
+    }
+
+    /// Drops cached data for `ino` in [off, off+len) (len 0: to the end, off
+    /// negative: attributes only).
+    pub fn inval_inode(&self, ino: u64, off: i64, len: i64) -> io::Result<()> {
+        let arg = abi::NotifyInvalInodeOut { ino, off, len };
+        self.notify(abi::notify::INVAL_INODE, &[as_bytes(&arg)])
+    }
+
+    /// Drops the cached dentry `parent/name`.
+    pub fn inval_entry(&self, parent: u64, name: &OsStr) -> io::Result<()> {
+        let arg = abi::NotifyInvalEntryOut { parent, namelen: name.len() as u32, flags: 0 };
+        self.notify(abi::notify::INVAL_ENTRY, &[as_bytes(&arg), name.as_bytes(), b"\0"])
+    }
+
+    /// Registers `fd` as a passthrough backing file. Needs CAP_SYS_ADMIN.
+    pub fn backing_open(&self, fd: &impl AsRawFd) -> io::Result<i32> {
+        let map = abi::BackingMap { fd: fd.as_raw_fd(), ..Default::default() };
+        // SAFETY: valid ioctl argument.
+        let id = unsafe { libc::ioctl(self.dev.as_raw_fd(), abi::DEV_IOC_BACKING_OPEN, &map) };
+        if id < 0 { Err(io::Error::last_os_error()) } else { Ok(id) }
+    }
+
+    pub fn backing_close(&self, id: i32) -> io::Result<()> {
+        let id = id as u32;
+        // SAFETY: valid ioctl argument.
+        if unsafe { libc::ioctl(self.dev.as_raw_fd(), abi::DEV_IOC_BACKING_CLOSE, &id) } < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// A mounted, not yet served, FUSE filesystem.
+pub struct Session {
+    channel: Arc<Channel>,
+    mountpoint: PathBuf,
+}
+
+impl Session {
+    pub fn mount(mountpoint: &Path, opts: &MountOptions) -> io::Result<Session> {
+        let dev = OpenOptions::new().read(true).write(true).custom_flags(libc::O_CLOEXEC).open("/dev/fuse")?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let target = CString::new(mountpoint.as_os_str().as_bytes())?;
+        // SAFETY: valid path and out pointer.
+        if unsafe { libc::stat(target.as_ptr(), &mut st) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut data = format!(
+            "fd={},rootmode={:o},user_id=0,group_id=0",
+            dev.as_raw_fd(),
+            st.st_mode & libc::S_IFMT
+        );
+        if opts.allow_other {
+            data.push_str(",allow_other");
+        }
+        if opts.default_permissions {
+            data.push_str(",default_permissions");
+        }
+        let src = CString::new(opts.fsname.as_str())?;
+        let fstype = CString::new(format!("fuse.{}", opts.subtype))?;
+        let data = CString::new(data)?;
+        // SAFETY: valid C strings.
+        let r = unsafe {
+            libc::mount(
+                src.as_ptr(),
+                target.as_ptr(),
+                fstype.as_ptr(),
+                libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOATIME,
+                data.as_ptr().cast(),
+            )
+        };
+        if r < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Session {
+            channel: Arc::new(Channel { dev, dead: AtomicBool::new(false) }),
+            mountpoint: mountpoint.to_path_buf(),
+        })
+    }
+
+    pub fn channel(&self) -> Arc<Channel> {
+        self.channel.clone()
+    }
+
+    pub fn mountpoint(&self) -> &Path {
+        &self.mountpoint
+    }
+
+    /// Serves requests until the filesystem is unmounted. INIT is handled on
+    /// the calling thread; then `threads` workers each read their own cloned
+    /// /dev/fuse descriptor.
+    pub fn run<F: Filesystem>(self, fs: Arc<F>, threads: usize) -> io::Result<()> {
+        let max_write = fs.init_config().max_write as usize;
+        let bufsize = (max_write + 64 * 1024).max(abi::MIN_READ_BUFFER);
+        let main = Worker { fs: fs.clone(), ch: self.channel.clone(), fd: None, buf: vec![0u8; bufsize] };
+        let mut main = main;
+        // Serve until INIT is done.
+        loop {
+            match main.serve_one()? {
+                Served::Init => break,
+                Served::Other => {}
+                Served::Unmounted => return Ok(()),
+            }
+        }
+        let mut handles = Vec::new();
+        for i in 0..threads.max(1) {
+            let fd = clone_dev(&self.channel.dev)?;
+            let mut w = Worker { fs: fs.clone(), ch: self.channel.clone(), fd: Some(fd), buf: vec![0u8; bufsize] };
+            handles.push(
+                std::thread::Builder::new().name(format!("fuse-{i}")).spawn(move || w.serve_loop())?,
+            );
+        }
+        // The original descriptor keeps serving too.
+        let r = main.serve_loop();
+        for h in handles {
+            if let Err(e) = h.join().expect("fuse worker panicked") {
+                log::error!("fuse worker: {e}");
+            }
+        }
+        self.channel.dead.store(true, Ordering::Relaxed);
+        fs.destroy();
+        r
+    }
+}
+
+fn clone_dev(master: &File) -> io::Result<OwnedFd> {
+    let f = OpenOptions::new().read(true).write(true).custom_flags(libc::O_CLOEXEC).open("/dev/fuse")?;
+    let src = master.as_raw_fd() as u32;
+    // SAFETY: valid ioctl argument.
+    if unsafe { libc::ioctl(f.as_raw_fd(), abi::DEV_IOC_CLONE, &src) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: we own f's descriptor and give it up here.
+    Ok(unsafe { OwnedFd::from_raw_fd(std::os::fd::IntoRawFd::into_raw_fd(f)) })
+}
+
+enum Served {
+    Init,
+    Other,
+    Unmounted,
+}
+
+struct Worker<F> {
+    fs: Arc<F>,
+    ch: Arc<Channel>,
+    /// A cloned descriptor; None means the channel's own.
+    fd: Option<OwnedFd>,
+    buf: Vec<u8>,
+}
+
+impl<F: Filesystem> Worker<F> {
+    fn raw_fd(&self) -> i32 {
+        self.fd.as_ref().map(|f| f.as_raw_fd()).unwrap_or(self.ch.dev.as_raw_fd())
+    }
+
+    fn serve_loop(&mut self) -> io::Result<()> {
+        loop {
+            if let Served::Unmounted = self.serve_one()? {
+                return Ok(());
+            }
+        }
+    }
+
+    fn serve_one(&mut self) -> io::Result<Served> {
+        // SAFETY: buf is a valid writable buffer.
+        let n = unsafe { libc::read(self.raw_fd(), self.buf.as_mut_ptr().cast(), self.buf.len()) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            return match e.raw_os_error() {
+                Some(libc::EINTR | libc::EAGAIN | libc::ENOENT) => Ok(Served::Other),
+                Some(libc::ENODEV) => Ok(Served::Unmounted),
+                _ => Err(e),
+            };
+        }
+        let msg = std::mem::take(&mut self.buf);
+        let r = self.dispatch(&msg[..n as usize]);
+        self.buf = msg;
+        Ok(r)
+    }
+
+    fn reply(&self, unique: u64, result: Result<&[&[u8]], Errno>) {
+        let (error, parts): (i32, &[&[u8]]) = match result {
+            Ok(p) => (0, p),
+            Err(e) => (-e.0, &[]),
+        };
+        let len = size_of::<abi::OutHeader>() + parts.iter().map(|p| p.len()).sum::<usize>();
+        let hdr = abi::OutHeader { len: len as u32, error, unique };
+        let mut iov = vec![libc::iovec { iov_base: as_bytes(&hdr).as_ptr() as *mut _, iov_len: size_of::<abi::OutHeader>() }];
+        iov.extend(parts.iter().map(|p| libc::iovec { iov_base: p.as_ptr() as *mut _, iov_len: p.len() }));
+        // SAFETY: iov points at live slices for the duration of the call.
+        let n = unsafe { libc::writev(self.raw_fd(), iov.as_ptr(), iov.len() as i32) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            // ENOENT: the request was interrupted and dropped by the kernel.
+            if e.raw_os_error() != Some(libc::ENOENT) {
+                log::warn!("reply to request {unique}: {e}");
+            }
+        }
+    }
+
+    fn reply_err(&self, unique: u64, e: Errno) {
+        self.reply(unique, Err(e));
+    }
+
+    fn reply_empty(&self, unique: u64, r: crate::Result<()>) {
+        match r {
+            Ok(()) => self.reply(unique, Ok(&[])),
+            Err(e) => self.reply_err(unique, e),
+        }
+    }
+
+    fn reply_pod<T: abi::Pod>(&self, unique: u64, r: crate::Result<T>) {
+        match r {
+            Ok(v) => self.reply(unique, Ok(&[as_bytes(&v)])),
+            Err(e) => self.reply_err(unique, e),
+        }
+    }
+
+    fn dispatch(&self, msg: &[u8]) -> Served {
+        let req = match request::parse(msg) {
+            Ok(r) => r,
+            Err(_) => {
+                let h: abi::InHeader = abi::read_pod(msg);
+                log::warn!("malformed request opcode {} len {}", h.opcode, msg.len());
+                if h.unique != 0 && h.opcode != opcode::FORGET && h.opcode != opcode::BATCH_FORGET {
+                    self.reply_err(h.unique, Errno::EIO);
+                }
+                return Served::Other;
+            }
+        };
+        let h = req.header;
+        let u = h.unique;
+        let ctx = Ctx { uid: h.uid, gid: h.gid, pid: h.pid };
+        let fs = &*self.fs;
+        let ino = h.nodeid;
+        let attr_out = |r: crate::Result<(crate::FileAttr, std::time::Duration)>| {
+            r.map(|(a, ttl)| abi::AttrOut {
+                attr_valid: ttl.as_secs(),
+                attr_valid_nsec: ttl.subsec_nanos(),
+                dummy: 0,
+                attr: a.to_abi(),
+            })
+        };
+        match req.op {
+            Op::Init(arg) => {
+                self.init(u, &arg);
+                return Served::Init;
+            }
+            Op::Destroy => {
+                self.reply_empty(u, Ok(()));
+                return Served::Unmounted;
+            }
+            Op::Lookup { name } => self.reply_pod(u, fs.lookup(&ctx, ino, name).map(|e| e.to_abi())),
+            Op::Forget { nlookup } => fs.forget(ino, nlookup),
+            Op::BatchForget { items } => {
+                for it in items {
+                    fs.forget(it.nodeid, it.nlookup);
+                }
+            }
+            Op::Getattr { fh } => self.reply_pod(u, attr_out(fs.getattr(&ctx, ino, fh))),
+            Op::Setattr(arg) => self.reply_pod(u, attr_out(fs.setattr(&ctx, ino, &SetAttr::from_abi(&arg)))),
+            Op::Readlink => match fs.readlink(&ctx, ino) {
+                Ok(t) => self.reply(u, Ok(&[&t])),
+                Err(e) => self.reply_err(u, e),
+            },
+            Op::Symlink { name, target } => {
+                self.reply_pod(u, fs.symlink(&ctx, ino, name, target).map(|e| e.to_abi()))
+            }
+            Op::Mknod { name, mode, rdev, umask } => {
+                self.reply_pod(u, fs.mknod(&ctx, ino, name, mode, rdev, umask).map(|e| e.to_abi()))
+            }
+            Op::Mkdir { name, mode, umask } => {
+                self.reply_pod(u, fs.mkdir(&ctx, ino, name, mode | libc::S_IFDIR, umask).map(|e| e.to_abi()))
+            }
+            Op::Unlink { name } => self.reply_empty(u, fs.unlink(&ctx, ino, name)),
+            Op::Rmdir { name } => self.reply_empty(u, fs.rmdir(&ctx, ino, name)),
+            Op::Rename { name, newdir, newname, flags } => {
+                self.reply_empty(u, fs.rename(&ctx, ino, name, newdir, newname, flags))
+            }
+            Op::Link { oldnodeid, newname } => {
+                self.reply_pod(u, fs.link(&ctx, oldnodeid, ino, newname).map(|e| e.to_abi()))
+            }
+            Op::Open { flags, .. } => self.reply_pod(u, fs.open(&ctx, ino, flags).map(open_out)),
+            Op::Read(arg) => {
+                let mut out = Vec::with_capacity(arg.size as usize);
+                match fs.read(&ctx, ino, arg.fh, arg.offset, arg.size, &mut out) {
+                    Ok(()) => {
+                        out.truncate(arg.size as usize);
+                        self.reply(u, Ok(&[&out]));
+                    }
+                    Err(e) => self.reply_err(u, e),
+                }
+            }
+            Op::Write { arg, data } => self.reply_pod(
+                u,
+                fs.write(&ctx, ino, arg.fh, arg.offset, data, arg.write_flags, arg.flags)
+                    .map(|n| abi::WriteOut { size: n, padding: 0 }),
+            ),
+            Op::Statfs => self.reply_pod(
+                u,
+                fs.statfs(&ctx, ino).map(|s| abi::Kstatfs {
+                    blocks: s.blocks,
+                    bfree: s.bfree,
+                    bavail: s.bavail,
+                    files: s.files,
+                    ffree: s.ffree,
+                    bsize: s.bsize,
+                    namelen: s.namelen,
+                    frsize: s.frsize,
+                    ..Default::default()
+                }),
+            ),
+            Op::Release(arg) => self.reply_empty(u, fs.release(&ctx, ino, arg.fh, arg.flags)),
+            Op::Fsync(arg) => {
+                self.reply_empty(u, fs.fsync(&ctx, ino, arg.fh, arg.fsync_flags & abi::FSYNC_FDATASYNC != 0))
+            }
+            Op::Setxattr { name, value, flags } => self.reply_empty(u, fs.setxattr(&ctx, ino, name, value, flags)),
+            Op::Getxattr { name, size } => self.reply_xattr(u, size, fs.getxattr(&ctx, ino, name, size)),
+            Op::Listxattr { size } => self.reply_xattr(u, size, fs.listxattr(&ctx, ino, size)),
+            Op::Removexattr { name } => self.reply_empty(u, fs.removexattr(&ctx, ino, name)),
+            Op::Flush(arg) => self.reply_empty(u, fs.flush(&ctx, ino, arg.fh, arg.lock_owner)),
+            Op::Opendir { flags } => self.reply_pod(u, fs.opendir(&ctx, ino, flags).map(open_out)),
+            Op::Readdir(arg) | Op::Readdirplus(arg) => {
+                let plus = h.opcode == opcode::READDIRPLUS;
+                let mut buf = DirBuf::new(arg.size, plus);
+                let r = if plus {
+                    fs.readdirplus(&ctx, ino, arg.fh, arg.offset, &mut buf)
+                } else {
+                    fs.readdir(&ctx, ino, arg.fh, arg.offset, &mut buf)
+                };
+                match r {
+                    Ok(()) => self.reply(u, Ok(&[buf.bytes()])),
+                    Err(e) => self.reply_err(u, e),
+                }
+            }
+            Op::Releasedir(arg) => self.reply_empty(u, fs.releasedir(&ctx, ino, arg.fh)),
+            Op::Fsyncdir(arg) => {
+                self.reply_empty(u, fs.fsyncdir(&ctx, ino, arg.fh, arg.fsync_flags & abi::FSYNC_FDATASYNC != 0))
+            }
+            Op::Access { mask } => self.reply_empty(u, fs.access(&ctx, ino, mask)),
+            Op::Create { name, arg } => match fs.create(&ctx, ino, name, arg.mode, arg.umask, arg.flags) {
+                Ok((entry, opened)) => {
+                    let e = entry.to_abi();
+                    let o = open_out(opened);
+                    self.reply(u, Ok(&[as_bytes(&e), as_bytes(&o)]));
+                }
+                Err(e) => self.reply_err(u, e),
+            },
+            Op::Interrupt { .. } => {}
+            Op::Fallocate(arg) => {
+                self.reply_empty(u, fs.fallocate(&ctx, ino, arg.fh, arg.offset, arg.length, arg.mode))
+            }
+            Op::Lseek(arg) => self.reply_pod(
+                u,
+                fs.lseek(&ctx, ino, arg.fh, arg.offset, arg.whence).map(|offset| abi::LseekOut { offset }),
+            ),
+            Op::CopyFileRange(_) => self.reply_err(u, Errno::ENOSYS),
+            Op::Syncfs => self.reply_empty(u, fs.syncfs(&ctx, ino)),
+            Op::Unsupported(_) => self.reply_err(u, Errno::ENOSYS),
+        }
+        Served::Other
+    }
+
+    fn reply_xattr(&self, u: u64, size: u32, r: crate::Result<Xattr>) {
+        match r {
+            Ok(Xattr::Size(n)) => {
+                let out = abi::GetxattrOut { size: n, padding: 0 };
+                self.reply(u, Ok(&[as_bytes(&out)]));
+            }
+            Ok(Xattr::Data(d)) => {
+                if d.len() > size as usize {
+                    self.reply_err(u, Errno(libc::ERANGE));
+                } else {
+                    self.reply(u, Ok(&[&d]));
+                }
+            }
+            Err(e) => self.reply_err(u, e),
+        }
+    }
+
+    fn init(&self, u: u64, arg: &abi::InitIn) {
+        if arg.major != abi::KERNEL_VERSION || arg.minor < abi::MIN_KERNEL_MINOR_VERSION {
+            log::error!("unsupported FUSE protocol {}.{}", arg.major, arg.minor);
+            self.reply_err(u, Errno(libc::EPROTO));
+            return;
+        }
+        let cfg = self.fs.init_config();
+        let mut offered = arg.flags as u64;
+        if offered & abi::init_flags::INIT_EXT != 0 {
+            offered |= (arg.flags2 as u64) << 32;
+        }
+        let granted = cfg.want & offered;
+        let out = abi::InitOut {
+            major: abi::KERNEL_VERSION,
+            minor: arg.minor.min(abi::KERNEL_MINOR_VERSION),
+            max_readahead: arg.max_readahead,
+            flags: granted as u32,
+            flags2: (granted >> 32) as u32,
+            max_background: cfg.max_background,
+            congestion_threshold: cfg.congestion_threshold,
+            max_write: cfg.max_write,
+            time_gran: cfg.time_gran,
+            max_pages: (cfg.max_write / 4096) as u16,
+            max_stack_depth: if granted & abi::init_flags::PASSTHROUGH != 0 { cfg.max_stack_depth } else { 0 },
+            ..Default::default()
+        };
+        self.fs.init(&InitInfo { kernel_minor: arg.minor, offered, granted });
+        self.reply(u, Ok(&[as_bytes(&out)]));
+    }
+}
+
+fn open_out(o: crate::Opened) -> abi::OpenOut {
+    abi::OpenOut { fh: o.fh, open_flags: o.flags, backing_id: o.backing_id }
+}
+
+/// Unmounts lazily, as `umount -l` does.
+pub fn unmount(mountpoint: &Path) -> io::Result<()> {
+    let target = CString::new(mountpoint.as_os_str().as_bytes())?;
+    // SAFETY: valid C string.
+    if unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) } < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}

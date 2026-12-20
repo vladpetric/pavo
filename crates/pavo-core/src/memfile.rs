@@ -1,0 +1,420 @@
+//! The RAM tier for one file: its bytes in a memfd, and a crc32c for every
+//! 4 KiB block (DESIGN.md §10).
+//!
+//! Invariants, checked by `check_invariants` in tests:
+//! * bytes at or beyond `size` read as zero;
+//! * every block below `size` that has an entry in `crcs` has that CRC;
+//! * a block with no entry is a hole: all zeros, and not allocated in the
+//!   memfd, so there are no bits there to flip.
+//!
+//! All access goes through pread/pwrite on the memfd, never a mapping, so a
+//! stray pointer in the daemon cannot scribble on file data.
+
+use crate::sys;
+use std::collections::BTreeMap;
+use std::io;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+
+pub const BLOCK: u64 = 4096;
+const BLOCK_USIZE: usize = BLOCK as usize;
+const CHUNK_BLOCKS: u64 = 256;
+
+pub fn crc(data: &[u8]) -> u32 {
+    crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32Iscsi, data) as u32
+}
+
+/// A block whose bytes no longer match their CRC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Corrupt {
+    pub block: u64,
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Io(io::Error),
+    Corrupt(Corrupt),
+}
+
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Self {
+        Error::Io(e)
+    }
+}
+
+/// CRCs stored per chunk of 256 blocks. Absent chunk or `None` entry: hole.
+#[derive(Default)]
+struct Crcs {
+    chunks: BTreeMap<u64, Box<[Option<u32>; CHUNK_BLOCKS as usize]>>,
+}
+
+impl Crcs {
+    fn get(&self, block: u64) -> Option<u32> {
+        self.chunks.get(&(block / CHUNK_BLOCKS)).and_then(|c| c[(block % CHUNK_BLOCKS) as usize])
+    }
+
+    fn set(&mut self, block: u64, v: Option<u32>) {
+        let key = block / CHUNK_BLOCKS;
+        let idx = (block % CHUNK_BLOCKS) as usize;
+        match v {
+            Some(c) => self.chunks.entry(key).or_insert_with(|| Box::new([None; CHUNK_BLOCKS as usize]))[idx] = Some(c),
+            None => {
+                if let Some(chunk) = self.chunks.get_mut(&key) {
+                    chunk[idx] = None;
+                    if chunk.iter().all(Option::is_none) {
+                        self.chunks.remove(&key);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drops every entry for blocks >= `from`.
+    fn truncate(&mut self, from: u64) {
+        let key = from / CHUNK_BLOCKS;
+        let tail: Vec<u64> = self.chunks.range(key + 1..).map(|(k, _)| *k).collect();
+        for k in tail {
+            self.chunks.remove(&k);
+        }
+        for b in from..(key + 1) * CHUNK_BLOCKS {
+            self.set(b, None);
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u64, u32)> + '_ {
+        self.chunks.iter().flat_map(|(k, c)| {
+            c.iter().enumerate().filter_map(move |(i, v)| v.map(|crc| (k * CHUNK_BLOCKS + i as u64, crc)))
+        })
+    }
+}
+
+pub struct MemFile {
+    fd: OwnedFd,
+    size: u64,
+    crcs: Crcs,
+}
+
+impl MemFile {
+    pub fn new() -> io::Result<MemFile> {
+        Ok(MemFile { fd: sys::memfd("pavo")?, size: 0, crcs: Crcs::default() })
+    }
+
+    /// Copies the first `size` bytes of `src` in, checksumming as it goes.
+    /// Blocks of zeros stay holes.
+    pub fn copy_from(src: BorrowedFd, size: u64) -> io::Result<MemFile> {
+        let mut m = MemFile::new()?;
+        sys::ftruncate(m.fd.as_fd(), size)?;
+        m.size = size;
+        let mut buf = vec![0u8; 256 * BLOCK_USIZE];
+        let mut off = 0u64;
+        while off < size {
+            let want = ((size - off) as usize).min(buf.len());
+            let n = sys::pread(src, &mut buf[..want], off)?;
+            if n < want {
+                // The lower file shrank under us; what is missing reads as zeros.
+                buf[n..want].fill(0);
+            }
+            let chunk = &mut buf[..want.next_multiple_of(BLOCK_USIZE)];
+            chunk[want..].fill(0);
+            for (i, blk) in chunk.chunks(BLOCK_USIZE).enumerate() {
+                let block = off / BLOCK + i as u64;
+                if blk.iter().all(|&b| b == 0) {
+                    continue;
+                }
+                let len = ((size - block * BLOCK) as usize).min(BLOCK_USIZE);
+                sys::pwrite_all(m.fd.as_fd(), &blk[..len], block * BLOCK)?;
+                m.crcs.set(block, Some(crc(blk)));
+            }
+            off += want as u64;
+        }
+        Ok(m)
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+
+    /// Allocated bytes, for st_blocks.
+    pub fn allocated(&self) -> u64 {
+        sys::fstat(self.fd.as_fd()).map(|st| st.st_blocks as u64 * 512).unwrap_or(0)
+    }
+
+    /// Reads one whole block (zeros past EOF and in holes) and verifies it.
+    fn read_block(&self, block: u64, buf: &mut [u8; BLOCK_USIZE]) -> Result<(), Error> {
+        match self.crcs.get(block) {
+            None => {
+                buf.fill(0);
+                Ok(())
+            }
+            Some(expect) => {
+                let n = sys::pread(self.fd.as_fd(), buf, block * BLOCK)?;
+                buf[n..].fill(0);
+                if crc(buf) != expect {
+                    return Err(Error::Corrupt(Corrupt { block }));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Writes one whole block, as far as `size` reaches, and records its CRC.
+    /// An all-zero block becomes a hole.
+    fn write_block(&mut self, block: u64, buf: &[u8; BLOCK_USIZE]) -> io::Result<()> {
+        let start = block * BLOCK;
+        if buf.iter().all(|&b| b == 0) {
+            if self.crcs.get(block).is_some() {
+                sys::fallocate(
+                    self.fd.as_fd(),
+                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                    start,
+                    BLOCK,
+                )?;
+            }
+            self.crcs.set(block, None);
+            return Ok(());
+        }
+        let len = ((self.size.saturating_sub(start)) as usize).min(BLOCK_USIZE);
+        debug_assert!(buf[len..].iter().all(|&b| b == 0), "data beyond EOF");
+        sys::pwrite_all(self.fd.as_fd(), &buf[..len], start)?;
+        self.crcs.set(block, Some(crc(buf)));
+        Ok(())
+    }
+
+    /// Appends the bytes in [off, off+len) to `out`, verified. Reads past EOF
+    /// return fewer bytes.
+    pub fn read(&self, off: u64, len: u32, out: &mut Vec<u8>) -> Result<(), Error> {
+        if off >= self.size {
+            return Ok(());
+        }
+        let end = (off + len as u64).min(self.size);
+        let mut blk = [0u8; BLOCK_USIZE];
+        let mut pos = off;
+        while pos < end {
+            let block = pos / BLOCK;
+            let in_off = (pos % BLOCK) as usize;
+            let n = ((end - pos) as usize).min(BLOCK_USIZE - in_off);
+            self.read_block(block, &mut blk)?;
+            out.extend_from_slice(&blk[in_off..in_off + n]);
+            pos += n as u64;
+        }
+        Ok(())
+    }
+
+    /// Writes `data` at `off`, growing the file as needed. A partial block is
+    /// verified before new bytes are merged into it.
+    pub fn write(&mut self, off: u64, data: &[u8]) -> Result<(), Error> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let end = off.checked_add(data.len() as u64).ok_or(io::Error::from_raw_os_error(libc::EFBIG))?;
+        if end > self.size {
+            sys::ftruncate(self.fd.as_fd(), end)?;
+            self.size = end;
+        }
+        let mut blk = [0u8; BLOCK_USIZE];
+        let mut pos = off;
+        let mut src = data;
+        while !src.is_empty() {
+            let block = pos / BLOCK;
+            let in_off = (pos % BLOCK) as usize;
+            let n = src.len().min(BLOCK_USIZE - in_off);
+            if n == BLOCK_USIZE {
+                blk.copy_from_slice(&src[..n]);
+            } else {
+                self.read_block(block, &mut blk)?;
+                blk[in_off..in_off + n].copy_from_slice(&src[..n]);
+            }
+            self.write_block(block, &blk)?;
+            pos += n as u64;
+            src = &src[n..];
+        }
+        Ok(())
+    }
+
+    /// Sets the size. Shrinking zeroes the tail of the new last block and
+    /// frees everything beyond it.
+    pub fn truncate(&mut self, size: u64) -> Result<(), Error> {
+        if size < self.size {
+            let last = size / BLOCK;
+            if size % BLOCK != 0 {
+                let mut blk = [0u8; BLOCK_USIZE];
+                self.read_block(last, &mut blk)?;
+                blk[(size % BLOCK) as usize..].fill(0);
+                self.size = size;
+                self.write_block(last, &blk)?;
+                self.crcs.truncate(last + 1);
+            } else {
+                self.crcs.truncate(last);
+            }
+        }
+        sys::ftruncate(self.fd.as_fd(), size)?;
+        self.size = size;
+        Ok(())
+    }
+
+    /// Zeroes [off, off+len) within the file, punching whole blocks out.
+    pub fn zero_range(&mut self, off: u64, len: u64) -> Result<(), Error> {
+        let end = off.saturating_add(len).min(self.size);
+        let mut pos = off;
+        let mut blk = [0u8; BLOCK_USIZE];
+        while pos < end {
+            let block = pos / BLOCK;
+            let in_off = (pos % BLOCK) as usize;
+            let n = ((end - pos) as usize).min(BLOCK_USIZE - in_off);
+            if n == BLOCK_USIZE {
+                blk.fill(0);
+            } else {
+                self.read_block(block, &mut blk)?;
+                blk[in_off..in_off + n].fill(0);
+            }
+            self.write_block(block, &blk)?;
+            pos += n as u64;
+        }
+        Ok(())
+    }
+
+    /// Next data or hole at or after `off`, for SEEK_DATA / SEEK_HOLE.
+    pub fn seek(&self, off: u64, data: bool) -> Option<u64> {
+        if off >= self.size {
+            return None;
+        }
+        let mut block = off / BLOCK;
+        let last = (self.size - 1) / BLOCK;
+        while block <= last {
+            let is_data = self.crcs.get(block).is_some();
+            if is_data == data {
+                return Some((block * BLOCK).max(off));
+            }
+            block += 1;
+        }
+        // Only holes left: the implicit hole at EOF.
+        if data { None } else { Some(self.size) }
+    }
+
+    /// Verifies every block. Returns the corrupt ones.
+    pub fn scrub(&self) -> io::Result<Vec<Corrupt>> {
+        let mut bad = Vec::new();
+        let mut blk = [0u8; BLOCK_USIZE];
+        for (block, _) in self.crcs.iter() {
+            match self.read_block(block, &mut blk) {
+                Ok(()) => {}
+                Err(Error::Corrupt(c)) => bad.push(c),
+                Err(Error::Io(e)) => return Err(e),
+            }
+        }
+        Ok(bad)
+    }
+
+    /// Test hook: flips one bit in the stored bytes, behind the CRC's back.
+    #[doc(hidden)]
+    pub fn flip_bit(&self, byte: u64, bit: u8) -> io::Result<()> {
+        let mut b = [0u8; 1];
+        sys::pread(self.fd.as_fd(), &mut b, byte)?;
+        b[0] ^= 1 << bit;
+        sys::pwrite_all(self.fd.as_fd(), &b, byte)
+    }
+
+    #[cfg(test)]
+    fn check_invariants(&self) {
+        let mut blk = [0u8; BLOCK_USIZE];
+        let blocks = self.size.div_ceil(BLOCK);
+        for b in 0..blocks {
+            let n = sys::pread(self.fd.as_fd(), &mut blk, b * BLOCK).unwrap();
+            blk[n..].fill(0);
+            match self.crcs.get(b) {
+                Some(c) => assert_eq!(crc(&blk), c, "block {b}"),
+                None => assert!(blk.iter().all(|&x| x == 0), "hole block {b} not zero"),
+            }
+        }
+        assert!(self.crcs.iter().all(|(b, _)| b < blocks), "crc beyond EOF");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rng(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    /// Random writes, truncates and zero ranges against a Vec<u8> model.
+    #[test]
+    fn model_check() {
+        for seed0 in 1..40u64 {
+            let mut seed = seed0.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut m = MemFile::new().unwrap();
+            let mut model: Vec<u8> = Vec::new();
+            for _ in 0..200 {
+                match rng(&mut seed) % 4 {
+                    0 | 1 => {
+                        let off = rng(&mut seed) % 40000;
+                        let len = (rng(&mut seed) % 9000) as usize;
+                        let byte = (rng(&mut seed) % 3) as u8; // zeros too
+                        let data = vec![byte; len];
+                        m.write(off, &data).unwrap();
+                        let end = off as usize + len;
+                        if model.len() < end {
+                            model.resize(end, 0);
+                        }
+                        model[off as usize..end].copy_from_slice(&data);
+                    }
+                    2 => {
+                        let size = rng(&mut seed) % 45000;
+                        m.truncate(size).unwrap();
+                        model.resize(size as usize, 0);
+                    }
+                    _ => {
+                        let off = rng(&mut seed) % 45000;
+                        let len = rng(&mut seed) % 20000;
+                        m.zero_range(off, len).unwrap();
+                        let s = (off as usize).min(model.len());
+                        let e = ((off + len) as usize).min(model.len());
+                        model[s..e].fill(0);
+                    }
+                }
+                m.check_invariants();
+                assert_eq!(m.size(), model.len() as u64);
+                let mut out = Vec::new();
+                m.read(0, model.len() as u32 + 100, &mut out).unwrap();
+                assert_eq!(out, model);
+            }
+        }
+    }
+
+    #[test]
+    fn detects_bit_flip() {
+        let mut m = MemFile::new().unwrap();
+        m.write(0, &[7u8; 10000]).unwrap();
+        m.flip_bit(5000, 3).unwrap();
+        let mut out = Vec::new();
+        assert!(matches!(m.read(4096, 10, &mut out), Err(Error::Corrupt(Corrupt { block: 1 }))));
+        // Merging into the corrupt block is refused too.
+        assert!(matches!(m.write(4100, b"x"), Err(Error::Corrupt(_))));
+        assert_eq!(m.scrub().unwrap(), vec![Corrupt { block: 1 }]);
+        // Other blocks still read.
+        out.clear();
+        m.read(0, 4096, &mut out).unwrap();
+        assert_eq!(out, vec![7u8; 4096]);
+    }
+
+    #[test]
+    fn sparse_huge_offset() {
+        let mut m = MemFile::new().unwrap();
+        let off = 1u64 << 40;
+        m.write(off, b"hello").unwrap();
+        assert_eq!(m.size(), off + 5);
+        assert_eq!(m.seek(0, true), Some(off & !(BLOCK - 1)));
+        assert_eq!(m.seek(0, false), Some(0));
+        let mut out = Vec::new();
+        m.read(off - 2, 10, &mut out).unwrap();
+        assert_eq!(out, b"\0\0hello");
+        assert!(m.allocated() <= 2 * BLOCK);
+    }
+}

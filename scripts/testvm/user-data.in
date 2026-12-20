@@ -1,0 +1,67 @@
+#cloud-config
+hostname: pavo-test
+users:
+  - name: pavo
+    groups: [sudo]
+    shell: /bin/bash
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    lock_passwd: true
+    ssh_authorized_keys:
+      - @SSH_PUBKEY@
+package_update: true
+package_upgrade: false
+packages:
+  - linux-generic-hwe-24.04
+  - build-essential
+  - git
+  - autoconf
+  - automake
+  - libtool
+  - pkg-config
+  - gawk
+  - bc
+  - attr
+  - acl
+  - psmisc
+  - fio
+  - xfsprogs
+  - xfslibs-dev
+  - e2fsprogs
+  - btrfs-progs
+  - dmsetup
+  - libaio-dev
+  - liburing-dev
+  - uuid-dev
+  - libattr1-dev
+  - libacl1-dev
+  - libgdbm-dev
+  - libcap-dev
+  - libssl-dev
+  - libinih-dev
+  - libicu-dev
+  - libtirpc-dev
+  - quota
+  - dump
+  - sqlite3
+  - python3
+  - perl
+  - stress-ng
+  - fuse3
+  - strace
+  - gdb
+  - linux-tools-generic-hwe-24.04
+write_files:
+  - path: /etc/sysctl.d/90-pavo-test.conf
+    content: |
+      kernel.core_pattern = /var/crash/core.%e.%p.%t
+      kernel.panic_on_oops = 0
+      kernel.sysrq = 1
+runcmd:
+  # Nothing may change the guest under a running test.
+  - systemctl disable --now apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service
+  - systemctl mask apt-daily.service apt-daily-upgrade.service unattended-upgrades.service
+  - mkdir -p /var/crash
+  - touch /var/lib/pavo-cloud-init-done
+power_state:
+  mode: reboot
+  condition: true

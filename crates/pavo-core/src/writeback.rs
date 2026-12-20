@@ -1,0 +1,119 @@
+//! Writeback: applies durable log records to the lower filesystem in LSN
+//! order, off the critical path, and checkpoints (DESIGN.md §8).
+
+use crate::apply::{Outcome, apply};
+use crate::log::Log;
+use crate::lower::Lower;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub struct Stats {
+    pub applied: AtomicU64,
+    pub skipped: AtomicU64,
+    pub checkpoints: AtomicU64,
+    pub errors: AtomicU64,
+}
+
+pub struct Writeback {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    pub stats: Arc<Stats>,
+}
+
+/// How often to checkpoint while records keep arriving.
+const CHECKPOINT_EVERY: Duration = Duration::from_millis(500);
+const CHECKPOINT_RECORDS: u64 = 4096;
+
+impl Writeback {
+    pub fn start(lower: Arc<Lower>, log: Arc<Log>) -> Writeback {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(Stats::default());
+        let (s, st) = (stop.clone(), stats.clone());
+        let thread = std::thread::Builder::new()
+            .name("writeback".into())
+            .spawn(move || run(&lower, &log, &s, &st))
+            .expect("spawn writeback");
+        Writeback { stop, thread: Some(thread), stats }
+    }
+
+    /// Applies everything queued, checkpoints, and stops.
+    pub fn finish(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            t.join().expect("writeback thread panicked");
+        }
+    }
+}
+
+fn run(lower: &Lower, log: &Log, stop: &AtomicBool, stats: &Stats) {
+    let mut since_checkpoint = 0u64;
+    let mut last_checkpoint = Instant::now();
+    loop {
+        let batch = log.next_durable(256, Duration::from_millis(100));
+        let n = batch.len();
+        for q in &batch {
+            let mut delay = Duration::from_millis(10);
+            loop {
+                match apply(lower, &q.record) {
+                    Ok(Outcome::Applied) => {
+                        stats.applied.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                    Ok(Outcome::Skipped(why)) => {
+                        log::debug!("lsn {}: skipped ({why}): {:?}", q.lsn, q.record);
+                        stats.skipped.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                    Err(e) => {
+                        // Never drop a record: retry until the lower fs works
+                        // again. The log fills up and writers wait meanwhile.
+                        stats.errors.fetch_add(1, Ordering::Relaxed);
+                        log::error!("writeback lsn {}: {e}; retrying in {delay:?}: {:?}", q.lsn, q.record);
+                        std::thread::sleep(delay);
+                        delay = (delay * 2).min(Duration::from_secs(5));
+                    }
+                }
+            }
+        }
+        if n > 0 {
+            log.applied(n);
+            since_checkpoint += n as u64;
+        }
+        let idle = n == 0;
+        let due = since_checkpoint >= CHECKPOINT_RECORDS || last_checkpoint.elapsed() >= CHECKPOINT_EVERY;
+        if since_checkpoint > 0 && (idle || due) {
+            checkpoint(lower, log, stats, false);
+            since_checkpoint = 0;
+            last_checkpoint = Instant::now();
+        }
+        if stop.load(Ordering::SeqCst) && log.is_drained() {
+            checkpoint(lower, log, stats, true);
+            return;
+        }
+        if stop.load(Ordering::SeqCst) {
+            // Make sure the flusher writes out the tail so it becomes durable.
+            let _ = log.wait_durable(log.head());
+        }
+    }
+}
+
+fn checkpoint(lower: &Lower, log: &Log, stats: &Stats, clean: bool) {
+    let lsn = log.applied_lsn();
+    let mut delay = Duration::from_millis(10);
+    loop {
+        match lower.syncfs().and_then(|()| log.checkpoint(lsn, clean)) {
+            Ok(()) => {
+                stats.checkpoints.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            Err(e) => {
+                log::error!("checkpoint at {lsn}: {e}; retrying");
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_secs(5));
+            }
+        }
+    }
+}

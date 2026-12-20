@@ -1,0 +1,170 @@
+//! The `pavo` command: format a log, mount, recover, inspect.
+
+use clap::{Parser, Subcommand};
+use pavo_core::fs::Pavo;
+use pavo_core::log::{self as plog, Log};
+use pavo_core::lower::Lower;
+use pavo_core::recovery;
+use pavo_core::writeback::Writeback;
+use pavo_fuse::{MountOptions, Session};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+#[derive(Parser)]
+#[command(name = "pavo", about = "PAVO: a git-aware overlay filesystem with a RAM tier and a log")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Writes an empty log to a file or block device.
+    FormatLog {
+        log: PathBuf,
+        /// Capacity of the data area; default: the whole device.
+        #[arg(long)]
+        size: Option<String>,
+    },
+    /// Replays the log onto the lower filesystem, then mounts PAVO over
+    /// MOUNTPOINT and serves it until unmounted.
+    Mount {
+        #[arg(long)]
+        lower: PathBuf,
+        #[arg(long, required_unless_present = "no_log")]
+        log: Option<PathBuf>,
+        /// Keep changes in RAM only; nothing reaches the lower filesystem.
+        #[arg(long)]
+        no_log: bool,
+        #[arg(long, default_value_t = 16)]
+        threads: usize,
+        mountpoint: PathBuf,
+    },
+    /// Replays the log onto the lower filesystem without mounting.
+    Recover {
+        #[arg(long)]
+        lower: PathBuf,
+        #[arg(long)]
+        log: PathBuf,
+    },
+    /// Prints the superblock and the records after the checkpoint.
+    DumpLog { log: PathBuf },
+}
+
+fn parse_size(s: &str) -> Result<u64, String> {
+    let (num, mult) = match s.chars().last() {
+        Some('K' | 'k') => (&s[..s.len() - 1], 1u64 << 10),
+        Some('M' | 'm') => (&s[..s.len() - 1], 1 << 20),
+        Some('G' | 'g') => (&s[..s.len() - 1], 1 << 30),
+        _ => (s, 1),
+    };
+    num.parse::<u64>().map(|n| n * mult).map_err(|e| format!("bad size {s}: {e}"))
+}
+
+/// Blocks SIGINT/SIGTERM in every thread and unmounts on the first one.
+fn unmount_on_signal(mountpoint: PathBuf) {
+    // SAFETY: plain signal-mask manipulation before any thread starts.
+    let set = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
+    };
+    std::thread::spawn(move || {
+        let mut sig = 0;
+        // SAFETY: valid pointers.
+        unsafe { libc::sigwait(&set, &mut sig) };
+        log::info!("signal {sig}: unmounting {}", mountpoint.display());
+        if let Err(e) = pavo_fuse::unmount(&mountpoint) {
+            log::error!("unmount: {e}");
+        }
+    });
+}
+
+fn run(cli: Cli) -> Result<(), String> {
+    match cli.cmd {
+        Cmd::FormatLog { log, size } => {
+            let size = size.map(|s| parse_size(&s)).transpose()?;
+            let sb = plog::format(&log, size).map_err(|e| format!("format {}: {e}", log.display()))?;
+            println!("formatted {}: capacity {} bytes", log.display(), sb.capacity);
+            Ok(())
+        }
+        Cmd::Recover { lower, log } => {
+            let l = Lower::open(&lower).map_err(|e| format!("open {}: {e}", lower.display()))?;
+            let r = recovery::recover(&l, &log).map_err(|e| format!("recover: {e}"))?;
+            // Start (and immediately close) a new epoch, so the replayed records
+            // are checkpointed away.
+            let lg = Log::start(&log, &r.sb, r.end).map_err(|e| format!("log: {e}"))?;
+            lg.checkpoint(r.end.next_multiple_of(plog::BLOCK), true).map_err(|e| format!("checkpoint: {e}"))?;
+            lg.shutdown();
+            println!("recovered: {} records applied, {} skipped", r.applied, r.skipped);
+            Ok(())
+        }
+        Cmd::DumpLog { log } => {
+            let r = plog::recover(&log).map_err(|e| format!("{}: {e}", log.display()))?;
+            println!("{:?}", r.sb);
+            for (lsn, rec) in &r.records {
+                let mut s = format!("{rec:?}");
+                if s.len() > 300 {
+                    s.truncate(300);
+                    s.push_str("...");
+                }
+                println!("{lsn:>12} {s}");
+            }
+            println!("end {}", r.end);
+            Ok(())
+        }
+        Cmd::Mount { lower, log, no_log, threads, mountpoint } => {
+            let l = Arc::new(Lower::open(&lower).map_err(|e| format!("open {}: {e}", lower.display()))?);
+            l.ensure_meta().map_err(|e| format!("{}: {e}", lower.display()))?;
+            let lock = l
+                .open_path(b".pavo/lock", libc::O_RDWR | libc::O_CREAT)
+                .map_err(|e| format!("lock file: {e}"))?;
+            // SAFETY: plain syscall on our descriptor.
+            if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
+                return Err(format!("{} is already mounted by another pavo", lower.display()));
+            }
+            let (plog_, wb) = match (&log, no_log) {
+                (Some(path), false) => {
+                    let r = recovery::recover(&l, path).map_err(|e| format!("recover: {e}"))?;
+                    if r.applied + r.skipped > 0 {
+                        log::info!("recovery: {} records applied, {} skipped", r.applied, r.skipped);
+                    }
+                    let lg = Log::start(path, &r.sb, r.end).map_err(|e| format!("log: {e}"))?;
+                    let wb = Writeback::start(l.clone(), lg.clone());
+                    (Some(lg), Some(wb))
+                }
+                _ => (None, None),
+            };
+            let fs = Arc::new(Pavo::new(l.clone(), plog_.clone()).map_err(|e| format!("init: {e}"))?);
+            unmount_on_signal(mountpoint.clone());
+            let session = Session::mount(&mountpoint, &MountOptions::default())
+                .map_err(|e| format!("mount {}: {e}", mountpoint.display()))?;
+            log::info!("mounted {} over {}", mountpoint.display(), lower.display());
+            let served = session.run(fs, threads);
+            if let Some(wb) = wb {
+                wb.finish();
+            }
+            if let Some(lg) = plog_ {
+                lg.shutdown();
+            }
+            served.map_err(|e| format!("serving: {e}"))?;
+            log::info!("unmounted cleanly");
+            Ok(())
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    match run(Cli::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("pavo: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
