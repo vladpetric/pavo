@@ -40,7 +40,7 @@ while it is mounted.
 | Name | PAVO; binary `pavo`, daemon `pavod`, mount type `fuse.pavo` |
 | Default durability | `standard`: POSIX, durable at `fsync` (§5) |
 | Log device | A dedicated NVMe partition in production. A preallocated file opened with O_DIRECT is acceptable for development |
-| Ignored files after a crash | `discard-dirty` (§7) |
+| Ignored files after a crash | Revert to the last completed spill; a torn spill is deleted (§7) |
 | Checksums on RAM data | crc32c per 4 KiB block on every host. Level `serve` where the host has ECC, `full` plus a warning where it does not (§10.2) |
 | CRC library | `crc-fast` (MIT/Apache), which uses VPCLMULQDQ where available (§10.5) |
 | Privilege | `pavod` runs as root, or with CAP_SYS_ADMIN, because FUSE passthrough requires it |
@@ -137,9 +137,17 @@ while it is mounted.
 
 - A circular log with two copies of the superblock. The superblock holds the
   UUID, the lower filesystem's identity, and the checkpoint LSN.
-- Each record header is `{lsn, epoch, type, len, crc32c}`. The epoch counts
-  wraps of the log, and replay stops at the first record whose CRC or epoch does
-  not match.
+- Each record header is `{magic, crc32c, lsn, epoch, len, kind, flags,
+  instance}` (32 bytes). The epoch is bumped at every mount, after recovery;
+  the instance comes from the superblock UUID, so records from an earlier
+  format of the same device never validate (the power-cut harness found that
+  without it, a reformatted log could replay the previous format's records).
+  Replay stops at the first record that fails any check.
+- Records that must survive together (a create with its inherited ACLs, a
+  chmod with its ACL update) form an atomic group: every record but the last
+  carries a CONTINUES flag, and recovery drops an incomplete trailing group.
+- Every flush is padded to a 4 KiB boundary, so a durable block is never
+  rewritten.
 - A data record carries the CRC of each 4 KiB block it covers. The record's own
   CRC covers the header and that CRC array, not the data, so the data is
   checksummed only once, on arrival. Recovery checks data by recomputing the
@@ -168,9 +176,15 @@ while it is mounted.
 
 ### 6.3 Space
 
-The tail advances only at checkpoints (§8). At 75% full, writeback becomes
-urgent; at 95%, new writers block until a checkpoint frees space. The size is
-configurable, with 8–16 GiB as the starting point.
+The tail advances only at checkpoints (§8); when the log is full, writers wait
+for one. The size is configurable, with 8–16 GiB as the starting point.
+
+Lower-filesystem space is reserved too: each queued record has a space cost
+(the data it writes, the length it allocates, a block per create), and a
+write or fallocate fails with ENOSPC when the lower filesystem's free space,
+minus the queued cost and a margin of 1% (at least 64 MiB), cannot take it.
+`statfs` reports free space net of the queued cost. (xfstests found the need:
+a 117 GB fallocate the RAM tier accepted could never be applied.)
 
 ## 7. Classifier
 
@@ -184,63 +198,104 @@ configurable, with 8–16 GiB as the starting point.
   4. Everything else is persistent, so new source files survive a crash.
 - **Caching.** Verdicts are cached per directory. An ignored directory such as
   `target/` makes its whole subtree ephemeral in O(1).
+- **A file with several names** is persistent if any name is kept. Records
+  name it by a kept name (kept names are ordered first), and its ignored
+  names are made as links to the kept copy at the spill.
 - **Invalidation needs no polling.** `pavod` is the filesystem, so it sees
-  every write to a `.gitignore`, to `info/exclude`, and to the index. Each of
-  these invalidates the affected subtree's verdicts.
-- **Linked worktrees.** Each one uses its own index for rule 2.
-- **Transitions.**
-  - Ephemeral to persistent (`git add -f`, or an edit to `.gitignore`): the
-    file's full current content is journaled, or written by ordered-data mode,
-    before the transition record. From then on it is persistent.
-  - Persistent to ephemeral: journaling stops. Writeback still flushes changes
-    made before the transition.
-- **Ignored files after a crash.** A spilled ignored file can be stale. The
-  first time an ignored file goes from clean to dirty, the log gets a tiny
-  metadata-only record, with no data. Recovery then applies the crash policy:
-  - `discard-dirty` (default): delete the stale copies, so the build tool
-    rebuilds them instead of trusting a torn mix;
-  - `keep`: leave them;
-  - `discard-all`: delete every ignored file.
+  every write to a `.gitignore`, to `info/exclude`, and to the index (git
+  renames `index.lock` over it). Each such change drops the cached rules and
+  reclassifies every loaded node. (v0.1 reclassifies the whole loaded tree; a
+  diff of the tracked set would be cheaper.) The differential test in
+  `classify.rs` checks the classifier against `git check-ignore` on random
+  rules and paths.
+- **Not yet:** `core.excludesFile`, linked worktrees, submodules.
+- **Transitions,** by rename or by a rule change:
+  - *Ephemeral to persistent (adopt).* Unchanged and in place, the lower
+    filesystem already has the object and nothing is logged. Otherwise it is
+    logged in full (create, content, xattrs, links) under a fresh identity.
+    The create replaces whatever stale copy sits at its path, and the old copy
+    under the file's other names is removed first.
+  - *Persistent to ephemeral by rename (forsake).* The subtree's content moves
+    into RAM, and removals take it out of the lower filesystem.
+  - *Persistent to ephemeral by a rule change.* Nothing is logged: the lower
+    copy is current once writeback drains.
+  - *Ordering.* A change to an ignore file or the index is logged after the
+    transitions it causes. A crash that keeps the new rules then keeps the
+    files they newly protect; one that loses the change leaves those files
+    ignored. (The power-cut harness found a truncated `.gitignore` durable
+    while the adoption it caused was not, exposing a stale lower copy as a
+    kept file.) A directory rename's transitions go in one atomic group with
+    the rename.
+- **Deleting or moving an ignored object** whose own copy sits in the lower
+  filesystem (loaded from there, not moved since) logs the removal of that
+  copy. Ignored *content* never goes through the log, but ignored names never
+  come back from the dead: without this, a crash after `git mv`-ing an
+  ignored file and then un-ignoring its old name resurrected it.
+- **Spill.** At a clean unmount, after writeback drains, the lower filesystem
+  is brought to exactly the mount's state: lower entries the overlay lacks are
+  leftover ignored objects and are deleted; new, changed or moved ignored
+  objects are written whole. Their paths go to `.pavo/spilling` first.
+- **Ignored files after a crash** revert to their state at the last completed
+  spill. A spill interrupted by the crash is deleted by recovery
+  (`.pavo/spilling`) rather than trusted. This replaces the logged
+  "dirtied" records of the original `discard-dirty` design: ignored content
+  only ever reaches the lower filesystem through a spill, so a completed
+  spill is a consistent snapshot and only a torn one needs discarding.
 
 ## 8. Writeback
 
-- **Flushes current state, not the log.** Workers write the current in-memory
-  state of each dirty inode. A thousand writes to a file become one, and a
-  temporary file that is created and then deleted never reaches the lower
-  filesystem.
-- **Ordering.** Namespace operations are applied in LSN order. File data can be
-  written in any order once its directory entry exists.
-- **Verification.** Every block is checked against its CRC before it is written
-  to the lower filesystem, and so is every ephemeral block before it is
-  spilled (§10.3).
-- **Atomic replacement.** New content is written with stage + `rename` from
-  `.pavo/stage/`. For a large file with a small edit, writeback reflinks the
-  file (FICLONE on XFS or btrfs, block cloning on ZFS), patches the changed
-  ranges, and renames. Writeback also restores the file's mtime.
-- **Checkpoint.** After each batch: `syncfs(lower)`, then a checkpoint record,
-  then the superblock's tail LSN advances.
-- **Idempotent replay.** Every lower object PAVO writes carries two xattrs:
-  `user.pavo.id` (stable inode id) and `user.pavo.lsn` (last LSN applied). This
-  is ARIES's pageLSN idea applied per file:
-  - Replay skips an operation whose target already carries an LSN at least as
-    new.
-  - Create, unlink and rename can each be checked by identity. For example, a
-    rename has been applied if the destination holds that id and the source
-    does not.
-  - Data writes and truncates are blind writes, so replaying them in LSN order
-    gives the right result from any intermediate state.
-- **Throttles.** A limit on dirty RAM, and the log thresholds in §6.3.
+As built (v0.1), writeback is a replay: one thread applies durable records to
+the lower filesystem in LSN order, through the same code recovery uses
+(`apply.rs`). Records name their targets by path, as the path was when the
+change was made, so applied in order each one finds the right object.
+
+- **Identity.** Every lower object PAVO creates carries `trusted.pavo.id` from
+  birth: it is built in `.pavo/staging` and renamed into place. An object that
+  predates PAVO is stamped before any operation moves, links or exchanges it.
+  Each record carries its target's identity, and a record applies only when
+  the lower state matches what the overlay saw (create needs the name free;
+  remove, link and rename need the source to be the record's object; a rename
+  over another object needs the target to be that object).
+- **Exact replay: three rules** (proven necessary by the crash harnesses, see
+  §13):
+  1. *Applied marker.* After each namespace record, writeback stores its
+     LSN + 1 as `trusted.pavo.applied` on `.pavo`. PAVO assumes the lower
+     filesystem makes metadata changes durable in order (ext4, XFS, btrfs and
+     ZFS do). After a crash the lower namespace is then exactly at the marker,
+     or one namespace record past it, and recovery skips namespace records
+     below the marker. Without this, recovery re-created a file that
+     writeback had already applied and renamed away.
+  2. *Data is durable before its file moves.* Data records are replayed by
+     path from the checkpoint on, so before a file with unsynced data moves
+     or loses a name, writeback fdatasyncs it.
+  3. *Directory moves are checkpoints.* Before applying a rename that moves a
+     directory, writeback syncs the lower filesystem and checkpoints, so no
+     record from before it is ever replayed against the moved paths.
+- **Checkpoint.** Every 4096 records or 500 ms: `syncfs(lower)`, then the
+  superblock's checkpoint advances, freeing log space.
+- **Errors.** A transient lower error (a full disk) is retried forever; the log
+  fills and writers wait. A permanent one (EFBIG, an oversized xattr) should
+  not happen, because the overlay enforces the lower filesystem's limits
+  (probed at mount: maximum file size, maximum xattr value) and reserves
+  space (§6.3). If one does, the record is reported in `.pavo/divergence`
+  and skipped, rather than wedging every writer behind it.
+- **Not yet built:** coalescing (writing current state instead of every
+  record), reflink-patched replacement, ordered-data mode, delta records.
 
 ## 9. Recovery
 
-1. Read both superblocks and use the newer valid one.
-2. Scan from the checkpoint until the CRC or epoch breaks.
-3. Rebuild the dirty state in RAM, with block CRCs taken from the records.
-   Recovery does not write to the lower filesystem directly.
-4. Apply the crash policy for ignored files (§7).
-5. Mount. Writeback drains as usual.
+1. Delete what a torn spill was writing (`.pavo/spilling`, §7).
+2. Read both superblocks and use the newer valid one.
+3. Scan from the checkpoint while records validate: magic, CRC, LSN, epoch and
+   the format's instance id (records from an earlier format of the device
+   never validate). An atomic group whose last record is missing is dropped
+   whole.
+4. Apply the records with the writeback engine, skipping namespace records
+   below the applied marker, checkpointing at directory moves.
+5. Clean `.pavo/staging`, `syncfs`, and start a new epoch at the end.
 
-`pavo recover` does steps 1–4 and then a full drain, without mounting.
+The lower filesystem is then a plain, complete clone; the mount loads it
+lazily. `pavo recover` does the same without mounting.
 
 ## 10. Integrity of RAM-resident data
 
@@ -413,26 +468,41 @@ so they can go upstream. PAVO runs without any of them, just more slowly.
 
 ## 13. Testing and benchmarks
 
-- **Correctness.** pjdfstest, xfstests' generic group over FUSE, fsx, and
-  proptest model checks against an in-memory reference filesystem.
-- **Crash consistency.**
-  - `kill -9` at injected points.
-  - dm-log-writes on the log device, to replay every possible power-cut point.
-  - The invariant checked: after recovery, everything that was acknowledged
-    durable is present, and the lower filesystem is a valid clone after the
-    drain.
-- **Integrity.** A debug-only interface flips bits in RAM-tier blocks, in
-  CRCs, and in in-memory metadata. The tests check that each flip is detected,
-  on read, by the scrubber or at writeback, and repaired or reported as §10.4
-  says. No flipped bit may reach the log or the lower filesystem undetected.
-- **Benchmarks.** Against native ext4 and ZFS, tmpfs and overlayfs, always with
-  a control arm run alongside:
-  - `git status` and `git checkout` on Linux-sized and Chromium-sized repos;
-  - a large C build and a cargo build.
-- **Test host.** the development host. Run with the lower filesystem on both
-  an ext4 on md RAID0 over two NVMe drives and a ZFS pool
-  (ZFS). During development the log is a preallocated O_DIRECT file on the ext4
-  array.
+Everything runs in a dedicated VM (scripts/testvm: `vm.sh` creates and drives
+it, `push.sh` installs a build and the harnesses). Every harness below has
+found real bugs; their messages in the git log name them.
+
+- **Unit tests** (`cargo test`): record encoding (every single-bit flip is
+  rejected), the log (wrap, torn tails, torn groups, a reformatted device, a
+  full log), the RAM tier against a byte-array model, ACL arithmetic, and the
+  classifier against `git check-ignore` on random rules and paths.
+- **POSIX conformance.** pjdfstest: 8798 of 8798 pass.
+- **xfstests** through `/sbin/mount.fuse.pavo` (FSTYP=fuse), on an ext4 lower
+  made with `ea_inode` (64 KiB xattr values, which xfstests expects of FUSE).
+- **Crash test** (`crashtest.py`). A random workload runs on PAVO and, in
+  lockstep, on an ext4 reference inside git repositories with ignore rules;
+  it includes renames (also RENAME_EXCHANGE), hard links, ACL-free xattrs,
+  punches and edits to a nested `.gitignore`. Any difference in an
+  operation's outcome is a bug. Each cycle ends with SIGKILL (between
+  operations or in the middle of one) and recovery, or with a clean unmount.
+  After a crash, the paths git does not ignore must equal a state the
+  workload passed through, no older than the last fsync. After a clean
+  unmount, the lower tree must equal the mount's exactly, ignored files
+  included.
+- **Power-cut test** (`pcut.py`). The log and the lower ext4 share one
+  dm-log-writes device. For dozens of cut points per run, the disk is rebuilt
+  as a power cut could leave it: everything up to the last flush, FUA writes,
+  and a random subset (in 4 KiB units) of the unflushed writes after it, as a
+  volatile write cache may persist. Then recovery and the same oracle.
+  (Killing the VM is not a power-cut test: with `cache=none` every completed
+  guest write survives it.)
+- **Integrity (to do).** A debug interface flips bits in RAM-tier blocks, in
+  CRCs and in metadata; each flip must be detected and repaired or reported
+  (§10.4), and none may reach the log or the lower filesystem.
+- **Benchmarks (to do).** Against native ext4 and ZFS, tmpfs and overlayfs,
+  with a control arm: `git status` and `git checkout` on Linux-sized and
+  Chromium-sized repos, a large C build, a cargo build.
+- **Test host.** the development host, in a VM.
 
 ## 14. Kernel feature check (`pavo-probe`)
 
