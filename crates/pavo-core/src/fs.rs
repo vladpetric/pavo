@@ -83,6 +83,10 @@ struct NodeState {
     /// Ephemeral only: moved since it was loaded, so its lower copy, if any,
     /// sits at the old path.
     moved: bool,
+    /// The lower filesystem has (or, once writeback drains, will have) a copy
+    /// of this object at its path: it was loaded from there, or created or
+    /// adopted while persistent. Moving an ephemeral node ends it (`moved`).
+    lower_copy: bool,
 }
 
 pub struct Node {
@@ -280,6 +284,7 @@ impl Pavo {
             class: None,
             eph_dirty: false,
             moved: false,
+            lower_copy: true,
         }
     }
 
@@ -617,6 +622,7 @@ impl Pavo {
             class: Some(class),
             eph_dirty: class == Class::Ephemeral,
             moved: false,
+            lower_copy: class == Class::Persistent,
         };
         if class == Class::Persistent {
             let mut recs = vec![Record::Create {
@@ -1783,8 +1789,8 @@ impl Pavo {
     /// before PAVO) sits at the node's path. Deleting or moving such a node
     /// logs the removal of that copy, so that a stale ignored file can never
     /// come back after a crash under a name that is no longer ignored.
-    fn eph_in_place(node: &Node, st: &NodeState) -> bool {
-        st.class == Some(Class::Ephemeral) && node.handle.is_some() && !st.moved
+    fn eph_in_place(_node: &Node, st: &NodeState) -> bool {
+        st.class == Some(Class::Ephemeral) && st.lower_copy && !st.moved
     }
 
     /// Whether a change to this node is logged; an ephemeral node is marked
@@ -1884,7 +1890,7 @@ impl Pavo {
         }
         let parent_mtime = self.node(ns.parent_of(ino)).map(|p| p.st.lock().unwrap().mtime).unwrap_or(now());
         let mut st = node.st.lock().unwrap();
-        if node.handle.is_some() && !st.eph_dirty && !st.moved {
+        if st.lower_copy && !st.eph_dirty && !st.moved {
             st.class = Some(Class::Persistent);
             return Ok(Vec::new());
         }
@@ -1953,6 +1959,7 @@ impl Pavo {
         st.class = Some(Class::Persistent);
         st.eph_dirty = false;
         st.moved = false;
+        st.lower_copy = true;
         Ok(group)
     }
 
@@ -2074,7 +2081,7 @@ impl Pavo {
                     let st = node.st.lock().unwrap();
                     (st.eph_dirty, st.moved)
                 };
-                let in_place = node.handle.is_some() && !moved && lower_names.contains(name);
+                let in_place = node.st.lock().unwrap().lower_copy && !moved && lower_names.contains(name);
                 if class == Class::Ephemeral && !(in_place && (!dirty || node.kind == Kind::Dir)) {
                     if lower_names.contains(name) {
                         deletes.push(join_path(&dpath, name));
