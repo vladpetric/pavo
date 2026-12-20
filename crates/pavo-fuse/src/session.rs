@@ -276,11 +276,17 @@ impl<F: Filesystem> Worker<F> {
     fn dispatch(&self, msg: &[u8]) -> Served {
         let req = match request::parse(msg) {
             Ok(r) => r,
-            Err(_) => {
+            Err(why) => {
                 let h: abi::InHeader = abi::read_pod(msg);
-                log::warn!("malformed request opcode {} len {}", h.opcode, msg.len());
+                let e = match why {
+                    request::Malformed::NameTooLong => Errno(libc::ENAMETOOLONG),
+                    request::Malformed::Invalid => {
+                        log::warn!("malformed request opcode {} len {}", h.opcode, msg.len());
+                        Errno::EIO
+                    }
+                };
                 if h.unique != 0 && h.opcode != opcode::FORGET && h.opcode != opcode::BATCH_FORGET {
-                    self.reply_err(h.unique, Errno::EIO);
+                    self.reply_err(h.unique, e);
                 }
                 return Served::Other;
             }

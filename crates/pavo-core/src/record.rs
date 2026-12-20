@@ -16,6 +16,9 @@
 use crate::memfile::crc;
 
 pub const MAGIC: u32 = 0x5041_564f; // "PAVO"
+/// Header flag: the next record belongs to the same atomic group. Recovery
+/// keeps a group only when its last record (without this flag) is valid.
+pub const FLAG_CONTINUES: u16 = 1;
 pub const HEADER: usize = 32;
 /// The largest record we write or accept: a 1 MiB write plus metadata.
 pub const MAX_RECORD: usize = (1 << 20) + 64 * 1024 + 2 * 4096;
@@ -278,6 +281,10 @@ impl Record {
 
     /// Encodes with the given LSN and epoch. A Pad's body is zeros.
     pub fn encode(&self, lsn: u64, epoch: u32) -> Vec<u8> {
+        self.encode_with(lsn, epoch, 0)
+    }
+
+    pub fn encode_with(&self, lsn: u64, epoch: u32, flags: u16) -> Vec<u8> {
         let mut e = Enc(vec![0u8; HEADER]);
         match self {
             Record::Pad { len } => e.0.resize(*len as usize, 0),
@@ -359,15 +366,17 @@ impl Record {
         b[16..20].copy_from_slice(&epoch.to_le_bytes());
         b[20..24].copy_from_slice(&len.to_le_bytes());
         b[24..26].copy_from_slice(&self.tag().to_le_bytes());
+        b[26..28].copy_from_slice(&flags.to_le_bytes());
         let c = crc(&b[8..]);
         b[4..8].copy_from_slice(&c.to_le_bytes());
         b
     }
 
-    /// The encoded size, without encoding.
-    pub fn encoded_len(&self) -> usize {
-        // Cheap enough: records are encoded once, right after this.
-        self.encode(0, 0).len()
+    /// Rewrites the LSN of an encoded record and its CRC.
+    pub fn set_lsn(b: &mut [u8], lsn: u64) {
+        b[8..16].copy_from_slice(&lsn.to_le_bytes());
+        let c = crc(&b[8..]);
+        b[4..8].copy_from_slice(&c.to_le_bytes());
     }
 
     /// Validates the header in `buf` (which must hold at least HEADER bytes)
@@ -392,6 +401,11 @@ impl Record {
             return Err(DecodeError::BadLength);
         }
         Ok(len)
+    }
+
+    /// The header flags of an encoded record (validate it with `decode`).
+    pub fn flags(buf: &[u8]) -> u16 {
+        u16::from_le_bytes([buf[26], buf[27]])
     }
 
     /// Decodes one whole record (`buf.len()` must equal its length).
@@ -532,7 +546,9 @@ mod tests {
         for r in samples() {
             let b = r.encode(4096, 3);
             assert_eq!(Record::decode(&b, 4096, 3).unwrap(), r);
-            assert_eq!(r.encoded_len(), b.len());
+            let mut moved = r.encode(1, 3);
+            Record::set_lsn(&mut moved, 4096);
+            assert_eq!(moved, b);
         }
         let pad = Record::Pad { len: 100 };
         assert_eq!(Record::decode(&pad.encode(0, 0), 0, 0).unwrap(), pad);

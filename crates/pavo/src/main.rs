@@ -39,6 +39,9 @@ enum Cmd {
         no_log: bool,
         #[arg(long, default_value_t = 16)]
         threads: usize,
+        /// Mount source shown in /proc/mounts.
+        #[arg(long, default_value = "pavo")]
+        fsname: String,
         mountpoint: PathBuf,
     },
     /// Replays the log onto the lower filesystem without mounting.
@@ -117,15 +120,22 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("end {}", r.end);
             Ok(())
         }
-        Cmd::Mount { lower, log, no_log, threads, mountpoint } => {
+        Cmd::Mount { lower, log, no_log, threads, fsname, mountpoint } => {
             let l = Arc::new(Lower::open(&lower).map_err(|e| format!("open {}: {e}", lower.display()))?);
             l.ensure_meta().map_err(|e| format!("{}: {e}", lower.display()))?;
             let lock = l
                 .open_path(b".pavo/lock", libc::O_RDWR | libc::O_CREAT)
                 .map_err(|e| format!("lock file: {e}"))?;
+            // A previous daemon may still be finishing writeback after its
+            // unmount; give it a while.
+            let mut tries = 0;
             // SAFETY: plain syscall on our descriptor.
-            if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
-                return Err(format!("{} is already mounted by another pavo", lower.display()));
+            while unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
+                tries += 1;
+                if tries > 600 {
+                    return Err(format!("{} is already mounted by another pavo", lower.display()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
             let (plog_, wb) = match (&log, no_log) {
                 (Some(path), false) => {
@@ -139,9 +149,12 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
                 _ => (None, None),
             };
-            let fs = Arc::new(Pavo::new(l.clone(), plog_.clone()).map_err(|e| format!("init: {e}"))?);
+            let limits = pavo_core::limits::Limits::probe(&l).map_err(|e| format!("probing {}: {e}", lower.display()))?;
+            log::info!("lower limits: {limits:?}");
+            let fs = Arc::new(Pavo::new(l.clone(), plog_.clone(), limits).map_err(|e| format!("init: {e}"))?);
             unmount_on_signal(mountpoint.clone());
-            let session = Session::mount(&mountpoint, &MountOptions::default())
+            let opts = MountOptions { fsname, ..MountOptions::default() };
+            let session = Session::mount(&mountpoint, &opts)
                 .map_err(|e| format!("mount {}: {e}", mountpoint.display()))?;
             log::info!("mounted {} over {}", mountpoint.display(), lower.display());
             let served = session.run(fs, threads);

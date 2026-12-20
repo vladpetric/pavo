@@ -13,6 +13,7 @@
 //! A node's `st` is never held while taking `ns` or `nodes`.
 
 use crate::acl::{self, Acl};
+use crate::limits::Limits;
 use crate::log::Log;
 use crate::lower::{self, Lower};
 use crate::memfile::{self, MemFile};
@@ -191,6 +192,7 @@ pub struct Pavo {
     next_fh: AtomicU64,
     id_hi: u64,
     id_lo: AtomicU64,
+    limits: Limits,
     pub counters: Counters,
 }
 
@@ -215,7 +217,7 @@ fn dtype(kind: Kind) -> u32 {
 }
 
 impl Pavo {
-    pub fn new(lower: Arc<Lower>, log: Option<Arc<Log>>) -> io::Result<Pavo> {
+    pub fn new(lower: Arc<Lower>, log: Option<Arc<Log>>, limits: Limits) -> io::Result<Pavo> {
         let root_handle = sys::name_to_handle(lower.root(), c"", libc::AT_EMPTY_PATH)?;
         let st = sys::fstatat(lower.root(), c"", libc::AT_EMPTY_PATH)?;
         let fs = Pavo {
@@ -227,6 +229,7 @@ impl Pavo {
             next_fh: AtomicU64::new(1),
             id_hi: sys::random_u64(),
             id_lo: AtomicU64::new(1),
+            limits,
             counters: Counters::default(),
         };
         let root = Node {
@@ -271,8 +274,13 @@ impl Pavo {
     }
 
     fn log(&self, rec: Record) -> Result<()> {
+        self.log_group(vec![rec])
+    }
+
+    /// Logs records that recovery must keep all or none of.
+    fn log_group(&self, recs: Vec<Record>) -> Result<()> {
         if let Some(log) = &self.log {
-            log.append(rec).map_err(|e| {
+            log.append_group(recs).map_err(|e| {
                 log::error!("log append: {e}");
                 Errno::EIO
             })?;
@@ -511,7 +519,7 @@ impl Pavo {
             opens: 0,
             lower_fd: None,
         };
-        self.log(Record::Create {
+        let mut recs = vec![Record::Create {
             path: path.clone(),
             obj,
             kind,
@@ -522,10 +530,11 @@ impl Pavo {
             target: target.unwrap_or_default().to_vec(),
             mtime: ts(t),
             parent_mtime: ts(t),
-        })?;
+        }];
         for (name, value) in &xattrs {
-            self.log(Record::SetXattr { path: path.clone(), obj, name: name.clone(), value: value.clone() })?;
+            recs.push(Record::SetXattr { path: path.clone(), obj, name: name.clone(), value: value.clone() });
         }
+        self.log_group(recs)?;
         let node = Arc::new(Node { ino, kind, obj, handle: None, st: Mutex::new(st) });
         self.nodes.write().unwrap().insert(ino, node.clone());
         ns.dirs.get_mut(&parent).unwrap().insert(name.to_os_string(), ino);
@@ -691,6 +700,9 @@ impl Filesystem for Pavo {
             if node.kind != Kind::File {
                 return Err(err(libc::EINVAL));
             }
+            if size > self.limits.max_file_size {
+                return Err(err(libc::EFBIG));
+            }
             self.set_size(&node, &mut st, size)?;
             if set.mtime.is_none() {
                 st.mtime = t;
@@ -735,7 +747,7 @@ impl Filesystem for Pavo {
         if let Some(path) = ns.path_of(ino) {
             if !path.is_empty() && st.nlink > 0 {
                 let changed_owner = set.uid.is_some() || set.gid.is_some();
-                self.log(Record::SetAttr {
+                let mut recs = vec![Record::SetAttr {
                     path: path.clone(),
                     obj: node.obj,
                     // After a chown the lower fs may clear set-id bits; send
@@ -746,10 +758,11 @@ impl Filesystem for Pavo {
                     size: set.size,
                     atime: set.atime.map(|_| ts(st.atime)),
                     mtime: (set.mtime.is_some() || set.size.is_some()).then_some(ts(st.mtime)),
-                })?;
+                }];
                 if let Some(value) = acl_update {
-                    self.log(Record::SetXattr { path, obj: node.obj, name: acl::ACCESS.to_vec(), value })?;
+                    recs.push(Record::SetXattr { path, obj: node.obj, name: acl::ACCESS.to_vec(), value });
                 }
+                self.log_group(recs)?;
             }
         }
         Ok((self.attr_of(&node, &st), TTL))
@@ -959,6 +972,9 @@ impl Filesystem for Pavo {
             if st.nlink == 0 {
                 return Err(Errno::ENOENT);
             }
+            if st.nlink >= self.limits.max_links {
+                return Err(err(libc::EMLINK));
+            }
         }
         let t = now();
         self.log(Record::Link { path, obj: node.obj, newpath, parent_mtime: ts(t) })?;
@@ -1031,7 +1047,12 @@ impl Filesystem for Pavo {
             return Err(err(libc::EINVAL));
         }
         let offset = if flags as i32 & libc::O_APPEND != 0 { st.size } else { offset };
-        offset.checked_add(data.len() as u64).filter(|&e| e <= i64::MAX as u64).ok_or(err(libc::EFBIG))?;
+        // As generic_write_checks: refuse at the size limit, cut short before it.
+        let max = self.limits.max_file_size;
+        if offset >= max {
+            return Err(err(libc::EFBIG));
+        }
+        let data = &data[..data.len().min((max - offset) as usize)];
         self.copy_up(&node, &mut st, u64::MAX)?;
         let Content::Mem(m) = &mut st.content else { unreachable!() };
         m.write(offset, data).map_err(|e| self.mem_err(ino, e))?;
@@ -1099,6 +1120,9 @@ impl Filesystem for Pavo {
         if n.starts_with(lower::RESERVED_PREFIX) {
             return Err(err(libc::EPERM));
         }
+        if value.len() > self.limits.max_xattr_value {
+            return Err(err(libc::ENOSPC));
+        }
         let ns = self.ns.read().unwrap();
         let node = self.node(ino)?;
         let mut st = node.st.lock().unwrap();
@@ -1138,13 +1162,14 @@ impl Filesystem for Pavo {
         st.ctime = now();
         if st.nlink > 0 || ino == ROOT {
             if let Some(path) = ns.path_of(ino).filter(|p| !p.is_empty()) {
+                let mut recs = Vec::new();
                 if store {
-                    self.log(Record::SetXattr { path: path.clone(), obj: node.obj, name: n.to_vec(), value: value.to_vec() })?;
+                    recs.push(Record::SetXattr { path: path.clone(), obj: node.obj, name: n.to_vec(), value: value.to_vec() });
                 } else if existed {
-                    self.log(Record::RemoveXattr { path: path.clone(), obj: node.obj, name: n.to_vec() })?;
+                    recs.push(Record::RemoveXattr { path: path.clone(), obj: node.obj, name: n.to_vec() });
                 }
                 if let Some(m) = new_mode {
-                    self.log(Record::SetAttr {
+                    recs.push(Record::SetAttr {
                         path,
                         obj: node.obj,
                         mode: Some(m & 0o7777),
@@ -1153,7 +1178,10 @@ impl Filesystem for Pavo {
                         size: None,
                         atime: None,
                         mtime: None,
-                    })?;
+                    });
+                }
+                if !recs.is_empty() {
+                    self.log_group(recs)?;
                 }
             }
         }
@@ -1212,7 +1240,7 @@ impl Filesystem for Pavo {
         if !(op == 0 || zero || (punch && keep)) {
             return Err(err(libc::EOPNOTSUPP));
         }
-        let end = offset.checked_add(length).filter(|&e| e <= i64::MAX as u64).ok_or(err(libc::EFBIG))?;
+        let end = offset.checked_add(length).filter(|&e| e <= self.limits.max_file_size).ok_or(err(libc::EFBIG))?;
         let ns = self.ns.read().unwrap();
         let node = self.node(ino)?;
         let mut st = node.st.lock().unwrap();

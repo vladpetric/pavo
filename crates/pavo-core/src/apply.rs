@@ -364,6 +364,33 @@ pub fn apply(lower: &Lower, rec: &Record) -> io::Result<Outcome> {
     }
 }
 
+/// Whether a lower error is permanent: retrying the record can never
+/// succeed. The overlay checks the lower filesystem's limits up front, so
+/// these should not happen; when one does, writeback reports it and moves on
+/// rather than blocking every writer behind a record it can never apply.
+pub fn is_permanent(rec: &Record, e: &io::Error) -> bool {
+    match e.raw_os_error() {
+        Some(libc::EFBIG | libc::E2BIG | libc::ENAMETOOLONG | libc::EINVAL | libc::EOPNOTSUPP | libc::ERANGE | libc::EMLINK) => true,
+        // A full xattr block is permanent for that inode; a full disk is not.
+        Some(libc::ENOSPC) => matches!(rec, Record::SetXattr { .. }),
+        _ => false,
+    }
+}
+
+/// Appends a line to `.pavo/divergence`: the lower filesystem now differs
+/// from what the overlay acknowledged.
+pub fn report_divergence(lower: &Lower, lsn: u64, rec: &Record, e: &io::Error) {
+    let mut line = format!("lsn {lsn}: {e}: {rec:?}");
+    line.truncate(2000);
+    line.push('\n');
+    log::error!("DIVERGENCE: the lower filesystem refused a logged change: {line}");
+    let r = sys::openat_beneath(lower.root(), b".pavo/divergence", libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o600)
+        .and_then(|fd| sys::pwrite_all(fd.as_fd(), line.as_bytes(), 0).and_then(|()| sys::fdatasync(fd.as_fd())));
+    if let Err(e) = r {
+        log::error!("cannot record divergence: {e}");
+    }
+}
+
 /// Punch-hole and zero-range on a lower filesystem that lacks them: write
 /// zeros. The result reads the same; only allocation differs.
 fn emulate_fallocate(fd: BorrowedFd, mode: i32, offset: u64, len: u64) -> io::Result<()> {

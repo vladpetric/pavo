@@ -74,6 +74,10 @@ pub fn recover(lower: &Lower, log_path: &Path) -> io::Result<Report> {
                 ::log::debug!("recovery lsn {lsn}: skipped ({why})");
                 skipped += 1;
             }
+            Err(e) if crate::apply::is_permanent(rec, &e) => {
+                crate::apply::report_divergence(lower, *lsn, rec, &e);
+                skipped += 1;
+            }
             Err(e) => {
                 return Err(io::Error::new(e.kind(), format!("replaying lsn {lsn}: {e} ({rec:?})")));
             }

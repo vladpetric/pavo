@@ -13,7 +13,7 @@
 //! * Space between the checkpoint (tail) and the head is in use; appends wait
 //!   for writeback to checkpoint when the log is full.
 
-use crate::record::{HEADER, Record};
+use crate::record::{self, HEADER, Record};
 use crate::sys;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
@@ -159,6 +159,9 @@ pub fn recover(path: &Path) -> io::Result<Recovered> {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "log device smaller than its superblock says"));
     }
     let mut records = Vec::new();
+    // Records of a group whose last record has not been seen yet.
+    let mut group: Vec<(u64, Record)> = Vec::new();
+    let mut group_start = sb.checkpoint;
     let mut lsn = sb.checkpoint;
     let mut hdr = [0u8; HEADER];
     while lsn - sb.checkpoint + HEADER as u64 <= sb.capacity {
@@ -170,13 +173,24 @@ pub fn recover(path: &Path) -> io::Result<Recovered> {
         let mut rec = vec![0u8; len];
         read_wrapped(&f, sb.capacity, lsn, &mut rec)?;
         match Record::decode(&rec, lsn, sb.epoch) {
-            Ok(Record::Pad { .. }) => {}
-            Ok(r) => records.push((lsn, r)),
+            Ok(Record::Pad { .. }) if group.is_empty() => {}
+            Ok(Record::Pad { .. }) => break,
+            Ok(r) => {
+                if group.is_empty() {
+                    group_start = lsn;
+                }
+                group.push((lsn, r));
+                if Record::flags(&rec) & record::FLAG_CONTINUES == 0 {
+                    records.append(&mut group);
+                }
+            }
             Err(_) => break,
         }
         lsn += len as u64;
     }
-    Ok(Recovered { sb, records, end: lsn })
+    // An incomplete group never happened.
+    let end = if group.is_empty() { lsn } else { group_start };
+    Ok(Recovered { sb, records, end })
 }
 
 fn read_wrapped(f: &File, cap: u64, lsn: u64, buf: &mut [u8]) -> io::Result<()> {
@@ -305,25 +319,39 @@ impl Log {
     /// Appends a record; returns its end LSN, to pass to `wait_durable`.
     /// Blocks while the log is full.
     pub fn append(&self, rec: Record) -> io::Result<Lsn> {
+        self.append_group(vec![rec])
+    }
+
+    /// Appends records that recovery keeps all or none of.
+    pub fn append_group(&self, recs: Vec<Record>) -> io::Result<Lsn> {
+        // Encode once at a provisional LSN to learn the sizes; the LSN is
+        // patched in under the lock.
+        let n = recs.len();
+        let mut encoded: Vec<Vec<u8>> = recs
+            .iter()
+            .enumerate()
+            .map(|(i, r)| r.encode_with(0, self.epoch, if i + 1 < n { record::FLAG_CONTINUES } else { 0 }))
+            .collect();
+        let total: u64 = encoded.iter().map(|b| b.len() as u64).sum();
         let mut st = self.state.lock().unwrap();
         loop {
             if let Some(e) = st.failed {
                 return Err(io::Error::from_raw_os_error(e));
             }
-            // Room for the record plus the largest pad a flush can add.
-            let encoded_len = rec.encoded_len() as u64;
-            if st.next + encoded_len + 2 * BLOCK <= st.tail + self.capacity {
-                let lsn = st.next;
-                let bytes = rec.encode(lsn, self.epoch);
-                debug_assert_eq!(bytes.len() as u64, encoded_len);
-                st.pending.extend_from_slice(&bytes);
-                st.next += bytes.len() as u64;
-                let end = st.next;
-                st.queue.push_back(Queued { lsn, end, record: Arc::new(rec) });
+            // Room for the records plus the largest pad a flush can add.
+            if st.next + total + 2 * BLOCK <= st.tail + self.capacity {
+                for (b, rec) in encoded.iter_mut().zip(recs) {
+                    let lsn = st.next;
+                    Record::set_lsn(b, lsn);
+                    st.pending.extend_from_slice(b);
+                    st.next += b.len() as u64;
+                    let end = st.next;
+                    st.queue.push_back(Queued { lsn, end, record: Arc::new(rec) });
+                }
                 self.work.notify_one();
-                return Ok(end);
+                return Ok(st.next);
             }
-            if encoded_len + 2 * BLOCK > self.capacity {
+            if total + 2 * BLOCK > self.capacity {
                 return Err(io::Error::from_raw_os_error(libc::EFBIG));
             }
             st = self.progress.wait(st).unwrap();
@@ -558,6 +586,31 @@ mod tests {
         let r = recover(&p).unwrap();
         assert_eq!(r.records.len(), 10);
         assert_eq!(r.end, lsn10);
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn torn_group_is_dropped_whole() {
+        let p = tmp("group");
+        let sb = format(&p, Some(64 * BLOCK)).unwrap();
+        let log = Log::start(&p, &sb, 0).unwrap();
+        log.append(write_rec(0, 100)).unwrap();
+        let end = log.append_group(vec![write_rec(1, 100), write_rec(2, 100), write_rec(3, 100)]).unwrap();
+        log.wait_durable(end).unwrap();
+        log.shutdown();
+        drop(log);
+        let r = recover(&p).unwrap();
+        assert_eq!(r.records.len(), 4);
+        // Corrupt the group's last record: the whole group goes.
+        let (lsn3, _) = r.records[3];
+        let f = OpenOptions::new().read(true).write(true).open(&p).unwrap();
+        f.write_all_at(&[0xff], DATA + lsn3 + 40).unwrap();
+        let r = recover(&p).unwrap();
+        assert_eq!(r.records.len(), 1);
+        // The end is past record 0 (and any pad after it) but before the
+        // dropped group, whose first record started where record 0's pad ends.
+        let rec0_end = r.records[0].0 + write_rec(0, 100).encode(0, 0).len() as u64;
+        assert!(r.end >= rec0_end && r.end < lsn3, "end {} rec0_end {rec0_end} lsn3 {lsn3}", r.end);
         std::fs::remove_file(&p).unwrap();
     }
 

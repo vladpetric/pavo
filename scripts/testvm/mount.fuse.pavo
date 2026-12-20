@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# mount(8) helper for xfstests: mount -t fuse.pavo NAME DIR [-o opts]
+# NAME selects a lower directory and a log file under $PAVO_XFS_BASE.
+set -euo pipefail
+name=$1
+mnt=$2
+shift 2
+base=${PAVO_XFS_BASE:-/mnt/lower/xfstests-pavo}
+lower=$base/$name
+log=$base/$name.log
+mkdir -p "$lower"
+[[ -f $log ]] || pavo format-log "$log" --size 512M > /dev/null
+setsid pavo mount --fsname "$name" --lower "$lower" --log "$log" "$mnt" >> "/var/log/pavo-$name.log" 2>&1 < /dev/null &
+pid=$!
+for _ in $(seq 1 400); do
+    if awk -v m="$mnt" '$2 == m && $3 == "fuse.pavo" { found = 1 } END { exit !found }' /proc/mounts; then
+        exit 0
+    fi
+    kill -0 "$pid" 2> /dev/null || break
+    sleep 0.05
+done
+echo "mount.fuse.pavo: mounting $name on $mnt failed" >&2
+tail -3 "/var/log/pavo-$name.log" >&2
+exit 32

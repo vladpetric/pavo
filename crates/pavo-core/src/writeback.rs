@@ -67,9 +67,14 @@ fn run(lower: &Lower, log: &Log, stop: &AtomicBool, stats: &Stats) {
                         stats.skipped.fetch_add(1, Ordering::Relaxed);
                         break;
                     }
+                    Err(e) if crate::apply::is_permanent(&q.record, &e) => {
+                        crate::apply::report_divergence(lower, q.lsn, &q.record, &e);
+                        stats.errors.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
                     Err(e) => {
-                        // Never drop a record: retry until the lower fs works
-                        // again. The log fills up and writers wait meanwhile.
+                        // Retry until the lower fs works again (a full disk,
+                        // say). The log fills up and writers wait meanwhile.
                         stats.errors.fetch_add(1, Ordering::Relaxed);
                         log::error!("writeback lsn {}: {e}; retrying in {delay:?}: {:?}", q.lsn, q.record);
                         std::thread::sleep(delay);

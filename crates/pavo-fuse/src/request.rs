@@ -57,9 +57,17 @@ pub struct Request<'a> {
     pub op: Op<'a>,
 }
 
-/// A malformed request.
+/// Why a request could not be parsed.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Malformed;
+pub enum Malformed {
+    /// Truncated, inconsistent or otherwise invalid: answered with EIO.
+    Invalid,
+    /// A name longer than NAME_MAX (255) but within FUSE's limit (1024):
+    /// the kernel leaves this check to the filesystem.
+    NameTooLong,
+}
+
+use Malformed::Invalid;
 
 struct Cursor<'a> {
     buf: &'a [u8],
@@ -68,7 +76,7 @@ struct Cursor<'a> {
 impl<'a> Cursor<'a> {
     fn fetch<T: Pod>(&mut self) -> Result<T, Malformed> {
         if self.buf.len() < size_of::<T>() {
-            return Err(Malformed);
+            return Err(Invalid);
         }
         let v = read_pod(self.buf);
         self.buf = &self.buf[size_of::<T>()..];
@@ -77,7 +85,7 @@ impl<'a> Cursor<'a> {
 
     fn bytes(&mut self, n: usize) -> Result<&'a [u8], Malformed> {
         if self.buf.len() < n {
-            return Err(Malformed);
+            return Err(Invalid);
         }
         let (a, b) = self.buf.split_at(n);
         self.buf = b;
@@ -86,7 +94,7 @@ impl<'a> Cursor<'a> {
 
     /// A NUL-terminated string; the NUL is consumed and not returned.
     fn cstr(&mut self) -> Result<&'a [u8], Malformed> {
-        let end = self.buf.iter().position(|&b| b == 0).ok_or(Malformed)?;
+        let end = self.buf.iter().position(|&b| b == 0).ok_or(Invalid)?;
         let s = &self.buf[..end];
         self.buf = &self.buf[end + 1..];
         Ok(s)
@@ -95,8 +103,11 @@ impl<'a> Cursor<'a> {
     /// A path component: non-empty, no '/', not longer than NAME_MAX.
     fn name(&mut self) -> Result<&'a OsStr, Malformed> {
         let s = self.cstr()?;
-        if s.is_empty() || s.len() > 255 || s.contains(&b'/') {
-            return Err(Malformed);
+        if s.is_empty() || s.len() > 1024 || s.contains(&b'/') {
+            return Err(Invalid);
+        }
+        if s.len() > 255 {
+            return Err(Malformed::NameTooLong);
         }
         Ok(OsStr::from_bytes(s))
     }
@@ -107,7 +118,7 @@ pub fn parse(msg: &[u8]) -> Result<Request<'_>, Malformed> {
     let mut c = Cursor { buf: msg };
     let header: abi::InHeader = c.fetch()?;
     if header.len as usize != msg.len() {
-        return Err(Malformed);
+        return Err(Invalid);
     }
     use abi::opcode::*;
     let op = match header.opcode {
@@ -119,7 +130,7 @@ pub fn parse(msg: &[u8]) -> Result<Request<'_>, Malformed> {
             let arg: abi::BatchForgetIn = c.fetch()?;
             let count = arg.count as usize;
             if count > c.buf.len() / size_of::<abi::ForgetOne>() {
-                return Err(Malformed);
+                return Err(Invalid);
             }
             let mut items = Vec::with_capacity(count);
             for _ in 0..count {
@@ -137,7 +148,7 @@ pub fn parse(msg: &[u8]) -> Result<Request<'_>, Malformed> {
             let name = c.name()?;
             let target = c.cstr()?;
             if target.is_empty() || target.len() >= 4096 {
-                return Err(Malformed);
+                return Err(Invalid);
             }
             Op::Symlink { name, target }
         }
@@ -211,7 +222,7 @@ pub fn parse(msg: &[u8]) -> Result<Request<'_>, Malformed> {
 
 fn xattr_name(s: &[u8]) -> Result<&OsStr, Malformed> {
     if s.is_empty() || s.len() > 255 {
-        return Err(Malformed);
+        return Err(Invalid);
     }
     Ok(OsStr::from_bytes(s))
 }
@@ -249,7 +260,10 @@ mod tests {
         let long = [b'x'; 256];
         let mut body = long.to_vec();
         body.push(0);
-        assert!(parse(&msg(abi::opcode::LOOKUP, 1, &body)).is_err());
+        assert_eq!(parse(&msg(abi::opcode::LOOKUP, 1, &body)).unwrap_err(), Malformed::NameTooLong);
+        let mut body = [b'x'; 1025].to_vec();
+        body.push(0);
+        assert_eq!(parse(&msg(abi::opcode::LOOKUP, 1, &body)).unwrap_err(), Malformed::Invalid);
     }
 
     #[test]
