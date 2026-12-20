@@ -1,0 +1,11 @@
+[package]
+name = "pavo-probe"
+description = "Checks that this host supports what PAVO needs from FUSE (passthrough, CAP_SYS_ADMIN) and measures the FUSE tax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+libc.workspace = true
