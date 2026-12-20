@@ -146,8 +146,10 @@ def partial_write_ok(got, before, after, op):
     nor ext4 makes a write atomic across a crash. Every other path must match
     `before` exactly; the target must exist with a size between its old and
     its new size."""
-    if op[0] not in ("write", "append"):
+    if op[0] not in ("write", "append", "ignore-add"):
         return False
+    if op[0] == "ignore-add":
+        op = ("append", ".gitignore")
     # Follow symlinks, as open() did.
     links = {}
     for l in before.splitlines() + after.splitlines():
@@ -502,8 +504,13 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
             print(f"closest expected state: after op {best}")
             for l in list(difflib.unified_diff(kept[best].splitlines(), got.splitlines(), "expected", "recovered", lineterm=""))[:40]:
                 print("   ", l)
+            diffpaths = {l[1:].split(" ", 1)[0] for l in difflib.unified_diff(kept[best].splitlines(), got.splitlines(), lineterm="") if l[:1] in "+-" and not l.startswith(("+++", "---"))}
+            diffpaths |= {p for l in (kept[best] + "\n" + got).splitlines() if l.startswith("LINKS ") for p in l.split()[1:]}
+            names = {p.rsplit("/", 1)[-1] for p in diffpaths if p != "LINKS"}
             for idx, o, res in oplog:
-                if idx >= max(start, best - 12):
+                near = idx >= max(start, best - 12)
+                related = any(isinstance(x, str) and (x.rsplit("/", 1)[-1] in names) for x in o[1:3]) or o[0].startswith("ignore")
+                if near or related:
                     print(f"    op->{idx}: {o} {res}")
             raise Failure(f"round {round_no} cycle {cycle}: recovered state matches no prefix "
                           f"(ops {start}..{len(history) - 1}); see /var/tmp/crash-got.txt")

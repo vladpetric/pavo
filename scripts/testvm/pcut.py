@@ -109,6 +109,7 @@ def build_image(base, lw_path, entries, start, cut, rng, subset):
 
 
 def check_point(img, op_done, durable, history, ops, debug=False):
+    """history holds kept manifests (paths git does not ignore)."""
     dev = losetup(img)
     logdev, lowerdev = linear_pair(dev, "pcr")
     mnt = "/mnt/pc-lower"
@@ -122,7 +123,7 @@ def check_point(img, op_done, durable, history, ops, debug=False):
         r = sh("pavo", "recover", "--lower", mnt, "--log", logdev, check=False)
         if r.returncode != 0:
             return f"recover failed: {r.stderr.strip()}"
-        got = ct.manifest(os.path.join(mnt, ct.SUB))
+        got = ct.kept_manifest(mnt, ct.SUB, ct.manifest(os.path.join(mnt, ct.SUB)))
         ok = [k for k in range(durable, min(op_done + 1, len(history) - 1) + 1) if history[k] == got]
         if not ok and op_done < len(ops) and ct.partial_write_ok(got, history[op_done], history[op_done + 1], ops[op_done]):
             ok = [op_done]
@@ -167,11 +168,18 @@ def run(seed, n_ops, n_cuts, debug_cut=None):
         sh("mount", ct.REF_DEV, ref)
     shutil.rmtree(os.path.join(ref, REFSUB.split("/")[0]), ignore_errors=True)
     os.makedirs(os.path.join(ref, REFSUB))
+    if not os.path.isdir(os.path.join(ref, ".git")):
+        sh("git", "init", "-q", ref)
+    with open(os.path.join(ref, ".gitignore"), "wb") as f:
+        f.write(ct.ROOT_IGNORE)
     ct.seed(os.path.join(ref, REFSUB), rng)
 
     sh("mkfs.ext4", "-q", "-F", lowerdev)
     sh("mount", lowerdev, lower)
     os.makedirs(os.path.join(lower, ct.SUB))
+    sh("git", "init", "-q", lower)
+    with open(os.path.join(lower, ".gitignore"), "wb") as f:
+        f.write(ct.ROOT_IGNORE)
     ct.seed(os.path.join(lower, ct.SUB), rng)
     sh("pavo", "format-log", logdev, "--size", "200M")
     sh("umount", lower)
@@ -185,7 +193,11 @@ def run(seed, n_ops, n_cuts, debug_cut=None):
         if os.path.ismount(mnt):
             break
         time.sleep(0.025)
-    history = [ct.manifest(os.path.join(ref, REFSUB))]
+    # Kept manifests: after a power cut only what git does not ignore counts.
+    # The ref repo's subdirectory differs from the lower's (REFSUB vs SUB),
+    # but manifests are relative to it, so they compare.
+    keep = lambda: ct.kept_manifest(ref, REFSUB, ct.manifest(os.path.join(ref, REFSUB)))
+    history = [keep()]
     durable_after = [0]  # durable_after[i]: last fsync index once op i is done
     wl = ct.Workload(rng)
     ops = []
@@ -197,7 +209,7 @@ def run(seed, n_ops, n_cuts, debug_cut=None):
         if rm != rr:
             print(f"FAIL: op {i} {op}: mount {rm}, reference {rr}")
             return 1
-        history.append(ct.manifest(os.path.join(ref, REFSUB)))
+        history.append(keep())
         durable_after.append(len(history) - 1 if op[0] in ("fsync", "syncfs") and rm == "ok" else durable_after[-1])
         sh("dmsetup", "message", "pclw", "0", "mark", f"op{i + 1}")
     sh("umount", mnt)

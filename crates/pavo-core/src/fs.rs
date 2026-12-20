@@ -204,6 +204,9 @@ pub struct Pavo {
     id_lo: AtomicU64,
     limits: Limits,
     classifier: Mutex<Classifier>,
+    /// Serializes changes to ignore files and the index: their own records
+    /// are logged after the transitions they cause (`rules_changed`).
+    rule_lock: Mutex<()>,
     pub counters: Counters,
 }
 
@@ -244,6 +247,7 @@ impl Pavo {
             id_lo: AtomicU64::new(1),
             limits,
             classifier: Mutex::new(Classifier::new(git_repo)),
+            rule_lock: Mutex::new(()),
             counters: Counters::default(),
         };
         let mut rst = Self::state_from_stat(&st, Kind::Dir, Obj { id: 0, base: true });
@@ -289,6 +293,66 @@ impl Pavo {
 
     fn log(&self, rec: Record) -> Result<()> {
         self.log_group(vec![rec])
+    }
+
+    /// Logs records in order, as one atomic group unless they carry a lot of
+    /// data (adopting a large file), in which case as several.
+    fn log_records(&self, recs: Vec<Record>) -> Result<()> {
+        let mut group = Vec::new();
+        let mut bytes = 0u64;
+        for r in recs {
+            bytes += r.space_cost();
+            group.push(r);
+            if bytes >= 32 << 20 {
+                self.log_group(std::mem::take(&mut group))?;
+                bytes = 0;
+            }
+        }
+        if !group.is_empty() {
+            self.log_group(group)?;
+        }
+        Ok(())
+    }
+
+    /// Logs now, or defers when the operation changes an ignore file or the
+    /// index (see `rules_changed`).
+    fn emit(&self, deferred: &mut Option<Vec<Record>>, recs: Vec<Record>) -> Result<()> {
+        match deferred {
+            Some(d) => {
+                d.extend(recs);
+                Ok(())
+            }
+            None => self.log_group(recs),
+        }
+    }
+
+    /// The path of `ino` when it is an ignore file or the index.
+    fn rule_path(&self, ino: u64) -> Option<Vec<u8>> {
+        let ns = self.ns.read().unwrap();
+        ns.path_of(ino).filter(|p| Classifier::is_rule_file(p) || Classifier::is_index(p))
+    }
+
+    /// An ignore file or the index changed (as `trigger` records). Classes are
+    /// recomputed and the transitions logged *before* the trigger: a crash
+    /// that keeps the new rules then keeps the files they newly protect, and
+    /// one that loses the trigger leaves those files ignored, so stale lower
+    /// copies of them never count.
+    fn rules_changed(&self, ns: &mut Ns, path: &[u8], trigger: Vec<Record>) -> Result<()> {
+        {
+            let mut cl = self.classifier.lock().unwrap();
+            if Classifier::is_rule_file(path) {
+                cl.invalidate_rules();
+            }
+            if Classifier::is_index(path) {
+                cl.invalidate_index();
+            }
+        }
+        let post = self.reclassify(ns, ROOT)?;
+        self.log_records(post)?;
+        if !trigger.is_empty() {
+            self.log_group(trigger)?;
+        }
+        Ok(())
     }
 
     /// Logs records that recovery must keep all or none of.
@@ -839,6 +903,9 @@ impl Filesystem for Pavo {
 
     fn setattr(&self, _ctx: &Ctx, ino: u64, set: &SetAttr) -> Result<(FileAttr, Duration)> {
         self.ensure_class(ino)?;
+        let rule = self.rule_path(ino).filter(|_| set.size.is_some());
+        let _rule_guard = rule.as_ref().map(|_| self.rule_lock.lock().unwrap());
+        let mut deferred = rule.as_ref().map(|_| Vec::new());
         let path;
         let out;
         {
@@ -914,12 +981,12 @@ impl Filesystem for Pavo {
                 if let Some(value) = acl_update {
                     recs.push(Record::SetXattr { path, obj: st.obj, name: acl::ACCESS.to_vec(), value });
                 }
-                self.log_group(recs)?;
+                self.emit(&mut deferred, recs)?;
             }
             out = (self.attr_of(&node, &st), TTL);
         }
-        if set.size.is_some() {
-            self.rule_touched(path.as_deref());
+        if let (Some(p), Some(d)) = (path, deferred) {
+            self.rules_changed(&mut self.ns.write().unwrap(), &p, d)?;
         }
         Ok(out)
     }
@@ -1152,9 +1219,6 @@ impl Filesystem for Pavo {
                 }
             }
         }
-        if !recs.is_empty() {
-            self.log_group(recs)?;
-        }
         // Directory entries.
         ns.dirs.get_mut(&parent).unwrap().remove(name);
         if exchange {
@@ -1198,10 +1262,27 @@ impl Filesystem for Pavo {
             }
         }
         let replaced_dir = !exchange && dnode.as_ref().is_some_and(|d| d.kind == Kind::Dir);
-        // Classes below the moved object(s) may have changed with their paths.
-        self.reclassify(&mut ns, src)?;
+        // Classes below the moved object(s) may have changed with their
+        // paths: the transitions go in one group with the rename, after it,
+        // since they name the new paths.
+        let mut post = self.reclassify(&mut ns, src)?;
         if exchange {
-            self.reclassify(&mut ns, dst.unwrap())?;
+            post.extend(self.reclassify(&mut ns, dst.unwrap())?);
+        }
+        let rule = |p: &Vec<u8>| Classifier::is_rule_file(p) || Classifier::is_index(p);
+        if !sdir && (rule(&from) || rule(&to)) {
+            // Renaming an ignore file or the index (git renames index.lock
+            // over index): transitions first, then the rename.
+            self.log_records(post)?;
+            {
+                let mut cl = self.classifier.lock().unwrap();
+                cl.invalidate_rules();
+                cl.invalidate_index();
+            }
+            self.rules_changed(&mut ns, &to, recs)?;
+        } else {
+            recs.extend(post);
+            self.log_records(recs)?;
         }
         drop(ns);
         {
@@ -1234,8 +1315,6 @@ impl Filesystem for Pavo {
         if let Some(ino) = replaced_dead {
             self.maybe_drop(ino);
         }
-        self.rule_touched(Some(&from));
-        self.rule_touched(Some(&to));
         Ok(())
     }
 
@@ -1279,7 +1358,8 @@ impl Filesystem for Pavo {
         ns.dirs.get_mut(&newparent).unwrap().insert(newname.to_os_string(), ino);
         ns.links.entry(ino).or_default().push((newparent, newname.to_os_string()));
         if class == Class::Ephemeral && name_class == Class::Persistent {
-            self.reclassify(&mut ns, ino)?;
+            let recs = self.reclassify(&mut ns, ino)?;
+            self.log_records(recs)?;
         } else {
             self.classify_node(&mut ns, ino, false, None);
         }
@@ -1296,6 +1376,9 @@ impl Filesystem for Pavo {
         if trunc {
             self.ensure_class(ino)?;
         }
+        let rule = if trunc { self.rule_path(ino) } else { None };
+        let _rule_guard = rule.as_ref().map(|_| self.rule_lock.lock().unwrap());
+        let mut deferred = rule.as_ref().map(|_| Vec::new());
         let mut path = None;
         let opened = {
             let ns = if trunc { Some(self.ns.read().unwrap()) } else { None };
@@ -1312,7 +1395,7 @@ impl Filesystem for Pavo {
                 path = ns.as_ref().and_then(|ns| ns.path_of(ino));
                 if Self::logs(&mut st) && st.nlink > 0 {
                     if let Some(path) = path.clone() {
-                        self.log(Record::SetAttr {
+                        let rec = Record::SetAttr {
                             path,
                             obj: st.obj,
                             mode: None,
@@ -1321,13 +1404,16 @@ impl Filesystem for Pavo {
                             size: Some(0),
                             atime: None,
                             mtime: Some(ts(t)),
-                        })?;
+                        };
+                        self.emit(&mut deferred, vec![rec])?;
                     }
                 }
             }
             self.open_common(&mut st)
         };
-        self.rule_touched(path.as_deref());
+        if let (Some(p), Some(d)) = (path, deferred) {
+            self.rules_changed(&mut self.ns.write().unwrap(), &p, d)?;
+        }
         Ok(opened)
     }
 
@@ -1353,6 +1439,9 @@ impl Filesystem for Pavo {
 
     fn write(&self, _ctx: &Ctx, ino: u64, _fh: u64, offset: u64, data: &[u8], _wflags: u32, flags: u32) -> Result<u32> {
         self.ensure_class(ino)?;
+        let rule = self.rule_path(ino);
+        let _rule_guard = rule.as_ref().map(|_| self.rule_lock.lock().unwrap());
+        let mut deferred = rule.as_ref().map(|_| Vec::new());
         let path;
         let n;
         {
@@ -1383,12 +1472,15 @@ impl Filesystem for Pavo {
             path = ns.path_of(ino);
             if Self::logs(&mut st) && st.nlink > 0 {
                 if let Some(path) = path.clone() {
-                    self.log(Record::Write { path, obj: st.obj, offset, mtime: ts(t), data: data.to_vec() })?;
+                    let rec = Record::Write { path, obj: st.obj, offset, mtime: ts(t), data: data.to_vec() };
+                    self.emit(&mut deferred, vec![rec])?;
                 }
             }
             n = data.len() as u32;
         }
-        self.rule_touched(path.as_deref());
+        if let (Some(p), Some(d)) = (path, deferred) {
+            self.rules_changed(&mut self.ns.write().unwrap(), &p, d)?;
+        }
         Ok(n)
     }
 
@@ -1648,13 +1740,22 @@ impl Pavo {
             let st = node.st.lock().unwrap();
             (st.obj, Self::eph_in_place(&node, &st))
         };
-        if class == Class::Persistent || in_place {
-            self.log(Record::Remove { path: path.clone(), obj, dir: is_dir, parent_mtime: ts(t) })?;
+        let rec = (class == Class::Persistent || in_place)
+            .then(|| Record::Remove { path: path.clone(), obj, dir: is_dir, parent_mtime: ts(t) });
+        let rule = Classifier::is_rule_file(&path) || Classifier::is_index(&path);
+        if !rule {
+            if let Some(r) = rec.clone() {
+                self.log(r)?;
+            }
         }
         ns.dirs.get_mut(&parent).unwrap().remove(name);
         ns.unlink_name(ino, parent, name);
         if is_dir {
             ns.dirs.remove(&ino);
+        }
+        if rule {
+            // Removing an ignore file or the index: transitions first.
+            self.rules_changed(&mut ns, &path, rec.into_iter().collect())?;
         }
         drop(ns);
         {
@@ -1675,7 +1776,6 @@ impl Pavo {
         if dead {
             self.maybe_drop(ino);
         }
-        self.rule_touched(Some(&path));
         Ok(())
     }
 
@@ -1699,38 +1799,15 @@ impl Pavo {
         }
     }
 
-    /// After a change to `path`: if it is an ignore file or the index,
-    /// classes may have changed everywhere.
-    fn rule_touched(&self, path: Option<&[u8]>) {
-        let Some(path) = path else { return };
-        let rules = Classifier::is_rule_file(path);
-        let index = Classifier::is_index(path);
-        if !rules && !index {
-            return;
-        }
-        let mut ns = self.ns.write().unwrap();
-        {
-            let mut cl = self.classifier.lock().unwrap();
-            if !cl.enabled() {
-                return;
-            }
-            if rules {
-                cl.invalidate_rules();
-            }
-            if index {
-                cl.invalidate_index();
-            }
-        }
-        if let Err(e) = self.reclassify(&mut ns, ROOT) {
-            log::error!("reclassifying after a change to {}: {e}", String::from_utf8_lossy(path));
-        }
-    }
-
     /// Recomputes the class of `top` and of every loaded node below it, and
     /// carries out the transitions (DESIGN.md §7). A node whose class was
     /// never computed was never changed, so it is in place in the lower
     /// filesystem; it inherits the old class of its parent.
-    fn reclassify(&self, ns: &mut Ns, top: u64) -> Result<()> {
+    fn reclassify(&self, ns: &mut Ns, top: u64) -> Result<Vec<Record>> {
+        let mut recs = Vec::new();
+        // Links for kept names of persistent files: after every adoption, so
+        // the directories they go into exist.
+        let mut links = Vec::new();
         let mut stack: Vec<(u64, Option<Class>)> = vec![(top, None)];
         while let Some((ino, inherited)) = stack.pop() {
             let Ok(node) = self.node(ino) else { continue };
@@ -1740,7 +1817,7 @@ impl Pavo {
                 if ns.path_of(ino).is_some() {
                     let new = self.classify_node(ns, ino, node.kind == Kind::Dir, None);
                     match (old, new) {
-                        (Some(Class::Ephemeral), Class::Persistent) => self.adopt(ns, ino)?,
+                        (Some(Class::Ephemeral), Class::Persistent) => recs.extend(self.adopt(ns, ino)?),
                         (Some(Class::Persistent), Class::Ephemeral) => {
                             // The lower copy (after pending writeback) is current.
                             let mut st = node.st.lock().unwrap();
@@ -1754,6 +1831,20 @@ impl Pavo {
                             }
                         }
                     }
+                    // A rule change may have made an ignored name of a
+                    // persistent file a kept one, which the lower filesystem
+                    // lacks; a link to a name it has is a no-op there.
+                    if new == Class::Persistent && node.kind != Kind::Dir && ns.links.get(&ino).is_some_and(|l| l.len() > 1) {
+                        let names: Vec<Vec<u8>> =
+                            ns.links[&ino].iter().filter_map(|(p, n)| ns.child_path(*p, n)).collect();
+                        let kept: Vec<Vec<u8>> =
+                            names.into_iter().filter(|p| self.classify_path(ns, p, false) == Class::Persistent).collect();
+                        let obj = node.st.lock().unwrap().obj;
+                        let t = ts(now());
+                        for newpath in kept.iter().skip(1) {
+                            links.push(Record::Link { path: kept[0].clone(), obj, newpath: newpath.clone(), parent_mtime: t });
+                        }
+                    }
                 }
             }
             if node.kind == Kind::Dir {
@@ -1764,16 +1855,17 @@ impl Pavo {
                 }
             }
         }
-        Ok(())
+        recs.extend(links);
+        Ok(recs)
     }
 
     /// An ephemeral node becomes persistent. In place and unchanged, the
     /// lower filesystem already has it; otherwise it is logged in full, under
     /// a fresh identity, as a create that replaces whatever stale copy the
     /// lower filesystem holds at its path (apply.rs).
-    fn adopt(&self, ns: &mut Ns, ino: u64) -> Result<()> {
+    fn adopt(&self, ns: &mut Ns, ino: u64) -> Result<Vec<Record>> {
         let node = self.node(ino)?;
-        let Some(path) = self.persistent_name(ns, ino).or_else(|| ns.path_of(ino)) else { return Ok(()) };
+        let Some(path) = self.persistent_name(ns, ino).or_else(|| ns.path_of(ino)) else { return Ok(Vec::new()) };
         let all: Vec<Vec<u8>> = ns
             .links
             .get(&ino)
@@ -1794,7 +1886,7 @@ impl Pavo {
         let mut st = node.st.lock().unwrap();
         if node.handle.is_some() && !st.eph_dirty && !st.moved {
             st.class = Some(Class::Persistent);
-            return Ok(());
+            return Ok(Vec::new());
         }
         if node.kind == Kind::File {
             self.copy_up(&node, &mut st, u64::MAX)?;
@@ -1827,7 +1919,6 @@ impl Pavo {
             mtime: ts(st.mtime),
             parent_mtime: ts(parent_mtime),
         });
-        let mut group_bytes = 0usize;
         if let Content::Mem(m) = &st.content {
             let mut off = 0u64;
             while off < st.size {
@@ -1838,14 +1929,7 @@ impl Pavo {
                 }
                 let n = chunk.len() as u64;
                 if chunk.iter().any(|&b| b != 0) {
-                    group_bytes += chunk.len();
                     group.push(Record::Write { path: path.clone(), obj, offset: off, mtime: ts(st.mtime), data: chunk });
-                }
-                // Keep groups well within the log; the whole file is then not
-                // atomic, which only matters for files of many megabytes.
-                if group_bytes >= 32 << 20 {
-                    self.log_group(std::mem::take(&mut group))?;
-                    group_bytes = 0;
                 }
                 off += n;
             }
@@ -1866,11 +1950,10 @@ impl Pavo {
         for newpath in links {
             group.push(Record::Link { path: path.clone(), obj, newpath, parent_mtime: ts(parent_mtime) });
         }
-        self.log_group(group)?;
         st.class = Some(Class::Persistent);
         st.eph_dirty = false;
         st.moved = false;
-        Ok(())
+        Ok(group)
     }
 
     /// The nodes of the subtree at `top`, loaded completely, parents first.
