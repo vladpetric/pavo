@@ -41,7 +41,7 @@ while it is mounted.
 | Default durability | `standard`: POSIX, durable at `fsync` (§5) |
 | Log device | A dedicated NVMe partition in production. A preallocated file opened with O_DIRECT is acceptable for development |
 | Ignored files after a crash | `discard-dirty` (§7) |
-| Checksums on RAM data | crc32c per 4 KiB block, level `serve` on every host whether or not it has ECC (§10) |
+| Checksums on RAM data | crc32c per 4 KiB block on every host. Level `serve` where the host has ECC, `full` plus a warning where it does not (§10.2) |
 | CRC library | `crc-fast` (MIT/Apache), which uses VPCLMULQDQ where available (§10.5) |
 | Privilege | `pavod` runs as root, or with CAP_SYS_ADMIN, because FUSE passthrough requires it |
 | FUSE layer | Our own `/dev/fuse` protocol code, not libfuse |
@@ -101,11 +101,10 @@ while it is mounted.
   - Ephemeral file: passthrough for both reads and writes, to its memfd, or to
     the lower file once it has been spilled. This is tmpfs speed for build
     outputs. The daemon checksums the file when its last writer closes (§10.3).
-    At integrity level `end-to-end`, ephemeral writes go through `pavod`
-    instead.
+    At integrity level `full`, ephemeral writes go through `pavod` instead.
   - Clean file opened read-only: passthrough to the lower file.
   - Fully resident file opened read-only: passthrough to its memfd only at
-    integrity level `persist`. At the default level `serve`, `pavod` serves
+    integrity level `persist`. At `serve` and `full`, `pavod` serves
     these reads so it can verify them (§10.2).
   - Persistent file opened for writing: served by `pavod`, because the daemon
     must see the bytes to log them.
@@ -266,7 +265,7 @@ The guarantees:
 
 - Data corrupted in PAVO's RAM never reaches the log or the lower filesystem
   without being detected.
-- At the default level, every byte that `pavod` hands to an application from
+- At `serve` and `full`, every byte that `pavod` hands to an application from
   the RAM tier is verified as it is handed over.
 
 ### 10.2 Levels
@@ -274,15 +273,33 @@ The guarantees:
 | Level | Writes to ephemeral files | Reads of resident persistent files | For |
 |---|---|---|---|
 | `persist` | Passthrough; checksummed at last close | Passthrough to the memfd, not verified at read time | ECC machines that want maximum speed |
-| `serve` (default) | Passthrough; checksummed at last close | Served by `pavod` and verified | Every host |
-| `end-to-end` | Through `pavod`, checksummed on arrival | Served by `pavod` and verified, with FOPEN_DIRECT_IO so that re-reads cannot come from the kernel page cache unverified | Suspect hardware, or confirming a suspicion |
+| `serve` | Passthrough; checksummed at last close | Served by `pavod` and verified | Default on hosts with ECC |
+| `full` | Through `pavod`, checksummed on arrival | Served by `pavod` and verified, with FOPEN_DIRECT_IO so that re-reads cannot come from the kernel page cache unverified | Default on hosts without ECC; suspect hardware |
 
+- **Default by ECC detection.** At mount, `pavod` checks whether the host has
+  system ECC: a memory-controller driver bound under
+  `/sys/devices/system/edac/mc/`. On x86 these drivers (`amd64_edac`,
+  `skx_edac`, `i10nm_edac`, `igen6_edac` and others) refuse to load when ECC is
+  absent or disabled; P1 confirms this for each driver. With ECC, the default is `serve`. Without it, or when the
+  answer is unclear (for example on aarch64 without firmware EDAC reporting),
+  the default is `full`, and `pavod` warns at every mount that the machine has
+  no ECC. An explicit `integrity=` mount option overrides the detection. On
+  the development host, `amd64_edac` is bound (`F19h_M11h`), so the default there is
+  `serve`.
+- **DDR5 is not ECC.** DDR5 chips correct single-bit errors inside the die, but
+  that does not cover the link to the memory controller, and the OS never sees
+  it. A DDR5 machine without ECC DIMMs counts as having no ECC.
+- **Why no ECC is not a safe default.** A current DRAM cell holds about 6–10 fF,
+  and DDR5 must refresh every row within 32 ms, or 16 ms above 85 °C. In
+  Google's fleet study ("DRAM Errors in the Wild", SIGMETRICS 2009), over 8% of
+  DIMMs and about a third of machines saw at least one correctable error per
+  year. Without ECC, each of those would have been silent.
 - **Clean files.** At every level, reads of clean files pass through to the
   lower file. Those pages belong to the lower filesystem, exactly as they would
   without PAVO.
 - **`serve` and the page cache.** At `serve`, a verified read also fills the
   FUSE page cache, and later hits on that cache are kernel memory.
-- **What `end-to-end` still misses.** Apart from the short window before a
+- **What `full` still misses.** Apart from the short window before a
   request's CRC pass (§10.1), mmap is the one gap in the RAM tier. An mmap of a
   direct-I/O file (FUSE_DIRECT_IO_ALLOW_MMAP) is served from the page cache, so
   reads through that mapping are not verified.
