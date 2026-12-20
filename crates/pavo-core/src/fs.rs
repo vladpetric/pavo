@@ -647,6 +647,17 @@ impl Pavo {
         Ok(c)
     }
 
+    /// The first name of a node that git does not ignore.
+    fn persistent_name(&self, ns: &mut Ns, ino: u64) -> Option<Vec<u8>> {
+        let paths: Vec<Vec<u8>> = ns
+            .links
+            .get(&ino)
+            .map(|l| l.iter().filter_map(|(p, n)| ns.child_path(*p, n)).collect())
+            .unwrap_or_default();
+        let is_dir = self.node(ino).ok()?.kind == Kind::Dir;
+        paths.into_iter().find(|p| self.classify_path(ns, p, is_dir) == Class::Persistent)
+    }
+
     /// A node's class from all its names (as they are, or with `extra` added):
     /// a file with any name git does not ignore is persistent.
     fn classify_node(&self, ns: &mut Ns, ino: u64, is_dir: bool, extra: Option<&[u8]>) -> Class {
@@ -1076,7 +1087,24 @@ impl Filesystem for Pavo {
                 _ => return Err(err(libc::EXDEV)),
             }
         } else {
+            let name_from = self.classify_path(&mut ns, &from, sdir);
+            let name_to = self.classify_path(&mut ns, &to, sdir);
             match (c_src, c_dst) {
+                // A persistent file with several names: what happens to this
+                // name depends on the classes of its old and new paths.
+                (P, P) if (name_from, name_to) != (P, P) => {
+                    if c_rep == Some(P) || d_in_place {
+                        remove_to(&mut recs);
+                    }
+                    if name_from == P {
+                        remove_from(&mut recs);
+                    }
+                    if name_to == P {
+                        if let Some(other) = self.persistent_name(&mut ns, src).filter(|p| *p != from) {
+                            recs.push(Record::Link { path: other, obj: sobj, newpath: to.clone(), parent_mtime: ts(t) });
+                        }
+                    }
+                }
                 // Over an ignored victim with a lower copy, the lower rename
                 // replaces that copy too.
                 (P, P) => recs.push(rename_rec()),
@@ -1221,21 +1249,26 @@ impl Filesystem for Pavo {
                 return Err(err(libc::EMLINK));
             }
         }
-        // One node, one class: a hard link between an ignored and a kept
-        // path is refused, as across filesystems.
+        // A file with any name git does not ignore is persistent: a kept name
+        // on an ignored file adopts it; an ignored name on a persistent file
+        // is not logged (the spill makes that link).
         let class = self.class_of(&mut ns, ino)?;
-        if self.classify_path(&mut ns, &newpath, false) != class {
-            return Err(err(libc::EXDEV));
-        }
+        let name_class = self.classify_path(&mut ns, &newpath, false);
         let t = now();
-        if class == Class::Persistent {
-            let obj = node.st.lock().unwrap().obj;
-            self.log(Record::Link { path, obj, newpath, parent_mtime: ts(t) })?;
-        } else {
-            node.st.lock().unwrap().eph_dirty = true;
+        match (class, name_class) {
+            (Class::Persistent, Class::Persistent) => {
+                let src = self.persistent_name(&mut ns, ino).unwrap_or(path);
+                let obj = node.st.lock().unwrap().obj;
+                self.log(Record::Link { path: src, obj, newpath, parent_mtime: ts(t) })?;
+            }
+            (Class::Ephemeral, Class::Ephemeral) => node.st.lock().unwrap().eph_dirty = true,
+            _ => {}
         }
         ns.dirs.get_mut(&newparent).unwrap().insert(newname.to_os_string(), ino);
         ns.links.entry(ino).or_default().push((newparent, newname.to_os_string()));
+        if class == Class::Ephemeral && name_class == Class::Persistent {
+            self.reclassify(&mut ns, ino)?;
+        }
         drop(ns);
         self.touch_dir(newparent, t)?;
         let mut st = node.st.lock().unwrap();
@@ -1726,12 +1759,18 @@ impl Pavo {
     /// lower filesystem holds at its path (apply.rs).
     fn adopt(&self, ns: &mut Ns, ino: u64) -> Result<()> {
         let node = self.node(ino)?;
-        let Some(path) = ns.path_of(ino) else { return Ok(()) };
-        let links: Vec<Vec<u8>> = ns
+        let Some(path) = self.persistent_name(ns, ino).or_else(|| ns.path_of(ino)) else { return Ok(()) };
+        let all: Vec<Vec<u8>> = ns
             .links
             .get(&ino)
-            .map(|l| l.iter().skip(1).filter_map(|(p, n)| ns.child_path(*p, n)).collect())
+            .map(|l| l.iter().filter_map(|(p, n)| ns.child_path(*p, n)).collect())
             .unwrap_or_default();
+        let mut links = Vec::new();
+        for p in all {
+            if p != path && self.classify_path(ns, &p, node.kind == Kind::Dir) == Class::Persistent {
+                links.push(p);
+            }
+        }
         let parent_mtime = self.node(ns.parent_of(ino)).map(|p| p.st.lock().unwrap().mtime).unwrap_or(now());
         let mut st = node.st.lock().unwrap();
         if node.handle.is_some() && !st.eph_dirty && !st.moved {
@@ -1893,6 +1932,7 @@ impl Pavo {
         let mut deletes: Vec<Vec<u8>> = Vec::new();
         let mut writes: Vec<u64> = Vec::new();
         let mut touch: Vec<u64> = Vec::new();
+        let mut links_to_make: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut stack = vec![ROOT];
         while let Some(d) = stack.pop() {
             if !ns.dirs.get(&d).is_some_and(|x| x.loaded) {
@@ -1934,20 +1974,34 @@ impl Pavo {
                 if class == Class::Ephemeral && dirty {
                     touch.push(*ino); // a directory whose attributes changed
                 }
+                if class == Class::Persistent && node.kind != Kind::Dir && !lower_names.contains(name) {
+                    // An ignored name of a persistent file: link it to the
+                    // file's lower copy (writeback has made every kept name).
+                    links_to_make.push((*ino, join_path(&dpath, name)));
+                }
                 if node.kind == Kind::Dir {
                     stack.push(*ino);
                 }
             }
         }
-        if deletes.is_empty() && writes.is_empty() && touch.is_empty() {
+        if deletes.is_empty() && writes.is_empty() && touch.is_empty() && links_to_make.is_empty() {
             return Ok(());
         }
         // Everything to be written must not depend on lower copies we are
         // about to delete.
         let mut subtrees: Vec<(u64, Vec<u8>)> = Vec::new();
+        // Persistent files that also have a name inside a rewritten ignored
+        // subtree: that name becomes a link to the kept copy.
+        let mut persistent_in_subtrees: HashMap<u64, Vec<u8>> = HashMap::new();
         for &ino in &writes {
             for n in self.load_subtree(&mut ns, ino).map_err(errno_io)? {
                 let node = self.node(n).map_err(errno_io)?;
+                if node.kind != Kind::Dir && self.class_of(&mut ns, n).map_err(errno_io)? == Class::Persistent {
+                    if let Some(kept) = self.persistent_name(&mut ns, n) {
+                        persistent_in_subtrees.insert(n, kept);
+                        continue;
+                    }
+                }
                 let mut st = node.st.lock().unwrap();
                 self.detach(&node, &mut st).map_err(errno_io)?;
             }
@@ -1967,6 +2021,15 @@ impl Pavo {
             remove_lower(&self.lower, p)?;
         }
         let mut written: HashMap<u64, Vec<u8>> = HashMap::new();
+        // Persistent files are in the lower filesystem under their kept
+        // names; ignored names (here and inside rewritten subtrees) link there.
+        for (ino, path) in &links_to_make {
+            if let Some(kept) = self.persistent_name(&mut ns, *ino) {
+                written.insert(*ino, kept);
+                self.spill_link(*ino, path, &written)?;
+            }
+        }
+        written.extend(persistent_in_subtrees);
         for (ino, path) in &subtrees {
             self.spill_subtree(&ns, *ino, path, &mut written)?;
         }
@@ -1986,18 +2049,31 @@ impl Pavo {
         Ok(())
     }
 
+    /// Links `path` to the lower copy already written for `ino`.
+    fn spill_link(&self, ino: u64, path: &[u8], written: &HashMap<u64, Vec<u8>>) -> io::Result<()> {
+        let first = &written[&ino];
+        let (dir, name) = self.lower.parent(path)?;
+        let (fdir, fname) = self.lower.parent(first)?;
+        // SAFETY: valid C strings and descriptors.
+        sys::cvt(unsafe {
+            libc::linkat(
+                std::os::fd::AsRawFd::as_raw_fd(&fdir),
+                fname.as_ptr(),
+                std::os::fd::AsRawFd::as_raw_fd(&dir),
+                name.as_ptr(),
+                0,
+            )
+        })?;
+        Ok(())
+    }
+
     fn spill_subtree(&self, ns: &Ns, ino: u64, path: &[u8], written: &mut HashMap<u64, Vec<u8>>) -> io::Result<()> {
         let node = self.node(ino).map_err(errno_io)?;
         let (dir, name) = self.lower.parent(path)?;
         let dfd = std::os::fd::AsRawFd::as_raw_fd(&dir);
-        if let Some(first) = written.get(&ino) {
-            // Another name of a file already written: a hard link.
-            let (fdir, fname) = self.lower.parent(first)?;
-            // SAFETY: valid C strings and descriptors.
-            sys::cvt(unsafe {
-                libc::linkat(std::os::fd::AsRawFd::as_raw_fd(&fdir), fname.as_ptr(), dfd, name.as_ptr(), 0)
-            })?;
-            return Ok(());
+        if written.contains_key(&ino) {
+            // Another name of a file already in the lower filesystem.
+            return self.spill_link(ino, path, written);
         }
         let st = node.st.lock().unwrap();
         // SAFETY (all calls below): valid C strings and descriptors.
