@@ -18,17 +18,19 @@ if [[ ,$opts, == *,remount,* ]]; then
     exec /usr/bin/mount -i -t fuse.pavo -o "$opts" "$name" "$mnt"
 fi
 base=${PAVO_XFS_BASE:-/mnt/xfsbase}
+# PAVO_BIN: the daemon to run (a build next to the installed one).
+bin=${PAVO_BIN:-/usr/local/bin/pavo}
 lower=$base/$name
 log=$base/$name.log
 mkdir -p "$lower"
-[[ -f $log ]] || /usr/local/bin/pavo format-log "$log" --size 512M > /dev/null
+[[ -f $log ]] || "$bin" format-log "$log" --size 512M > /dev/null
 # The daemon runs as its own transient service: started from inside the
 # caller's cgroup (xfstests runs each test in a systemd scope), it would be
 # killed with that scope.
 unit="pavo-$name-$$"
 systemd-run --quiet --collect --unit="$unit" \
     -p StandardOutput="append:/var/log/pavo-$name.log" -p StandardError="append:/var/log/pavo-$name.log" \
-    /usr/local/bin/pavo mount --fsname "$name" --lower "$lower" --log "$log" "$mnt"
+    "$bin" mount --fsname "$name" --lower "$lower" --log "$log" -o "dev,suid,$opts" "$mnt"
 for _ in $(seq 1 1200); do
     if awk -v m="$mnt" '$2 == m && $3 == "fuse.pavo" { found = 1 } END { exit !found }' /proc/mounts; then
         exit 0

@@ -51,6 +51,10 @@ enum Cmd {
         /// Accept trusted.pavo.debug.* xattrs (bit flips etc.); tests only.
         #[arg(long)]
         debug_hooks: bool,
+        /// Mount options: dev, nodev, suid, nosuid (default nodev,nosuid).
+        /// Others are ignored, so fstab-style lists pass through.
+        #[arg(short = 'o', long = "options", default_value = "")]
+        options: String,
         mountpoint: PathBuf,
     },
     /// Replays the log onto the lower filesystem without mounting.
@@ -129,7 +133,7 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("end {}", r.end);
             Ok(())
         }
-        Cmd::Mount { lower, log, no_log, threads, fsname, scrub_interval, scrub_rate, debug_hooks, mountpoint } => {
+        Cmd::Mount { lower, log, no_log, threads, fsname, scrub_interval, scrub_rate, debug_hooks, options, mountpoint } => {
             let scrub_rate = parse_size(&scrub_rate)?;
             let l = Arc::new(Lower::open(&lower).map_err(|e| format!("open {}: {e}", lower.display()))?);
             l.ensure_meta().map_err(|e| format!("{}: {e}", lower.display()))?;
@@ -179,7 +183,16 @@ fn run(cli: Cli) -> Result<(), String> {
                     .map_err(|e| format!("scrub thread: {e}"))?;
             }
             unmount_on_signal(mountpoint.clone());
-            let opts = MountOptions { fsname, ..MountOptions::default() };
+            let mut opts = MountOptions { fsname, ..MountOptions::default() };
+            for o in options.split(',') {
+                match o {
+                    "dev" => opts.dev = true,
+                    "nodev" => opts.dev = false,
+                    "suid" => opts.suid = true,
+                    "nosuid" => opts.suid = false,
+                    _ => {}
+                }
+            }
             let session = Session::mount(&mountpoint, &opts)
                 .map_err(|e| format!("mount {}: {e}", mountpoint.display()))?;
             let ppid = unsafe { libc::getppid() };

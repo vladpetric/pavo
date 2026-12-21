@@ -87,17 +87,74 @@ impl Crcs {
     }
 }
 
+/// Disjoint block ranges, start -> end (exclusive).
+#[derive(Default)]
+struct Ranges(BTreeMap<u64, u64>);
+
+impl Ranges {
+    fn insert(&mut self, mut start: u64, mut end: u64) {
+        if start >= end {
+            return;
+        }
+        // Absorb every range that overlaps or touches [start, end).
+        if let Some((&s, &e)) = self.0.range(..=start).next_back() {
+            if e >= start {
+                start = s;
+                end = end.max(e);
+            }
+        }
+        let inside: Vec<(u64, u64)> = self.0.range(start..=end).map(|(&s, &e)| (s, e)).collect();
+        for (s, e) in inside {
+            self.0.remove(&s);
+            end = end.max(e);
+        }
+        self.0.insert(start, end);
+    }
+
+    fn remove(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let hit: Vec<(u64, u64)> = match self.0.range(..start).next_back() {
+            Some((&s, &e)) if e > start => std::iter::once((s, e)).chain(self.0.range(start..end).map(|(&s, &e)| (s, e))).collect(),
+            _ => self.0.range(start..end).map(|(&s, &e)| (s, e)).collect(),
+        };
+        for (s, e) in hit {
+            self.0.remove(&s);
+            if s < start {
+                self.0.insert(s, start);
+            }
+            if e > end {
+                self.0.insert(end, e);
+            }
+        }
+    }
+
+    fn total(&self) -> u64 {
+        self.0.iter().map(|(s, e)| e - s).sum()
+    }
+}
+
 pub struct MemFile {
     /// Created with the first non-zero block: a file of holes (empty, or
     /// only extended) costs no descriptor.
     fd: Option<OwnedFd>,
     size: u64,
     crcs: Crcs,
+    /// Blocks fallocated but not written since. They read as zeros and cost
+    /// no RAM (the lower filesystem's space is reserved instead); they count
+    /// in `allocated`, so writing into them does not grow st_blocks.
+    prealloc: Ranges,
 }
 
 impl MemFile {
     pub fn new() -> io::Result<MemFile> {
-        Ok(MemFile { fd: None, size: 0, crcs: Crcs::default() })
+        Ok(MemFile { fd: None, size: 0, crcs: Crcs::default(), prealloc: Ranges::default() })
+    }
+
+    /// Records [off, off+len) as allocated (fallocate without punching).
+    pub fn preallocate(&mut self, off: u64, len: u64) {
+        self.prealloc.insert(off / BLOCK, off.saturating_add(len).div_ceil(BLOCK));
     }
 
     fn ensure_fd(&mut self) -> io::Result<BorrowedFd<'_>> {
@@ -149,10 +206,11 @@ impl MemFile {
 
     /// Allocated bytes, for st_blocks.
     pub fn allocated(&self) -> u64 {
-        match &self.fd {
+        let mem = match &self.fd {
             Some(fd) => sys::fstat(fd.as_fd()).map(|st| st.st_blocks as u64 * 512).unwrap_or(0),
             None => 0,
-        }
+        };
+        mem + self.prealloc.total() * BLOCK
     }
 
     /// Reads one whole block (zeros past EOF and in holes) and verifies it.
@@ -230,6 +288,7 @@ impl MemFile {
             }
             self.size = end;
         }
+        self.prealloc.remove(off / BLOCK, end.div_ceil(BLOCK));
         let mut blk = [0u8; BLOCK_USIZE];
         let mut pos = off;
         let mut src = data;
@@ -269,12 +328,17 @@ impl MemFile {
         if let Some(fd) = &self.fd {
             sys::ftruncate(fd.as_fd(), size)?;
         }
+        if size < self.size {
+            self.prealloc.remove(size.div_ceil(BLOCK), u64::MAX);
+        }
         self.size = size;
         Ok(())
     }
 
-    /// Zeroes [off, off+len) within the file, punching whole blocks out.
+    /// Zeroes [off, off+len) within the file, punching whole blocks out
+    /// (preallocated ones too).
     pub fn zero_range(&mut self, off: u64, len: u64) -> Result<(), Error> {
+        self.prealloc.remove(off.div_ceil(BLOCK), off.saturating_add(len) / BLOCK);
         let end = off.saturating_add(len).min(self.size);
         let mut pos = off;
         let mut blk = [0u8; BLOCK_USIZE];
@@ -392,6 +456,37 @@ impl MemFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ranges_match_a_bitmap() {
+        let mut seed = 0x5eed_u64;
+        for _ in 0..200 {
+            let mut r = Ranges::default();
+            let mut model = [false; 96];
+            for _ in 0..40 {
+                let a = rng(&mut seed) % 96;
+                let b = (a + rng(&mut seed) % 24).min(96);
+                let insert = rng(&mut seed) % 2 == 0;
+                if insert {
+                    r.insert(a, b);
+                } else {
+                    r.remove(a, b);
+                }
+                model[a as usize..b as usize].fill(insert);
+                let mut prev_end = None;
+                for (&s, &e) in &r.0 {
+                    assert!(s < e);
+                    // Disjoint and never touching: inserts merge neighbours,
+                    // removals only shrink.
+                    assert!(prev_end.is_none_or(|p| p < s));
+                    prev_end = Some(e);
+                }
+                let want: Vec<bool> = (0..96).map(|b| r.0.range(..=b).next_back().is_some_and(|(_, &e)| e > b)).collect();
+                assert_eq!(&want[..], &model[..]);
+                assert_eq!(r.total(), model.iter().filter(|&&x| x).count() as u64);
+            }
+        }
+    }
 
     fn rng(seed: &mut u64) -> u64 {
         *seed ^= *seed << 13;

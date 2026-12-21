@@ -210,6 +210,8 @@ pub struct Pavo {
     nodes: RwLock<HashMap<u64, Arc<Node>>>,
     next_ino: AtomicU64,
     next_fh: AtomicU64,
+    /// Open directory streams: where each stops (see `readdir_common`).
+    dir_ends: Mutex<HashMap<u64, u64>>,
     id_hi: u64,
     id_lo: AtomicU64,
     limits: Limits,
@@ -256,6 +258,7 @@ impl Pavo {
             nodes: RwLock::new(HashMap::new()),
             next_ino: AtomicU64::new(ROOT + 1),
             next_fh: AtomicU64::new(1),
+            dir_ends: Mutex::new(HashMap::new()),
             id_hi: sys::random_u64(),
             id_lo: AtomicU64::new(1),
             limits,
@@ -385,13 +388,21 @@ impl Pavo {
     /// on top of what queued records will consume and a safety margin. Only
     /// persistent data counts: ignored files reach the lower filesystem at a
     /// spill, not through writeback.
-    fn reserve(&self, bytes: u64) -> Result<()> {
-        let Some(log) = &self.log else { return Ok(()) };
-        let s = self.lower.statfs()?;
+    /// Lower space held back from writers: queued records will take it, and
+    /// a margin keeps writeback from ever meeting a full disk.
+    fn held_back(&self, s: &libc::statvfs) -> u64 {
+        let Some(log) = &self.log else { return 0 };
         let unit = s.f_frsize.max(1) as u64;
-        let free = s.f_bavail as u64 * unit;
-        let margin = (s.f_blocks as u64 * unit / 100).max(64 << 20);
-        if log.pending_space() + bytes + margin > free {
+        log.pending_space() + (s.f_blocks as u64 * unit / 100).max(64 << 20)
+    }
+
+    fn reserve(&self, bytes: u64) -> Result<()> {
+        if self.log.is_none() {
+            return Ok(());
+        }
+        let s = self.lower.statfs()?;
+        let free = s.f_bavail as u64 * s.f_frsize.max(1) as u64;
+        if self.held_back(&s) + bytes > free {
             return Err(err(libc::ENOSPC));
         }
         Ok(())
@@ -998,9 +1009,9 @@ impl Pavo {
 
 impl Filesystem for Pavo {
     fn init_config(&self) -> pavo_fuse::InitConfig {
-        use pavo_fuse::abi::init_flags::{DONT_MASK, POSIX_ACL};
+        use pavo_fuse::abi::init_flags::{DONT_MASK, POSIX_ACL, SETXATTR_EXT};
         let mut c = pavo_fuse::InitConfig::default();
-        c.want |= POSIX_ACL | DONT_MASK;
+        c.want |= POSIX_ACL | DONT_MASK | SETXATTR_EXT;
         c
     }
 
@@ -1093,7 +1104,10 @@ impl Filesystem for Pavo {
             }
             let resolve = |s: TimeSet| match s {
                 TimeSet::Now => t,
-                TimeSet::At(x) => x,
+                TimeSet::At(x) => {
+                    let (sec, nsec) = self.limits.clamp_time(x.sec, x.nsec);
+                    Timespec { sec, nsec }
+                }
             };
             if let Some(a) = set.atime {
                 st.atime = resolve(a);
@@ -1678,7 +1692,14 @@ impl Filesystem for Pavo {
         if node.kind != Kind::Dir {
             return Err(err(libc::ENOTDIR));
         }
-        Ok(Opened { fh: 0, flags: 0, backing_id: 0 })
+        let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+        self.dir_ends.lock().unwrap().insert(fh, u64::MAX);
+        Ok(Opened { fh, flags: 0, backing_id: 0 })
+    }
+
+    fn releasedir(&self, _ctx: &Ctx, _ino: u64, fh: u64) -> Result<()> {
+        self.dir_ends.lock().unwrap().remove(&fh);
+        Ok(())
     }
 
     fn readdir(&self, ctx: &Ctx, ino: u64, fh: u64, offset: u64, out: &mut DirBuf) -> Result<()> {
@@ -1699,13 +1720,13 @@ impl Filesystem for Pavo {
 
     fn statfs(&self, _ctx: &Ctx, _ino: u64) -> Result<Statfs> {
         let s = self.lower.statfs()?;
-        // Space the queued records will take is as good as used.
-        let unit = s.f_frsize.max(1) as u64;
-        let pending = self.log.as_ref().map(|l| l.pending_space()).unwrap_or(0).div_ceil(unit);
+        // What `reserve` holds back is as good as used: a writer filling
+        // exactly the free space reported must succeed.
+        let held = self.held_back(&s).div_ceil(s.f_frsize.max(1) as u64);
         Ok(Statfs {
             blocks: s.f_blocks,
-            bfree: s.f_bfree.saturating_sub(pending),
-            bavail: s.f_bavail.saturating_sub(pending),
+            bfree: s.f_bfree.saturating_sub(held),
+            bavail: s.f_bavail.saturating_sub(held),
             files: s.f_files,
             ffree: s.f_ffree,
             bsize: s.f_bsize as u32,
@@ -1714,7 +1735,7 @@ impl Filesystem for Pavo {
         })
     }
 
-    fn setxattr(&self, _ctx: &Ctx, ino: u64, name: &OsStr, value: &[u8], flags: u32) -> Result<()> {
+    fn setxattr(&self, _ctx: &Ctx, ino: u64, name: &OsStr, value: &[u8], flags: u32, setxattr_flags: u32) -> Result<()> {
         let n = name.as_bytes();
         if n.starts_with(b"trusted.pavo.debug.") && self.debug_hooks.load(Ordering::Relaxed) {
             return self.debug_xattr(ino, n, value);
@@ -1749,7 +1770,13 @@ impl Filesystem for Pavo {
                 // posix_acl_update_mode: the ACL decides the permission bits,
                 // and an ACL that says no more than the mode is not kept.
                 let (bits, equiv) = a.equiv_mode();
-                new_mode = Some((cur_mode & !0o777) | bits);
+                let mut m = (cur_mode & !0o777) | bits;
+                // The kernel's in_group_or_capable check, which it leaves to
+                // us under FUSE_SETXATTR_EXT.
+                if setxattr_flags & pavo_fuse::abi::SETXATTR_ACL_KILL_SGID != 0 {
+                    m &= !libc::S_ISGID;
+                }
+                new_mode = Some(m);
                 store = !equiv;
             }
         }
@@ -1863,6 +1890,9 @@ impl Filesystem for Pavo {
         let Content::Mem(m) = &mut st.content else { unreachable!() };
         if punch || zero {
             m.zero_range(offset, length).map_err(|e| self.mem_err(ino, e))?;
+        }
+        if !punch {
+            m.preallocate(offset, length);
         }
         if !keep && end > m.size() {
             m.truncate(end).map_err(|e| self.mem_err(ino, e))?;
@@ -2012,6 +2042,11 @@ impl Pavo {
         // Links for kept names of persistent files: after every adoption, so
         // the directories they go into exist.
         let mut links = Vec::new();
+        // File adoptions, after the walk for the same reason: a file's first
+        // kept name may lie in a directory the walk adopts later (another
+        // name brought the walk to the file first; the order is a hash
+        // map's).
+        let mut file_adopts = Vec::new();
         let mut stack: Vec<(u64, Option<Class>)> = vec![(top, None)];
         while let Some((ino, inherited)) = stack.pop() {
             let Ok(node) = self.node(ino) else { continue };
@@ -2021,7 +2056,10 @@ impl Pavo {
                 if ns.path_of(ino).is_some() {
                     let new = self.classify_node(ns, ino, node.kind == Kind::Dir, None);
                     match (old, new) {
-                        (Some(Class::Ephemeral), Class::Persistent) => recs.extend(self.adopt(ns, ino)?),
+                        (Some(Class::Ephemeral), Class::Persistent) if node.kind == Kind::Dir => {
+                            recs.extend(self.adopt(ns, ino)?)
+                        }
+                        (Some(Class::Ephemeral), Class::Persistent) => file_adopts.push(ino),
                         (Some(Class::Persistent), Class::Ephemeral) => {
                             // With one name, the lower copy (after pending
                             // writeback) is current. With several, ignored
@@ -2061,6 +2099,9 @@ impl Pavo {
                     }
                 }
             }
+        }
+        for ino in file_adopts {
+            recs.extend(self.adopt(ns, ino)?);
         }
         recs.extend(links);
         Ok(recs)
@@ -2489,16 +2530,32 @@ impl Pavo {
         set_attrs(dir.as_fd(), &name, node.kind, &st)
     }
 
-    fn readdir_common(&self, _ctx: &Ctx, ino: u64, _fh: u64, offset: u64, out: &mut DirBuf) -> Result<()> {
+    fn readdir_common(&self, _ctx: &Ctx, ino: u64, fh: u64, offset: u64, out: &mut DirBuf) -> Result<()> {
         // Collect what to send under the namespace lock, then build entries.
         let (parent, items) = {
             let mut ns = self.ns.write().unwrap();
             self.load_dir(&mut ns, ino)?;
             let parent = ns.parent_of(ino);
             let d = &ns.dirs[&ino];
+            // A stream stops at the entries that existed when it started (or
+            // was rewound): a name renamed or created meanwhile gets a new
+            // cookie past the reader, and without the stop a program renaming
+            // each entry it reads would never finish (xfstests generic/736).
+            let end = {
+                let mut ends = self.dir_ends.lock().unwrap();
+                match ends.get_mut(&fh) {
+                    Some(e) if offset == 0 || *e == u64::MAX => {
+                        *e = d.next_cookie.max(3);
+                        *e
+                    }
+                    Some(e) => *e,
+                    None => u64::MAX,
+                }
+            };
+            let start = offset.max(2) + 1;
             let items: Vec<(u64, OsString, u64)> = d
                 .order
-                .range(offset.max(2) + 1..)
+                .range(start..end.max(start))
                 .map(|(cookie, name)| (*cookie, name.clone(), d.entries[name].0))
                 .collect();
             (parent, items)

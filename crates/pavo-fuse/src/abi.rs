@@ -149,6 +149,9 @@ pub const RELEASE_FLUSH: u32 = 1 << 0;
 pub const RELEASE_FLOCK_UNLOCK: u32 = 1 << 1;
 pub const FSYNC_FDATASYNC: u32 = 1 << 0;
 pub const OPEN_KILL_SUIDGID: u32 = 1 << 0;
+/// fuse_setxattr_in.setxattr_flags: the caller may not keep the setgid bit
+/// when setting an access ACL (posix_acl_update_mode).
+pub const SETXATTR_ACL_KILL_SGID: u32 = 1 << 0;
 
 pub mod notify {
     pub const POLL: i32 = 1;
@@ -374,6 +377,13 @@ pod! {
     pub struct SetxattrInCompat {
         pub size: u32,
         pub flags: u32,
+    }
+    /// With FUSE_SETXATTR_EXT.
+    pub struct SetxattrIn {
+        pub size: u32,
+        pub flags: u32,
+        pub setxattr_flags: u32,
+        pub padding: u32,
     }
     pub struct GetxattrIn {
         pub size: u32,

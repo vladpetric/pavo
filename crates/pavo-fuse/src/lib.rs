@@ -339,7 +339,9 @@ pub trait Filesystem: Send + Sync + 'static {
     fn statfs(&self, ctx: &Ctx, ino: u64) -> Result<Statfs> {
         Err(Errno::ENOSYS)
     }
-    fn setxattr(&self, ctx: &Ctx, ino: u64, name: &OsStr, value: &[u8], flags: u32) -> Result<()> {
+    /// `setxattr_flags` is fuse_setxattr_in's (`abi::SETXATTR_ACL_KILL_SGID`),
+    /// 0 unless the filesystem asked for FUSE_SETXATTR_EXT.
+    fn setxattr(&self, ctx: &Ctx, ino: u64, name: &OsStr, value: &[u8], flags: u32, setxattr_flags: u32) -> Result<()> {
         Err(Errno::ENOSYS)
     }
     fn getxattr(&self, ctx: &Ctx, ino: u64, name: &OsStr, size: u32) -> Result<Xattr> {

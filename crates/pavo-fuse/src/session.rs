@@ -20,11 +20,21 @@ pub struct MountOptions {
     pub allow_other: bool,
     /// Let the kernel check permissions from the mode bits.
     pub default_permissions: bool,
+    /// Honour device nodes and setuid/setgid bits (off: nodev, nosuid).
+    pub dev: bool,
+    pub suid: bool,
 }
 
 impl Default for MountOptions {
     fn default() -> Self {
-        MountOptions { fsname: "pavo".into(), subtype: "pavo".into(), allow_other: true, default_permissions: true }
+        MountOptions {
+            fsname: "pavo".into(),
+            subtype: "pavo".into(),
+            allow_other: true,
+            default_permissions: true,
+            dev: false,
+            suid: false,
+        }
     }
 }
 
@@ -37,6 +47,8 @@ pub struct Channel {
     /// page cache before replying to a direct write (see `Op::Write`).
     workers: AtomicUsize,
     invalidating: AtomicUsize,
+    /// FUSE_SETXATTR_EXT was granted: SETXATTR has the longer layout.
+    setxattr_ext: AtomicBool,
 }
 
 impl Channel {
@@ -120,16 +132,17 @@ impl Session {
         let src = CString::new(opts.fsname.as_str())?;
         let fstype = CString::new(format!("fuse.{}", opts.subtype))?;
         let data = CString::new(data)?;
+        // The server keeps no atime (FUSE leaves it to the server), so the
+        // mount says noatime.
+        let mut flags = libc::MS_NOATIME;
+        if !opts.dev {
+            flags |= libc::MS_NODEV;
+        }
+        if !opts.suid {
+            flags |= libc::MS_NOSUID;
+        }
         // SAFETY: valid C strings.
-        let r = unsafe {
-            libc::mount(
-                src.as_ptr(),
-                target.as_ptr(),
-                fstype.as_ptr(),
-                libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOATIME,
-                data.as_ptr().cast(),
-            )
-        };
+        let r = unsafe { libc::mount(src.as_ptr(), target.as_ptr(), fstype.as_ptr(), flags, data.as_ptr().cast()) };
         if r < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -139,6 +152,7 @@ impl Session {
                 dead: AtomicBool::new(false),
                 workers: AtomicUsize::new(1),
                 invalidating: AtomicUsize::new(0),
+                setxattr_ext: AtomicBool::new(false),
             }),
             mountpoint: mountpoint.to_path_buf(),
         })
@@ -284,7 +298,7 @@ impl<F: Filesystem> Worker<F> {
     }
 
     fn dispatch(&self, msg: &[u8]) -> Served {
-        let req = match request::parse(msg) {
+        let req = match request::parse_with(msg, self.ch.setxattr_ext.load(Ordering::Relaxed)) {
             Ok(r) => r,
             Err(why) => {
                 let h: abi::InHeader = abi::read_pod(msg);
@@ -412,7 +426,9 @@ impl<F: Filesystem> Worker<F> {
             Op::Fsync(arg) => {
                 self.reply_empty(u, fs.fsync(&ctx, ino, arg.fh, arg.fsync_flags & abi::FSYNC_FDATASYNC != 0))
             }
-            Op::Setxattr { name, value, flags } => self.reply_empty(u, fs.setxattr(&ctx, ino, name, value, flags)),
+            Op::Setxattr { name, value, flags, setxattr_flags } => {
+                self.reply_empty(u, fs.setxattr(&ctx, ino, name, value, flags, setxattr_flags))
+            }
             Op::Getxattr { name, size } => self.reply_xattr(u, size, fs.getxattr(&ctx, ino, name, size)),
             Op::Listxattr { size } => self.reply_xattr(u, size, fs.listxattr(&ctx, ino, size)),
             Op::Removexattr { name } => self.reply_empty(u, fs.removexattr(&ctx, ino, name)),
@@ -488,6 +504,7 @@ impl<F: Filesystem> Worker<F> {
             offered |= (arg.flags2 as u64) << 32;
         }
         let granted = cfg.want & offered;
+        self.ch.setxattr_ext.store(granted & abi::init_flags::SETXATTR_EXT != 0, Ordering::Relaxed);
         let out = abi::InitOut {
             major: abi::KERNEL_VERSION,
             minor: arg.minor.min(abi::KERNEL_MINOR_VERSION),

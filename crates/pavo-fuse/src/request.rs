@@ -30,7 +30,7 @@ pub enum Op<'a> {
     Statfs,
     Release(abi::ReleaseIn),
     Fsync(abi::FsyncIn),
-    Setxattr { name: &'a OsStr, value: &'a [u8], flags: u32 },
+    Setxattr { name: &'a OsStr, value: &'a [u8], flags: u32, setxattr_flags: u32 },
     Getxattr { name: &'a OsStr, size: u32 },
     Listxattr { size: u32 },
     Removexattr { name: &'a OsStr },
@@ -115,6 +115,12 @@ impl<'a> Cursor<'a> {
 
 /// Parses one message as read from /dev/fuse.
 pub fn parse(msg: &[u8]) -> Result<Request<'_>, Malformed> {
+    parse_with(msg, false)
+}
+
+/// Parses with the layouts INIT settled on: `setxattr_ext` is whether
+/// FUSE_SETXATTR_EXT was granted.
+pub fn parse_with(msg: &[u8], setxattr_ext: bool) -> Result<Request<'_>, Malformed> {
     let mut c = Cursor { buf: msg };
     let header: abi::InHeader = c.fetch()?;
     if header.len as usize != msg.len() {
@@ -188,10 +194,16 @@ pub fn parse(msg: &[u8]) -> Result<Request<'_>, Malformed> {
         RELEASE => Op::Release(c.fetch()?),
         FSYNC => Op::Fsync(c.fetch()?),
         SETXATTR => {
-            let arg: abi::SetxattrInCompat = c.fetch()?;
+            let (size, flags, setxattr_flags) = if setxattr_ext {
+                let arg: abi::SetxattrIn = c.fetch()?;
+                (arg.size, arg.flags, arg.setxattr_flags)
+            } else {
+                let arg: abi::SetxattrInCompat = c.fetch()?;
+                (arg.size, arg.flags, 0)
+            };
             let name = xattr_name(c.cstr()?)?;
-            let value = c.bytes(arg.size as usize)?;
-            Op::Setxattr { name, value, flags: arg.flags }
+            let value = c.bytes(size as usize)?;
+            Op::Setxattr { name, value, flags, setxattr_flags }
         }
         GETXATTR => {
             let arg: abi::GetxattrIn = c.fetch()?;
