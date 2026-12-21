@@ -46,6 +46,31 @@ AT_FDCWD = -100
 LOWER = "/mnt/lower"
 MNT = "/mnt/pavo"
 LOG_DEV = "/dev/disk/by-id/virtio-pavolog"
+# PAVO_LOWER_FS=zfs: the lower filesystem is a ZFS pool on the same disk,
+# with a typical home dataset's properties (DESIGN.md §13); default ext4.
+LOWER_FS = os.environ.get("PAVO_LOWER_FS", "ext4")
+ZPOOL = "pavoct"
+
+
+def make_lower(dev, mnt, pool=ZPOOL):
+    """A fresh, empty lower filesystem on `dev`, mounted at `mnt`."""
+    if LOWER_FS == "zfs":
+        subprocess.run(["zpool", "destroy", "-f", pool], capture_output=True)
+        sh("zpool", "create", "-f", "-o", "ashift=12", "-O", f"mountpoint={mnt}", "-O", "xattr=sa",
+           "-O", "acltype=posix", "-O", "atime=off", "-O", "compression=lz4", "-O", "dnodesize=auto",
+           pool, dev)
+    else:
+        sh("mkfs.ext4", "-q", "-F", dev)
+        sh("mount", dev, mnt)
+
+
+def unmount_lower(mnt, pool=ZPOOL):
+    if LOWER_FS == "zfs":
+        subprocess.run(["zpool", "export", "-f", pool], capture_output=True)
+    else:
+        subprocess.run(["umount", mnt], capture_output=True)
+
+
 # Extra mount options for the daemon (PAVO_OPTS=ram=1 evicts all the time).
 OPTS = ["-o", os.environ["PAVO_OPTS"]] if os.environ.get("PAVO_OPTS") else []
 # PAVO_CT_EVICT=P: after each op, with probability P, evict everything that
@@ -421,9 +446,9 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
     if os.path.ismount(MNT):
         sh("umount", MNT)
         wait_no_pavo()
+    unmount_lower(LOWER)
     sh("umount", LOWER, check=False)
-    sh("mkfs.ext4", "-q", "-F", "/dev/disk/by-id/virtio-pavotest")
-    sh("mount", "/dev/disk/by-id/virtio-pavotest", LOWER)
+    make_lower("/dev/disk/by-id/virtio-pavotest", LOWER)
     os.makedirs(os.path.join(LOWER, SUB))
     sh("git", "init", "-q", LOWER)
     with open(os.path.join(LOWER, ".gitignore"), "wb") as f:

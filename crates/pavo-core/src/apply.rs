@@ -145,6 +145,20 @@ pub enum Outcome {
 /// missing, is not a directory, or is now a symlink (paths resolve without
 /// following symlinks, and a record's parents were directories when it was
 /// logged: a later, already applied record replaced one).
+/// Puts the file at the size the overlay had after the record. It already
+/// is, unless the lower filesystem grew it behind our back: ZFS's intent-log
+/// replay extends a file to its block boundary when it replays a whole-block
+/// write into the file's last partial block after a power cut (OpenZFS PR
+/// #19274, not in 2.4; the power-cut test found it over a ZFS lower).
+fn fix_size(fd: BorrowedFd, size: Option<u64>) -> io::Result<()> {
+    if let Some(s) = size {
+        if sys::fstat(fd)?.st_size as u64 != s {
+            sys::ftruncate(fd, s)?;
+        }
+    }
+    Ok(())
+}
+
 fn is_gone(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP))
 }
@@ -457,26 +471,35 @@ fn apply_one(lower: &Lower, lsn: u64, rec: &Record, dirty: &Dirty) -> io::Result
             Ok(Applied)
         }
 
-        Record::Write { path, obj, offset, mtime, data } => {
+        Record::Write { path, obj, offset, mtime, data, size } => {
             let Some((dir, name)) = parent(lower, path)? else { return Ok(Skipped("parent gone")) };
             if !Lower::matches(dir.as_fd(), &name, *obj)? {
                 return Ok(Skipped("not the object"));
             }
             if marked(dir.as_fd(), &name)? {
+                // Already there, but the size may still have been grown
+                // under it since (fix_size); this record's is right as of it.
+                if let Some(fd) = open_regular(dir.as_fd(), &name)? {
+                    fix_size(fd.as_fd(), *size)?;
+                }
                 return Ok(Skipped("below the object's lsn mark"));
             }
             let Some(fd) = open_regular(dir.as_fd(), &name)? else { return Ok(Skipped("not a regular file")) };
             sys::pwrite_all(fd.as_fd(), data, *offset)?;
+            fix_size(fd.as_fd(), *size)?;
             set_mtime_fd(fd.as_fd(), *mtime)?;
             Ok(Applied)
         }
 
-        Record::Fallocate { path, obj, mode, offset, len, mtime } => {
+        Record::Fallocate { path, obj, mode, offset, len, mtime, size } => {
             let Some((dir, name)) = parent(lower, path)? else { return Ok(Skipped("parent gone")) };
             if !Lower::matches(dir.as_fd(), &name, *obj)? {
                 return Ok(Skipped("not the object"));
             }
             if marked(dir.as_fd(), &name)? {
+                if let Some(fd) = open_regular(dir.as_fd(), &name)? {
+                    fix_size(fd.as_fd(), *size)?;
+                }
                 return Ok(Skipped("below the object's lsn mark"));
             }
             let Some(fd) = open_regular(dir.as_fd(), &name)? else { return Ok(Skipped("not a regular file")) };
@@ -487,6 +510,7 @@ fn apply_one(lower: &Lower, lsn: u64, rec: &Record, dirty: &Dirty) -> io::Result
                 }
                 Err(e) => return Err(e),
             }
+            fix_size(fd.as_fd(), *size)?;
             set_mtime_fd(fd.as_fd(), *mtime)?;
             Ok(Applied)
         }

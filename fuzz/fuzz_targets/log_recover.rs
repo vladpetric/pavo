@@ -28,6 +28,8 @@ fuzz_target!(|data: &[u8]| {
             offset: i as u64 * 13,
             mtime: Time { sec: i as i64, nsec: 0 },
             data: vec![i as u8; (data[1] as usize * (i + 1)) % 900],
+            // Both encodings: with the size after, and as older logs have it.
+            size: (i % 2 == 0).then_some(i as u64 * 17),
         };
         let group = data[2] as usize % 3 + 1;
         let end = if i % group == 0 {

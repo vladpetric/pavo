@@ -127,8 +127,12 @@ pub enum Record {
         atime: Option<Time>,
         mtime: Option<Time>,
     },
-    Write { path: Vec<u8>, obj: Obj, offset: u64, mtime: Time, data: Vec<u8> },
-    Fallocate { path: Vec<u8>, obj: Obj, mode: i32, offset: u64, len: u64, mtime: Time },
+    /// `size`: the file's size after the write. Applying the record puts the
+    /// lower file at that size, should it have another: ZFS's intent-log
+    /// replay can grow a file to its block boundary after a power cut
+    /// (OpenZFS #19274). None in logs from before it was added.
+    Write { path: Vec<u8>, obj: Obj, offset: u64, mtime: Time, data: Vec<u8>, size: Option<u64> },
+    Fallocate { path: Vec<u8>, obj: Obj, mode: i32, offset: u64, len: u64, mtime: Time, size: Option<u64> },
     SetXattr { path: Vec<u8>, obj: Obj, name: Vec<u8>, value: Vec<u8> },
     RemoveXattr { path: Vec<u8>, obj: Obj, name: Vec<u8> },
 }
@@ -144,6 +148,9 @@ mod tag {
     pub const FALLOCATE: u16 = 8;
     pub const SETXATTR: u16 = 9;
     pub const REMOVEXATTR: u16 = 10;
+    /// As WRITE and FALLOCATE, with the size after.
+    pub const WRITE_SIZED: u16 = 11;
+    pub const FALLOCATE_SIZED: u16 = 12;
 }
 
 struct Enc(Vec<u8>);
@@ -324,8 +331,10 @@ impl Record {
             Record::Remove { .. } => tag::REMOVE,
             Record::Rename { .. } => tag::RENAME,
             Record::SetAttr { .. } => tag::SETATTR,
-            Record::Write { .. } => tag::WRITE,
-            Record::Fallocate { .. } => tag::FALLOCATE,
+            Record::Write { size: None, .. } => tag::WRITE,
+            Record::Write { .. } => tag::WRITE_SIZED,
+            Record::Fallocate { size: None, .. } => tag::FALLOCATE,
+            Record::Fallocate { .. } => tag::FALLOCATE_SIZED,
             Record::SetXattr { .. } => tag::SETXATTR,
             Record::RemoveXattr { .. } => tag::REMOVEXATTR,
         }
@@ -386,20 +395,26 @@ impl Record {
                 e.opt_time(*atime);
                 e.opt_time(*mtime);
             }
-            Record::Write { path, obj, offset, mtime, data } => {
+            Record::Write { path, obj, offset, mtime, data, size } => {
                 e.bytes(path);
                 e.obj(*obj);
                 e.u64(*offset);
                 e.time(*mtime);
                 e.bytes(data);
+                if let Some(s) = size {
+                    e.u64(*s);
+                }
             }
-            Record::Fallocate { path, obj, mode, offset, len, mtime } => {
+            Record::Fallocate { path, obj, mode, offset, len, mtime, size } => {
                 e.bytes(path);
                 e.obj(*obj);
                 e.u32(*mode as u32);
                 e.u64(*offset);
                 e.u64(*len);
                 e.time(*mtime);
+                if let Some(s) = size {
+                    e.u64(*s);
+                }
             }
             Record::SetXattr { path, obj, name, value } => {
                 e.bytes(path);
@@ -525,20 +540,22 @@ impl Record {
                 atime: d.opt(|d| d.time())?,
                 mtime: d.opt(|d| d.time())?,
             },
-            tag::WRITE => Record::Write {
+            tag::WRITE | tag::WRITE_SIZED => Record::Write {
                 path: d.path()?,
                 obj: d.obj()?,
                 offset: d.u64()?,
                 mtime: d.time()?,
                 data: d.bytes()?,
+                size: if t == tag::WRITE_SIZED { Some(d.u64()?) } else { None },
             },
-            tag::FALLOCATE => Record::Fallocate {
+            tag::FALLOCATE | tag::FALLOCATE_SIZED => Record::Fallocate {
                 path: d.path()?,
                 obj: d.obj()?,
                 mode: d.u32()? as i32,
                 offset: d.u64()?,
                 len: d.u64()?,
                 mtime: d.time()?,
+                size: if t == tag::FALLOCATE_SIZED { Some(d.u64()?) } else { None },
             },
             tag::SETXATTR => Record::SetXattr { path: d.path()?, obj: d.obj()?, name: d.bytes()?, value: d.bytes()? },
             tag::REMOVEXATTR => Record::RemoveXattr { path: d.path()?, obj: d.obj()?, name: d.bytes()? },
@@ -593,8 +610,11 @@ mod tests {
                 atime: None,
                 mtime: Some(t),
             },
-            Record::Write { path: b"f".to_vec(), obj: o, offset: 77, mtime: t, data: vec![1, 2, 3] },
-            Record::Fallocate { path: b"f".to_vec(), obj: o, mode: 3, offset: 1, len: 2, mtime: t },
+            Record::Write { path: b"f".to_vec(), obj: o, offset: 77, mtime: t, data: vec![1, 2, 3], size: Some(80) },
+            Record::Fallocate { path: b"f".to_vec(), obj: o, mode: 3, offset: 1, len: 2, mtime: t, size: Some(9) },
+            // As logs from before sizes were recorded have them.
+            Record::Write { path: b"f".to_vec(), obj: o, offset: 77, mtime: t, data: vec![1, 2, 3], size: None },
+            Record::Fallocate { path: b"f".to_vec(), obj: o, mode: 3, offset: 1, len: 2, mtime: t, size: None },
             Record::SetXattr { path: b"f".to_vec(), obj: o, name: b"user.a".to_vec(), value: vec![] },
             Record::RemoveXattr { path: b"f".to_vec(), obj: o, name: b"user.a".to_vec() },
         ]

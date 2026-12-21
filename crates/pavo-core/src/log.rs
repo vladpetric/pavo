@@ -562,6 +562,7 @@ mod tests {
             offset: i,
             mtime: Time::default(),
             data: vec![(i % 251) as u8; n],
+            size: Some(i + n as u64),
         }
     }
 

@@ -43,6 +43,25 @@ def sh(*a, check=True):
     return subprocess.run(a, check=check, capture_output=True, text=True)
 
 
+ZFS = ct.LOWER_FS == "zfs"
+POOL = "pcw"  # the lower's pool, when PAVO_LOWER_FS=zfs
+
+
+def mount_lower(dev, mnt):
+    """Mounts the lower filesystem on `dev` (ZFS: imports its pool)."""
+    if ZFS:
+        sh("zpool", "import", "-N", "-f", "-o", "cachefile=none", "-d", dev, POOL)
+        sh("mount", "-t", "zfs", "-o", "zfsutil", POOL, mnt)
+    else:
+        sh("mount", dev, mnt)
+
+
+def unmount_lower(mnt, check=True):
+    sh("umount", mnt, check=check)
+    if ZFS:
+        sh("zpool", "export", "-f", POOL, check=check)
+
+
 def losetup(path):
     return sh("losetup", "--find", "--show", path).stdout.strip()
 
@@ -117,7 +136,7 @@ def check_point(img, op_done, durable, history, ops, debug=False, fulls=None):
     mnt = "/mnt/pc-lower"
     os.makedirs(mnt, exist_ok=True)
     try:
-        sh("mount", lowerdev, mnt)
+        mount_lower(lowerdev, mnt)
         if debug:
             print(sh("ls", "-laR", os.path.join(mnt, ct.SUB), os.path.join(mnt, ".pavo"), check=False).stdout)
             print(sh("getfattr", "-d", "-m", "trusted", "-e", "hex", os.path.join(mnt, ".pavo"), check=False).stdout)
@@ -151,7 +170,7 @@ def check_point(img, op_done, durable, history, ops, debug=False, fulls=None):
             return f"state matches no op in {durable}..{op_done + 1} (matches {older[:5]})"
         return None
     finally:
-        sh("umount", mnt, check=False)
+        unmount_lower(mnt, check=False)
         remove_dm("pcrlog", "pcrlower")
         sh("losetup", "-d", dev, check=False)
 
@@ -166,7 +185,9 @@ def clear_leftovers():
         time.sleep(0.05)
     else:
         sh("pkill", "-KILL", "-f", "pavo mount --lower /mnt/pc-wlower ", check=False)
-    sh("umount", "/mnt/pc-wlower", check=False)
+    unmount_lower("/mnt/pc-wlower", check=False)
+    if ZFS:
+        sh("zpool", "export", "-f", POOL, check=False)
     remove_dm("pcwlog", "pcwlower", "pclw", "pcrlog", "pcrlower")
     for line in sh("losetup", "-a", check=False).stdout.splitlines():
         if WORK in line:
@@ -203,18 +224,24 @@ def run(seed, n_ops, n_cuts, debug_cut=None):
         f.write(ct.ROOT_IGNORE)
     ct.seed(os.path.join(ref, REFSUB), rng)
 
-    sh("mkfs.ext4", "-q", "-F", lowerdev)
-    sh("mount", lowerdev, lower)
+    if ZFS:
+        sh("zpool", "create", "-f", "-o", "ashift=12", "-o", "cachefile=none", "-O", "mountpoint=none",
+           "-O", "xattr=sa", "-O", "acltype=posix", "-O", "atime=off", "-O", "compression=lz4",
+           "-O", "dnodesize=auto", POOL, lowerdev)
+        sh("mount", "-t", "zfs", "-o", "zfsutil", POOL, lower)
+    else:
+        sh("mkfs.ext4", "-q", "-F", lowerdev)
+        sh("mount", lowerdev, lower)
     os.makedirs(os.path.join(lower, ct.SUB))
     sh("git", "init", "-q", lower)
     with open(os.path.join(lower, ".gitignore"), "wb") as f:
         f.write(ct.ROOT_IGNORE)
     ct.seed(os.path.join(lower, ct.SUB), rng)
     sh("pavo", "format-log", logdev, "--size", "200M")
-    sh("umount", lower)
+    unmount_lower(lower)
     sh("sync")
     sh("dmsetup", "message", "pclw", "0", "mark", "start")
-    sh("mount", lowerdev, lower)
+    mount_lower(lowerdev, lower)
     with open("/var/log/pavo-pcut.log", "ab") as logf:
         subprocess.Popen(["pavo", "mount", "--lower", lower, "--log", logdev, *OPTS, mnt],
                          stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, start_new_session=True)
@@ -253,7 +280,7 @@ def run(seed, n_ops, n_cuts, debug_cut=None):
         if subprocess.run(["pgrep", "-f", f"pavo mount --lower {lower} "], capture_output=True).returncode:
             break
         time.sleep(0.05)
-    sh("umount", lower)
+    unmount_lower(lower)
     remove_dm("pcwlog", "pcwlower", "pclw")
     sh("losetup", "-d", lb)
     sh("losetup", "-d", llw)

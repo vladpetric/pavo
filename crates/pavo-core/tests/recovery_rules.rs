@@ -48,7 +48,7 @@ fn writeback_then_replay(dir: &PathBuf, recs: Vec<Record>) -> Lower {
 }
 
 fn write(path: &str, obj: Obj, data: &[u8]) -> Record {
-    Record::Write { path: path.into(), obj, offset: 0, mtime: Time::default(), data: data.to_vec() }
+    Record::Write { path: path.into(), obj, offset: 0, mtime: Time::default(), data: data.to_vec(), size: Some(data.len() as u64) }
 }
 
 /// Rule 4 (apply.rs), the model checker's counterexample: a file written
@@ -106,5 +106,73 @@ fn replay_after_rename_keeps_newer_data() {
     );
     assert_eq!(std::fs::read(dir.join("lower/a")).unwrap(), b"two!");
     assert_eq!(std::fs::read(dir.join("lower/c")).unwrap(), b"two!");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Writes back `recs`, lets `meddle` change the lower filesystem as a crash
+/// could (ZFS's intent-log replay growing a file), then replays the log.
+fn writeback_meddle_replay(dir: &PathBuf, recs: Vec<Record>, meddle: impl FnOnce(&std::path::Path)) {
+    let log_path = dir.join("log");
+    log::format(&log_path, Some(16 << 20)).unwrap();
+    let lower = Lower::open(&dir.join("lower")).unwrap();
+    let r = recovery::recover(&lower, &log_path).unwrap();
+    let lg = Log::start(&log_path, &r.sb, r.end).unwrap();
+    let mut last = 0;
+    for rec in recs {
+        last = lg.append_group(vec![rec]).unwrap();
+    }
+    lg.wait_durable(last).unwrap();
+    lg.shutdown();
+    let mut dirty = Dirty::Set(HashSet::new());
+    for (lsn, rec) in log::recover(&log_path).unwrap().records {
+        apply(&lower, lsn, &rec, &mut dirty).unwrap();
+    }
+    meddle(&dir.join("lower"));
+    recovery::recover(&lower, &log_path).unwrap();
+}
+
+fn grow_to(p: &std::path::Path, size: u64) {
+    std::fs::OpenOptions::new().write(true).open(p).unwrap().set_len(size).unwrap();
+}
+
+/// After a power cut, ZFS (before OpenZFS PR #19274) can replay a whole
+/// block into a file's last partial block and leave the file grown to the
+/// block boundary, zero-filled. Replaying the write puts it back at the size
+/// the record carries (the power-cut test found it over a ZFS lower).
+#[test]
+fn replay_restores_the_size_a_write_left() {
+    if !root() {
+        return;
+    }
+    let dir = scratch("size");
+    std::fs::write(dir.join("lower/f"), vec![b'x'; 234006]).unwrap();
+    let obj = Obj { id: 11, base: true };
+    let rec = Record::Write { path: "f".into(), obj, offset: 129376, mtime: Time::default(), data: vec![b'y'; 52306], size: Some(234006) };
+    writeback_meddle_replay(&dir, vec![rec], |l| grow_to(&l.join("f"), 262144));
+    let got = std::fs::read(dir.join("lower/f")).unwrap();
+    assert_eq!(got.len(), 234006);
+    assert!(got[129376..181682].iter().all(|&b| b == b'y'));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The same for a write skipped below the object's lsn mark (rule 4): the
+/// data is there already, but the size is put back too.
+#[test]
+fn replay_restores_the_size_below_the_mark() {
+    if !root() {
+        return;
+    }
+    let dir = scratch("size-mark");
+    std::fs::write(dir.join("lower/a"), vec![b'x'; 5000]).unwrap();
+    std::fs::hard_link(dir.join("lower/a"), dir.join("lower/b")).unwrap();
+    let obj = Obj { id: 13, base: true };
+    let recs = vec![
+        Record::Write { path: "a".into(), obj, offset: 10, mtime: Time::default(), data: b"one".to_vec(), size: Some(5000) },
+        Record::Remove { path: "b".into(), obj, dir: false, parent_mtime: Time::default() },
+    ];
+    writeback_meddle_replay(&dir, recs, |l| grow_to(&l.join("a"), 8192));
+    let got = std::fs::read(dir.join("lower/a")).unwrap();
+    assert_eq!(got.len(), 5000);
+    assert_eq!(&got[10..13], b"one");
     std::fs::remove_dir_all(&dir).unwrap();
 }

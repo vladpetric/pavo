@@ -30,6 +30,8 @@ pub struct Lower {
     /// The uuid of the log this filesystem is bound to; set by recovery.
     /// Object lsn marks belong to it.
     log_uuid: std::sync::OnceLock<[u8; 16]>,
+    /// The ZFS pool the lower filesystem is in, if it is ZFS (`syncfs`).
+    zfs_pool: Option<String>,
 }
 
 impl Lower {
@@ -42,8 +44,13 @@ impl Lower {
         // SAFETY: fresh descriptors we own.
         let lower = unsafe {
             use std::os::fd::FromRawFd;
-            Lower { root: OwnedFd::from_raw_fd(root), root_rd: OwnedFd::from_raw_fd(rd), log_uuid: Default::default() }
+            Lower { root: OwnedFd::from_raw_fd(root), root_rd: OwnedFd::from_raw_fd(rd), log_uuid: Default::default(), zfs_pool: None }
         };
+        let mut lower = lower;
+        lower.zfs_pool = zfs_pool_of(lower.root_rd.as_fd())?;
+        if let Some(p) = &lower.zfs_pool {
+            log::info!("the lower filesystem is ZFS (pool {p}): checkpoints wait for its txg to sync");
+        }
         Ok(lower)
     }
 
@@ -87,8 +94,18 @@ impl Lower {
         sys::open_by_handle(self.root_rd.as_fd(), h, flags)
     }
 
+    /// Makes everything written so far durable, in the sense recovery needs:
+    /// nothing before this may change after a crash. On ZFS, syncfs commits
+    /// only the intent log, and replaying that after a power cut can grow a
+    /// file to its block boundary (OpenZFS PR #19274, in no release yet);
+    /// so it also waits until the transaction group then open has synced,
+    /// after which no intent-log replay touches those writes.
     pub fn syncfs(&self) -> io::Result<()> {
-        sys::syncfs(self.root_rd.as_fd())
+        sys::syncfs(self.root_rd.as_fd())?;
+        if let Some(pool) = &self.zfs_pool {
+            zfs_wait_txg(pool)?;
+        }
+        Ok(())
     }
 
     pub fn statfs(&self) -> io::Result<libc::statvfs> {
@@ -179,5 +196,66 @@ impl RawFdExt for BorrowedFd<'_> {
 impl RawFdExt for OwnedFd {
     fn as_raw_fd_(&self) -> i32 {
         std::os::fd::AsRawFd::as_raw_fd(self)
+    }
+}
+
+const ZFS_SUPER_MAGIC: i64 = 0x2fc1_2fc1;
+
+/// The pool of the ZFS dataset `fd` is on; None if not ZFS.
+fn zfs_pool_of(fd: BorrowedFd) -> io::Result<Option<String>> {
+    // SAFETY: valid out pointer.
+    let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+    sys::cvt(unsafe { libc::fstatfs(std::os::fd::AsRawFd::as_raw_fd(&fd), &mut sfs) })?;
+    if sfs.f_type as i64 != ZFS_SUPER_MAGIC {
+        return Ok(None);
+    }
+    let st = sys::fstat(fd)?;
+    let dev = format!("{}:{}", libc::major(st.st_dev), libc::minor(st.st_dev));
+    let info = std::fs::read_to_string("/proc/self/mountinfo")?;
+    for line in info.lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        let Some(sep) = fields.iter().position(|&f| f == "-") else { continue };
+        if fields.get(2) == Some(&dev.as_str()) && fields.get(sep + 1) == Some(&"zfs") {
+            if let Some(src) = fields.get(sep + 2) {
+                return Ok(Some(src.split('/').next().unwrap_or(src).to_string()));
+            }
+        }
+    }
+    Err(io::Error::other(format!("ZFS lower filesystem (dev {dev}) not found in /proc/self/mountinfo")))
+}
+
+/// Waits until the pool's transaction group open now has synced, so that
+/// everything written before is in the pool's synced state.
+fn zfs_wait_txg(pool: &str) -> io::Result<()> {
+    let path = format!("/proc/spl/kstat/zfs/{pool}/txgs");
+    // (highest txg, highest committed txg) from the txg history.
+    let read = || -> Option<(u64, u64)> {
+        let text = std::fs::read_to_string(&path).ok()?;
+        let (mut top, mut done) = (0u64, 0u64);
+        for line in text.lines().skip(1) {
+            let mut f = line.split_whitespace();
+            let (Some(txg), Some(_birth), Some(state)) = (f.next(), f.next(), f.next()) else { continue };
+            let Ok(txg) = txg.parse::<u64>() else { continue };
+            top = top.max(txg);
+            if state == "C" {
+                done = done.max(txg);
+            }
+        }
+        (top > 0).then_some((top, done))
+    };
+    let Some((target, _)) = read() else {
+        // No txg history (zfs_txg_history=0): make the pool sync now.
+        let st = std::process::Command::new("zpool").args(["sync", pool]).status()?;
+        return if st.success() { Ok(()) } else { Err(io::Error::other(format!("zpool sync {pool}: {st}"))) };
+    };
+    let start = std::time::Instant::now();
+    loop {
+        match read() {
+            Some((_, done)) if done >= target => return Ok(()),
+            _ if start.elapsed() > std::time::Duration::from_secs(120) => {
+                return Err(io::Error::other(format!("pool {pool}: txg {target} not synced after 120 s")));
+            }
+            _ => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
     }
 }

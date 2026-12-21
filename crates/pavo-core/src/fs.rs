@@ -1585,7 +1585,7 @@ impl Pavo {
         }
         self.pt_verify(&node, &mut st, false)?;
         let Content::Mem(m) = &st.content else { return Ok(()) };
-        let (obj, mtime) = (st.obj, ts(st.mtime));
+        let (obj, mtime, size) = (st.obj, ts(st.mtime), Some(st.size));
         let mut recs = Vec::new();
         let mut off = 0u64;
         while off < st.size {
@@ -1596,10 +1596,10 @@ impl Pavo {
             }
             let n = chunk.len() as u64;
             recs.push(if chunk.iter().any(|&b| b != 0) {
-                Record::Write { path: path.clone(), obj, offset: off, mtime, data: chunk }
+                Record::Write { path: path.clone(), obj, offset: off, mtime, data: chunk, size }
             } else {
                 let mode = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
-                Record::Fallocate { path: path.clone(), obj, mode, offset: off, len: n, mtime }
+                Record::Fallocate { path: path.clone(), obj, mode, offset: off, len: n, mtime, size }
             });
             off += n;
         }
@@ -2398,7 +2398,9 @@ impl Filesystem for Pavo {
             path = ns.path_of(ino);
             if Self::logs(&mut st) && st.nlink > 0 {
                 if let Some(path) = path.clone() {
-                    let mut recs = vec![Record::Write { path: path.clone(), obj: st.obj, offset, mtime: ts(t), data: data.to_vec() }];
+                    let size = Some(st.size);
+                    let mut recs =
+                        vec![Record::Write { path: path.clone(), obj: st.obj, offset, mtime: ts(t), data: data.to_vec(), size }];
                     if let Some(m) = kill {
                         recs.push(Record::SetAttr {
                             path,
@@ -2686,7 +2688,8 @@ impl Filesystem for Pavo {
         }
         if Self::logs(&mut st) && st.nlink > 0 {
             if let Some(path) = ns.path_of(ino) {
-                self.log(Record::Fallocate { path, obj: st.obj, mode, offset, len: length, mtime: ts(st.mtime) })?;
+                let size = Some(st.size);
+                self.log(Record::Fallocate { path, obj: st.obj, mode, offset, len: length, mtime: ts(st.mtime), size })?;
             }
         }
         Ok(())
@@ -2998,7 +3001,14 @@ impl Pavo {
                 }
                 let n = chunk.len() as u64;
                 if chunk.iter().any(|&b| b != 0) {
-                    group.push(Record::Write { path: path.clone(), obj, offset: off, mtime: ts(st.mtime), data: chunk });
+                    group.push(Record::Write {
+                        path: path.clone(),
+                        obj,
+                        offset: off,
+                        mtime: ts(st.mtime),
+                        data: chunk,
+                        size: Some(st.size),
+                    });
                 }
                 off += n;
             }
