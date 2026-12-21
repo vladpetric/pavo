@@ -754,7 +754,7 @@ found real bugs; their messages in the git log name them.
 - **Lower filesystems.** Everything above ran over ext4 unless it says
   otherwise. Over ZFS (`PAVO_LOWER_FS=zfs` in the crash and power-cut
   tests, `PAVO_XFS_BASE` on ZFS datasets for xfstests; pools made with
-  a typical home dataset's properties: xattr=sa, acltype=posix, atime=off, lz4,
+  the development host's home dataset's properties: xattr=sa, acltype=posix, atime=off, lz4,
   dnodesize=auto): pjdfstest 8798/8798, xfstests quick 642/652 (the
   expected failures), the crash test 300 rounds. The power-cut test failed
   once in 13 runs: after recovery a file was zero-padded to its 128 KiB
@@ -767,7 +767,7 @@ found real bugs; their messages in the git log name them.
   write records carry the file's size after them, which replay restores,
   and on ZFS a checkpoint waits until the pool has synced the txg that
   held the writes, so ZFS never replays anything older than PAVO does.
-- **Test host.** the development host, in a VM.
+- **Test host.** A VM on the development host (`scripts/testvm/vm.sh`).
 
 ## 14. Kernel feature check (`pavo-probe`)
 

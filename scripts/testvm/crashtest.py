@@ -47,7 +47,7 @@ LOWER = "/mnt/lower"
 MNT = "/mnt/pavo"
 LOG_DEV = "/dev/disk/by-id/virtio-pavolog"
 # PAVO_LOWER_FS=zfs: the lower filesystem is a ZFS pool on the same disk,
-# with a typical home dataset's properties (DESIGN.md §13); default ext4.
+# with the properties of a typical home dataset (DESIGN.md §13); default ext4.
 LOWER_FS = os.environ.get("PAVO_LOWER_FS", "ext4")
 ZPOOL = "pavoct"
 

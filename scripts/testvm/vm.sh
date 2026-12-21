@@ -2,25 +2,29 @@
 # The PAVO test VM: create, start, stop, ssh, kill (power cut).
 #
 # The VM runs as a transient system unit, `pavo-testvm`, on the CPUs and memory
-# budget set by PAVO_VM_* below. Disks live in
-# $PAVO_VM_DIR. Guest disks, by serial: pavolog (log device), pavotest
-# (xfstests TEST_DEV / lower fs), pavoscratch (xfstests SCRATCH_DEV).
+# given below (PAVO_VM_*; a host's own values can live in vm.local, next to
+# this script, which git ignores). Disks live in $PAVO_VM_DIR. Guest disks,
+# by serial: pavolog (log device), pavotest (xfstests TEST_DEV / lower fs),
+# pavoscratch (xfstests SCRATCH_DEV).
 #
 # Usage: vm.sh create|start|stop|kill|status|ssh [cmd...]|scp-in SRC DEST
 set -euo pipefail
 
-VM_DIR=${PAVO_VM_DIR:-/var/lib/pavo-vm-host/vm}
-IMAGE=${PAVO_VM_IMAGE:-/var/lib/pavo-vm-host/dl/noble-server-cloudimg-amd64.img}
-QEMU=${PAVO_QEMU:-/opt/qemu-11.1.1/bin}
+here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=/dev/null
+[[ -f $here/vm.local ]] && . "$here/vm.local"
+
+VM_DIR=${PAVO_VM_DIR:-/var/lib/pavo-vm}
+IMAGE=${PAVO_VM_IMAGE:-$VM_DIR/noble-server-cloudimg-amd64.img}
+QEMU=${PAVO_QEMU:-/usr/bin}
 UNIT=pavo-testvm
 SSH_PORT=${PAVO_VM_SSH_PORT:-22990}
 SSH_KEY=${PAVO_VM_SSH_KEY:-$HOME/.ssh/pavo_testvm}
-VCPU_CPUS=${PAVO_VM_CPUS:-20-29,52-61}
-EMU_CPUS=${PAVO_VM_EMU_CPUS:-30,31,62,63}
-MEM=${PAVO_VM_MEM:-64G}
-SMP=${PAVO_VM_SMP:-20,sockets=1,cores=10,threads=2}
-
-here=$(cd "$(dirname "$0")" && pwd)
+VCPU_CPUS=${PAVO_VM_CPUS:-0-7}
+EMU_CPUS=${PAVO_VM_EMU_CPUS:-8}
+MEM=${PAVO_VM_MEM:-16G}
+MEM_MAX=${PAVO_VM_MEM_MAX:-20G}
+SMP=${PAVO_VM_SMP:-8,sockets=1,cores=4,threads=2}
 
 ssh_opts=(-i "$SSH_KEY" -p "$SSH_PORT" -o BatchMode=yes -o StrictHostKeyChecking=accept-new
           -o UserKnownHostsFile="$VM_DIR/known_hosts" -o ConnectTimeout=5 -o ServerAliveInterval=15)
@@ -51,7 +55,7 @@ start() {
     # does not hide a power cut (see `kill`).
     sudo systemd-run --unit="$UNIT" --collect \
         -p User="$(id -un)" -p SupplementaryGroups=kvm \
-        -p AllowedCPUs="$VCPU_CPUS,$EMU_CPUS" -p MemoryMax=72G \
+        -p AllowedCPUs="$VCPU_CPUS,$EMU_CPUS" -p MemoryMax="$MEM_MAX" \
         "$QEMU/qemu-system-x86_64" -enable-kvm -machine q35 -cpu host,topoext=on \
         -smp "$SMP" -m "$MEM" \
         -display none -serial "file:$VM_DIR/serial.log" \

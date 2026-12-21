@@ -1,1 +1,3 @@
 /target
+scripts/testvm/vm.local
+__pycache__/
