@@ -562,22 +562,65 @@ so they can go upstream. PAVO runs without any of them, just more slowly.
 1. **fsmonitor on Linux: no patch needed from git 2.55.** git's built-in
    fsmonitor client (`core.fsmonitor=true`) talks to a daemon over simple-ipc.
    git 2.55.0 added a Linux backend (inotify), so Linux builds now include
-   the IPC client, and `pavod` can serve it in place of git's own daemon.
-   `pavod` answers with its LSN as the token, which makes its answers exact,
-   and `git status` stops calling `lstat` on every tracked file. What git
+   the IPC client, and `pavod` serves it in place of git's own daemon
+   (`changes.rs`, `fsmonitor.rs`; built). Its answers are exact, and
+   `git status` stops calling `lstat` on every tracked file. What git
    2.55 expects of a FUSE work tree (`compat/fsmonitor/fsm-*-linux.c`,
    `fsm-ipc-unix.c`, `fsmonitor-settings.c`):
    - FUSE counts as a remote filesystem, so the client ignores fsmonitor
      unless `fsmonitor.allowRemote=true`.
    - For a remote work tree the socket is not `.git/fsmonitor--daemon.ipc`
      but `<fsmonitor.socketDir or ~>/.git-fsmonitor-<SHA-1 of the work-tree
-     path>`. PAVO sets `fsmonitor.socketDir` to a directory it owns, binds
-     the socket at mount, and makes it reachable by the clone's owner.
+     path>`. `pavod` binds it under `/run/pavo` (`-o fsmonitor_dir=`),
+     owned by the clone's owner with mode 0600.
    - When nothing listens, the client starts `git fsmonitor--daemon` itself,
      which would watch the mount with inotify and take the socket. `pavod`
-     must therefore be listening before the first git command runs.
+     therefore binds before it mounts.
+
+   A clone uses it with `core.fsmonitor=true`, `fsmonitor.allowRemote=true`
+   and `fsmonitor.socketDir=/run/pavo` in its config. `pavod` serves the
+   socket by default when the lower root holds `.git` (`-o fsmonitor=off`
+   declines). It does not write the clone's config: after an unmount the
+   same settings send git to the lower filesystem's own `.git` socket, where
+   git starts its daemon.
+
+   **How it is built.**
+   - *Journal.* Each operation notes what it changed when it ends, after it
+     has taken effect and before its reply (a guard declared before any
+     lock, so it is dropped after them): names that appeared, went or moved,
+     as paths taken before the operation (removals, a rename's both ends) or
+     after it (creations, links, a rename's both ends); and nodes whose data
+     or attributes changed (write, truncate, fallocate, setattr, an
+     `O_TRUNC` open, the close of a passthrough writer), reported under
+     every name the node has when asked. A file open by passthrough for
+     writing is in every answer while it stays open: the kernel writes it
+     without pavod, and it may have become tracked since it was opened. A
+     query either sees a change applied or a later query reports it, with
+     no cookie files: every change reaches pavod as a request. A failed
+     operation notes too, which only makes git look again.
+   - *Cost.* A node is noted once between queries (a mark per node, set
+     under the journal's lock with its entry), so a stream of writes costs
+     one comparison each. Nothing is noted until the first query arrives
+     (its answer is trivial anyway), so a mount nobody asks about keeps no
+     journal. The journal holds 256 Ki entries; a client older than what it
+     holds gets the trivial answer.
+   - *Paths* are relative to the root, without a trailing slash: git takes
+     a path that is not a file in its index for a directory and looks at
+     everything under it. `.git` and everything under it are left out, as
+     git's own daemon does. Directories' own attribute changes are left out;
+     their entries' changes are not. A changed file with lower names in
+     directories not loaded yet (`lower_unseen`) cannot be named in full,
+     and git, trusting the answer, would never look there: such an answer
+     is trivial.
+   - *Token* `builtin:pavo-<mount id>:<seq>`, the shape of git's V2 tokens.
+     One from another mount, from beyond the journal's current end, or
+     older than it holds gets the trivial answer ("/"). A "quit" request is
+     ignored: the daemon lives as long as the mount.
+   - *Checked* by `tests/fsmonitor.rs` (answers for each kind of operation)
+     and `scripts/testvm/fsmonitor-check.py` (§13).
+
    For older git, `core.fsmonitor` can point at a `pavo fsmonitor-hook`
-   program, at the cost of one fork per git command.
+   program, at the cost of one fork per git command (not built).
 2. **Lazy checkout.** git tells PAVO "path P is blob OID with mode M" instead
    of writing the bytes. PAVO logs a blob record (§6.2), serves reads from the
    object database (`gix-odb`), and fills in the lower filesystem in the
@@ -790,6 +833,33 @@ found real bugs; their messages in the git log name them.
   and all ignored); xfstests quick 642/652 (the expected failures above);
   crash test 300 rounds; power cuts 25 runs, 1399 cut points; exhaustive
   length 3 (617k flat, 2.1M directory cases); fuzzer 20 min.
+- **fsmonitor** (§11, `fsmonitor-check.py`, git 2.55 at `/opt/git-2.55`
+  in the VM, built with `NO_RUST=1`). PAVO over a small clone with
+  `core.fsmonitor`, `fsmonitor.allowRemote` and the untracked cache on;
+  random rounds of file and directory changes (writes, truncates, chmod,
+  mmap, symlinks, hard links, directory renames, `.gitignore` edits,
+  `git add`, `commit`, `switch`, ignored files held open by passthrough
+  and sometimes added), and after each round `git status` answered by
+  pavod must equal one that looks at every file (`--ignored=matching`).
+  Also: git never starts a daemon of its own, most answers are not
+  trivial, and a direct query on the socket names a tracked file the
+  kernel wrote by passthrough. Mounts at `serve` (`PAVO_FSM_OPTS`), since
+  `full`, the default without ECC, never uses passthrough. Mutants caught:
+  writes not noted (round 9); open passthrough writers left out (the
+  socket check, and the random rounds once a held file was renamed onto a
+  tracked name). A first harness version held files opened with
+  `O_CREAT`, which pavod serves itself, and mounted at `full`: the
+  passthrough mutant passed it. `tests/fsmonitor.rs` checks the answer
+  for each kind of operation and for hard links in unloaded directories.
+  Preliminary timings on the Linux tree, warm, through PAVO (with the
+  power-cut campaign running alongside): `git status` 0.09 s with
+  fsmonitor and the untracked cache, 0.20 s scanning everything (0.52 s
+  and 0.99 s after dropping the kernel's caches); the first status after
+  a mount is a full scan (0.63 s). Each index write costs about 0.22 s
+  through PAVO against 0.085 s on the lower ext4 (8.9 MB; plain 9 MiB
+  sequential writes take 0.03 s through PAVO, so the gap is elsewhere, to
+  be profiled). A status pays it whenever it rewrites the index, so a
+  benchmark must not switch `core.untrackedCache` between runs.
 - **Passthrough** (§12, `passthrough.sh`, at `serve`). pavod's view while
   a passthrough writer is open (size, truncate, lseek over a hole, a
   second open, mmap); unlink and rename while open; no stale page cache
@@ -930,5 +1000,5 @@ Conclusions:
 | P0 | A FUSE filesystem that only passes through to the lower filesystem, covering every operation. Measure the FUSE overhead per operation type |
 | P1 | RAM tier with block CRCs, log, writeback, recovery and the scrubber, with the crash-test and bit-flip harnesses |
 | P2 | Classifier and the ephemeral class |
-| P3 | fsmonitor: the hook program first, then the git patch |
+| P3 | fsmonitor: `pavod` serves git 2.55's own client (built); a hook program for older git |
 | P4 | Ordered-data mode, delta records, lazy checkout |

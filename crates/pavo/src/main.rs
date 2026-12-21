@@ -64,7 +64,10 @@ enum Cmd {
         /// passthrough=on|off, for ignored files (default on; never at full);
         /// test_ignore_all, tests only: every file counts as ignored;
         /// uring=on|off, FUSE over io_uring where the kernel offers it
-        /// (fuse.enable_uring; default on).
+        /// (fuse.enable_uring; default on);
+        /// fsmonitor=on|off, answer git's fsmonitor queries (default on in a
+        /// git work tree); fsmonitor_dir=DIR, where the socket goes (default
+        /// /run/pavo; git's fsmonitor.socketDir must name the same).
         /// Others are ignored, so fstab-style lists pass through.
         #[arg(short = 'o', long = "options", default_value = "")]
         options: String,
@@ -210,6 +213,8 @@ fn run(cli: Cli) -> Result<(), String> {
             let mut integrity = None;
             let mut ram = None;
             let mut evict_idle = None;
+            let mut fsmonitor = None;
+            let mut fsmonitor_dir = PathBuf::from(pavo_core::fsmonitor::DEFAULT_DIR);
             for o in options.split(',') {
                 match o {
                     "dev" => opts.dev = true,
@@ -220,6 +225,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     "passthrough=off" => fs.set_passthrough(false),
                     "uring=on" => fs.set_uring(true),
                     "uring=off" => fs.set_uring(false),
+                    "fsmonitor=on" => fsmonitor = Some(true),
+                    "fsmonitor=off" => fsmonitor = Some(false),
                     "test_ignore_all" => {
                         log::warn!("test_ignore_all: every file is taken for ignored; a crash loses them all");
                         fs.set_test_ignore_all();
@@ -229,6 +236,8 @@ fn run(cli: Cli) -> Result<(), String> {
                             integrity = Some(v.parse::<Integrity>()?);
                         } else if let Some(v) = o.strip_prefix("ram=") {
                             ram = Some(parse_size(v)?);
+                        } else if let Some(v) = o.strip_prefix("fsmonitor_dir=") {
+                            fsmonitor_dir = PathBuf::from(v);
                         } else if let Some(v) = o.strip_prefix("evict_idle=") {
                             evict_idle = Some(v.parse::<u32>().map_err(|e| format!("evict_idle={v}: {e}"))?);
                         }
@@ -268,6 +277,12 @@ fn run(cli: Cli) -> Result<(), String> {
                     })
                     .map_err(|e| format!("evict thread: {e}"))?
             };
+            // Listening before the mount appears: a git command that finds no
+            // daemon starts its own (DESIGN.md §11).
+            let _fsmonitor = match fsmonitor.unwrap_or_else(|| lower.join(".git").exists()) {
+                true => Some(start_fsmonitor(&fs, &lower, &mountpoint, &fsmonitor_dir)?),
+                false => None,
+            };
             let session = Session::mount(&mountpoint, &opts)
                 .map_err(|e| format!("mount {}: {e}", mountpoint.display()))?;
             fs.set_channel(session.channel());
@@ -301,6 +316,24 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/// Serves git's fsmonitor queries for the work tree at `mountpoint`, on the
+/// socket git looks for, owned by the clone's owner.
+fn start_fsmonitor(fs: &Arc<Pavo>, lower: &std::path::Path, mountpoint: &std::path::Path, dir: &std::path::Path) -> Result<pavo_core::fsmonitor::Server, String> {
+    use std::os::unix::fs::MetadataExt;
+    let worktree = std::fs::canonicalize(mountpoint).map_err(|e| format!("{}: {e}", mountpoint.display()))?;
+    let md = std::fs::metadata(lower).map_err(|e| format!("{}: {e}", lower.display()))?;
+    let path = pavo_core::fsmonitor::socket_path(dir, &worktree);
+    let server = pavo_core::fsmonitor::serve(fs.clone(), path.clone(), (md.uid(), md.gid()))
+        .map_err(|e| format!("fsmonitor socket {}: {e}", path.display()))?;
+    log::info!(
+        "fsmonitor: serving {}; git 2.55+ uses it with core.fsmonitor=true, fsmonitor.allowRemote=true, \
+         fsmonitor.socketDir={}",
+        path.display(),
+        dir.display()
+    );
+    Ok(server)
 }
 
 /// Every RAM-tier file with data holds a memfd, so allow as many open files

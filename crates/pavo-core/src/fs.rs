@@ -13,6 +13,7 @@
 //! A node's `st` is never held while taking `ns` or `nodes`.
 
 use crate::acl::{self, Acl};
+use crate::changes::{Changes, Item};
 use crate::classify::{Class, Classifier};
 use crate::limits::Limits;
 use crate::log::Log;
@@ -155,6 +156,8 @@ pub struct Node {
     /// The lower object as loaded; None for objects the overlay created.
     handle: Option<Handle>,
     st: Mutex<NodeState>,
+    /// `Changes::epoch` when this node was last noted (`Pavo::note_ino`).
+    fsm: AtomicU64,
 }
 
 #[derive(Default)]
@@ -327,7 +330,44 @@ pub struct Pavo {
     passthrough_wanted: std::sync::atomic::AtomicBool,
     /// FUSE over io_uring unless `-o uring=off`.
     uring_wanted: std::sync::atomic::AtomicBool,
+    /// What changed, for git's fsmonitor (`fsmonitor.rs`).
+    changes: Changes,
+    /// Nodes open by passthrough for writing: the kernel may change them at
+    /// any moment without pavod seeing it, so every fsmonitor answer names
+    /// them.
+    pt_writers: Mutex<HashSet<u64>>,
     pub counters: Counters,
+}
+
+/// Notes changes for fsmonitor when an operation ends: after it has taken
+/// effect, before its reply (DESIGN.md §11). Declared before any lock, so it
+/// is dropped after them. A failed operation notes too: a path reported for
+/// nothing only makes git look at it again.
+struct Noting<'a> {
+    fs: &'a Pavo,
+    before: Vec<Vec<u8>>,
+    after: Vec<(u64, OsString)>,
+    ino: Option<u64>,
+}
+
+impl Drop for Noting<'_> {
+    fn drop(&mut self) {
+        for p in self.before.drain(..) {
+            self.fs.changes.note(Item::Path(p));
+        }
+        if !self.after.is_empty() {
+            let paths: Vec<Vec<u8>> = {
+                let ns = self.fs.ns.read().unwrap();
+                self.after.iter().filter_map(|(d, name)| ns.child_path(*d, name)).collect()
+            };
+            for p in paths {
+                self.fs.changes.note(Item::Path(p));
+            }
+        }
+        if let Some(ino) = self.ino {
+            self.fs.note_ino(ino);
+        }
+    }
 }
 
 fn now() -> Timespec {
@@ -394,11 +434,13 @@ impl Pavo {
             passthrough: std::sync::atomic::AtomicBool::new(false),
             passthrough_wanted: std::sync::atomic::AtomicBool::new(true),
             uring_wanted: std::sync::atomic::AtomicBool::new(true),
+            changes: Changes::new(),
+            pt_writers: Mutex::new(HashSet::new()),
             counters: Counters::default(),
         };
         let mut rst = Self::state_from_stat(&st, Kind::Dir, Obj { id: 0, base: true });
         rst.class = Some(Class::Persistent);
-        let root = Node { ino: ROOT, kind: Kind::Dir, handle: Some(root_handle), st: Mutex::new(rst) };
+        let root = Node { ino: ROOT, kind: Kind::Dir, handle: Some(root_handle), st: Mutex::new(rst), fsm: AtomicU64::new(u64::MAX) };
         fs.nodes.write().unwrap().insert(ROOT, Arc::new(root));
         fs.ns.write().unwrap().dirs.insert(ROOT, Dir::default());
         Ok(fs)
@@ -791,7 +833,7 @@ impl Pavo {
             } else {
                 nst.lower_unseen = (st.st_nlink as u32).saturating_sub(1);
             }
-            let node = Node { ino, kind, handle: Some(handle), st: Mutex::new(nst) };
+            let node = Node { ino, kind, handle: Some(handle), st: Mutex::new(nst), fsm: AtomicU64::new(u64::MAX) };
             self.nodes.write().unwrap().insert(ino, Arc::new(node));
             if kind != Kind::Dir && st.st_nlink > 1 {
                 ns.hardlinks.insert((st.st_dev, st.st_ino), ino);
@@ -956,7 +998,7 @@ impl Pavo {
             }
             self.log_group(recs)?;
         }
-        let node = Arc::new(Node { ino, kind, handle: None, st: Mutex::new(st) });
+        let node = Arc::new(Node { ino, kind, handle: None, st: Mutex::new(st), fsm: AtomicU64::new(u64::MAX) });
         self.nodes.write().unwrap().insert(ino, node.clone());
         ns.dirs.get_mut(&parent).unwrap().insert(name.to_os_string(), ino);
         ns.links.entry(ino).or_default().push((parent, name.to_os_string()));
@@ -1191,6 +1233,84 @@ impl Pavo {
     }
 
     /// Before the session starts: `-o passthrough=off` (DESIGN.md §12).
+    pub fn changes(&self) -> &Changes {
+        &self.changes
+    }
+
+    /// A guard that notes, when the operation ends, the names given as
+    /// they were before it (`before`) and as they are after it (`after`).
+    fn noting(&self, before: &[(u64, &OsStr)], after: &[(u64, &OsStr)]) -> Noting<'_> {
+        let mut n = Noting { fs: self, before: Vec::new(), after: Vec::new(), ino: None };
+        if self.changes.enabled() {
+            let ns = self.ns.read().unwrap();
+            n.before = before.iter().filter_map(|&(d, name)| ns.child_path(d, name)).collect();
+            n.after = after.iter().map(|&(d, name)| (d, name.to_os_string())).collect();
+        }
+        n
+    }
+
+    /// A guard that notes, when the operation ends, that `ino`'s data or
+    /// attributes changed.
+    fn noting_ino(&self, ino: u64) -> Noting<'_> {
+        Noting { fs: self, before: Vec::new(), after: Vec::new(), ino: Some(ino) }
+    }
+
+    /// Notes a file's change once per query epoch: later writes before the
+    /// next query are already covered.
+    fn note_ino(&self, ino: u64) {
+        if !self.changes.enabled() {
+            return;
+        }
+        let Ok(node) = self.node(ino) else { return };
+        if node.kind != Kind::Dir {
+            self.changes.note_once(&node.fsm, Item::Ino(ino));
+        }
+    }
+
+    /// The answer to a fsmonitor query after `token` (`fsmonitor.rs`): the
+    /// new token and NUL, then "/" and NUL (assume everything changed) or
+    /// each changed path and NUL.
+    pub fn fsmonitor_answer(&self, token: &[u8]) -> Vec<u8> {
+        let a = self.changes.since(token);
+        let mut out = a.token.into_bytes();
+        out.push(0);
+        let Some(mut items) = a.items else {
+            out.extend_from_slice(b"/\0");
+            return out;
+        };
+        let writers: Vec<u64> = self.pt_writers.lock().unwrap().iter().copied().collect();
+        items.extend(writers.into_iter().map(Item::Ino));
+        let ns = self.ns.read().unwrap();
+        // A changed file with names in directories not loaded yet cannot be
+        // named in full, and git, trusting the answer, would never look
+        // there to load them.
+        let unseen = |ino: u64| self.nodes.read().unwrap().get(&ino).is_some_and(|n| n.st.lock().unwrap().lower_unseen > 0);
+        if items.iter().any(|it| matches!(it, Item::Ino(ino) if unseen(*ino))) {
+            out.extend_from_slice(b"/\0");
+            return out;
+        }
+        let mut seen: HashSet<Vec<u8>> = HashSet::new();
+        let mut add = |p: Vec<u8>, out: &mut Vec<u8>| {
+            if !p.is_empty() && !crate::changes::in_git_dir(&p) && seen.insert(p.clone()) {
+                out.extend_from_slice(&p);
+                out.push(0);
+            }
+        };
+        for it in items {
+            match it {
+                Item::Path(p) => add(p, &mut out),
+                Item::Ino(ino) => {
+                    for (d, name) in ns.links.get(&ino).map(|l| l.as_slice()).unwrap_or(&[]) {
+                        if let Some(p) = ns.child_path(*d, name) {
+                            add(p, &mut out);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn set_passthrough(&self, on: bool) {
         self.passthrough_wanted.store(on, Ordering::Relaxed);
     }
@@ -1564,6 +1684,7 @@ impl Pavo {
                 }
             }
             st.pt.as_mut().unwrap().writable = true;
+            self.pt_writers.lock().unwrap().insert(node.ino);
             st.eph_dirty |= st.class == Some(Class::Ephemeral);
         }
         // A close has nothing for pavod to do (`flush`) unless a passthrough
@@ -1675,6 +1796,7 @@ impl Pavo {
                         log::error!("inode {ino}: after passthrough: {e:?}");
                     }
                     let pt = st.pt.take().unwrap();
+                    self.pt_writers.lock().unwrap().remove(&ino);
                     if let Some(Err(e)) = self.channel.get().map(|ch| ch.backing_close(pt.id)) {
                         log::warn!("inode {ino}: releasing backing file {}: {e}", pt.id);
                     }
@@ -1773,6 +1895,7 @@ impl Filesystem for Pavo {
     }
 
     fn setattr(&self, _ctx: &Ctx, ino: u64, set: &SetAttr) -> Result<(FileAttr, Duration)> {
+        let _noting = self.noting_ino(ino);
         self.ensure_class(ino)?;
         let rule = self.rule_path(ino).filter(|_| set.size.is_some());
         let _rule_guard = rule.as_ref().map(|_| self.rule_lock.lock().unwrap());
@@ -1887,6 +2010,7 @@ impl Filesystem for Pavo {
     }
 
     fn mknod(&self, ctx: &Ctx, parent: u64, name: &OsStr, mode: u32, rdev: u32, umask: u32) -> Result<Entry> {
+        let _noting = self.noting(&[], &[(parent, name)]);
         let kind = Kind::from_mode(mode).ok_or(err(libc::EINVAL))?;
         if kind == Kind::Dir || kind == Kind::Symlink {
             return Err(err(libc::EINVAL));
@@ -1897,16 +2021,19 @@ impl Filesystem for Pavo {
     }
 
     fn mkdir(&self, ctx: &Ctx, parent: u64, name: &OsStr, mode: u32, umask: u32) -> Result<Entry> {
+        let _noting = self.noting(&[], &[(parent, name)]);
         let mut ns = self.ns.write().unwrap();
         Ok(self.make_node(&mut ns, ctx, parent, name, Kind::Dir, libc::S_IFDIR | (mode & 0o7777), 0, umask, None)?.1)
     }
 
     fn symlink(&self, ctx: &Ctx, parent: u64, name: &OsStr, target: &[u8]) -> Result<Entry> {
+        let _noting = self.noting(&[], &[(parent, name)]);
         let mut ns = self.ns.write().unwrap();
         Ok(self.make_node(&mut ns, ctx, parent, name, Kind::Symlink, libc::S_IFLNK | 0o777, 0, 0, Some(target))?.1)
     }
 
     fn create(&self, ctx: &Ctx, parent: u64, name: &OsStr, mode: u32, umask: u32, _flags: u32) -> Result<(Entry, Opened)> {
+        let _noting = self.noting(&[], &[(parent, name)]);
         let mut ns = self.ns.write().unwrap();
         let (node, entry) = self.make_node(&mut ns, ctx, parent, name, Kind::File, libc::S_IFREG | (mode & 0o7777), 0, umask, None)?;
         let mut st = node.st.lock().unwrap();
@@ -1914,10 +2041,12 @@ impl Filesystem for Pavo {
     }
 
     fn unlink(&self, _ctx: &Ctx, parent: u64, name: &OsStr) -> Result<()> {
+        let _noting = self.noting(&[(parent, name)], &[]);
         self.remove(parent, name, false)
     }
 
     fn rmdir(&self, _ctx: &Ctx, parent: u64, name: &OsStr) -> Result<()> {
+        let _noting = self.noting(&[(parent, name)], &[]);
         self.remove(parent, name, true)
     }
 
@@ -1927,6 +2056,7 @@ impl Filesystem for Pavo {
         if flags & !(NOREPLACE | EXCHANGE) != 0 || flags == NOREPLACE | EXCHANGE {
             return Err(err(libc::EINVAL));
         }
+        let _noting = self.noting(&[(parent, name), (newparent, newname)], &[(parent, name), (newparent, newname)]);
         Self::check_name(newparent, newname)?;
         let mut ns = self.ns.write().unwrap();
         self.load_dir(&mut ns, parent)?;
@@ -2221,6 +2351,7 @@ impl Filesystem for Pavo {
     }
 
     fn link(&self, _ctx: &Ctx, ino: u64, newparent: u64, newname: &OsStr) -> Result<Entry> {
+        let _noting = self.noting(&[], &[(newparent, newname)]);
         Self::check_name(newparent, newname)?;
         let mut ns = self.ns.write().unwrap();
         let node = self.node(ino)?;
@@ -2275,6 +2406,7 @@ impl Filesystem for Pavo {
 
     fn open(&self, _ctx: &Ctx, ino: u64, flags: u32) -> Result<Opened> {
         let trunc = flags as i32 & libc::O_TRUNC != 0;
+        let _noting = trunc.then(|| self.noting_ino(ino));
         // A writer's class decides passthrough (open_common).
         if trunc || flags as i32 & libc::O_ACCMODE != libc::O_RDONLY {
             self.ensure_class(ino)?;
@@ -2377,6 +2509,7 @@ impl Filesystem for Pavo {
     }
 
     fn write(&self, ctx: &Ctx, ino: u64, _fh: u64, offset: u64, data: &[u8], _wflags: u32, flags: u32) -> Result<u32> {
+        let _noting = self.noting_ino(ino);
         self.ensure_class(ino)?;
         let rule = self.rule_path(ino);
         let _rule_guard = rule.as_ref().map(|_| self.rule_lock.lock().unwrap());
@@ -2489,7 +2622,10 @@ impl Filesystem for Pavo {
         let node = self.node(ino)?;
         let mut st = node.st.lock().unwrap();
         if st.pt.as_ref().is_some_and(|p| p.writable) {
+            // Its writes went by the kernel straight to the backing file.
+            let _noting = self.noting_ino(ino);
             self.pt_verify(&node, &mut st, false)?;
+            drop(st);
         }
         Ok(())
     }
@@ -2678,6 +2814,7 @@ impl Filesystem for Pavo {
     }
 
     fn fallocate(&self, _ctx: &Ctx, ino: u64, _fh: u64, offset: u64, length: u64, mode: u32) -> Result<()> {
+        let _noting = self.noting_ino(ino);
         let mode = mode as i32;
         let keep = mode & libc::FALLOC_FL_KEEP_SIZE != 0;
         let op = mode & !libc::FALLOC_FL_KEEP_SIZE;

@@ -2,8 +2,10 @@
 
 pub mod acl;
 pub mod apply;
+pub mod changes;
 pub mod classify;
 pub mod fs;
+pub mod fsmonitor;
 pub mod integrity;
 pub mod limits;
 pub mod log;
