@@ -140,7 +140,8 @@ def kept_manifest(repo, sub, m):
 
 def _size(line):
     parts = line.split()
-    return int(parts[4]) if len(parts) > 5 and parts[1].startswith("0o100") else None
+    # A regular file by its type bits: "0o104755" (setuid) is one too.
+    return int(parts[4]) if len(parts) > 5 and int(parts[1], 8) & 0o170000 == 0o100000 else None
 
 
 def partial_write_ok(got, before, after, op):
