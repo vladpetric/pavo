@@ -697,7 +697,7 @@ found real bugs; their messages in the git log name them.
   Results with eviction forced: pjdfstest 8798/8798 (all files persistent,
   and all ignored); xfstests quick 642/652 (the expected failures above);
   crash test 300 rounds; power cuts 25 runs, 1399 cut points; exhaustive
-  length 2 (40k flat, 114k directory cases); fuzzer 20 min.
+  length 3 (617k flat, 2.1M directory cases); fuzzer 20 min.
 - **Passthrough** (§12, `passthrough.sh`, at `serve`). pavod's view while
   a passthrough writer is open (size, truncate, lseek over a hole, a
   second open, mmap); unlink and rename while open; no stale page cache
