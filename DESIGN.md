@@ -173,6 +173,39 @@ while it is mounted.
   commands.
 - **Blob records for lazy checkout** (§11.2). The content is
   `{blob OID, mode}`, about 100 bytes per file.
+- **Blob references for writes git can supply** (not built; needs no git
+  patch). git checks out a small file as one `write()` at offset 0 into a
+  new, empty file, and those bytes are a blob already in `.git/objects`.
+  For such a write (at most 1 MiB, FUSE's largest write), pavod computes
+  the git object id of the data (SHA-1 or SHA-256, the repository's
+  format) and looks it up in the repository's own object database, as the
+  overlay sees it, without alternates. On a hit it logs `{offset 0, len,
+  oid, CRC}` instead of the bytes; on a miss, or when a smudge or CRLF
+  filter changed the content, it logs the bytes as usual. Applying the
+  record reads the object from the lower filesystem's `.git` and checks
+  its id and CRC; a missing or different object is a divergence (§8),
+  never silent loss.
+  - *Why the object is there.* Writeback applies records in LSN order, so
+    when it reaches the record, the pack or loose object that held the
+    blob is in the lower filesystem: it was in the overlay at the write,
+    so the records that made it come earlier.
+  - *Rule 5: sources outlive their references.* Recovery replays data
+    records from the checkpoint, but namespace records below the applied
+    marker stay applied. A `git gc` that deletes the pack after the
+    write, applied before a power cut that loses the file's data, would
+    leave the record with no source. So before applying a record that
+    removes the last name of, or replaces, an object that a blob reference
+    since the last checkpoint reads from, writeback checkpoints. After a
+    checkpoint no such reference is replayed. The power-cut test runs `git
+    gc` and pack deletion among its operations to cover this.
+  - *What it saves.* The log copy of what checkout, switch, rebase and
+    stash write; pavod still receives the bytes and writeback still writes
+    the file. In two real repositories, files of at most 1 MiB hold 95–100%
+    of the bytes a checkout writes (git v2.45 to v2.55: 3,339 files, 97%;
+    a month of a 5,000-file project: 100%). Log space and replay length,
+    not time: a Linux 6.6 to 6.12 checkout logs 1.1–1.3 GiB, but runs no
+    faster with the log on a RAM disk (§13, Benchmarks), so this waits
+    behind the per-request costs.
 
 ### 6.3 Space
 
@@ -535,6 +568,9 @@ so they can go upstream. PAVO runs without any of them, just more slowly.
 5. **Stat data.** The index stores inode numbers and ctimes, and these differ
    between PAVO and the lower filesystem. After an unmount, git re-stats each
    changed file once. `core.checkStat=minimal` avoids this.
+6. **Parallel checkout.** Every system call git makes is a FUSE round trip,
+   so a single-threaded checkout waits on each in turn; `checkout.workers`
+   (8, say) overlaps them, 2.4x faster on a large switch (§13).
 
 ## 12. FUSE layer
 
@@ -751,6 +787,26 @@ found real bugs; their messages in the git log name them.
   FUSE over io_uring (per-CPU queues, §12) is the way past it. Not yet
   measured: ZFS, tmpfs and overlayfs as controls, bigger repositories,
   other builds.
+
+  Checkouts (`bench.sh checkout`): the tree also committed as Linux
+  6.12.6 on a branch, then `git checkout` to it and back (39,557 paths
+  differ; 802 MiB of new content one way, 686 MiB the other), means of 2:
+
+  | | native | `serve`, first | after the fix |
+  |---|---|---|---|
+  | checkout, 1 worker | 4.2 s | 31.4 s | 15.6 s |
+  | checkout, `checkout.workers=8` | 1.8 s | | 6.6 s |
+
+  - Each changed `.gitignore` (77 of them, unlinked and then written)
+    reclassified every loaded node, about 80k, holding the namespace lock.
+    A `.gitignore` governs only its directory's subtree; now only that is
+    walked (`rules_changed`). 31 s to 16 s.
+  - Not the log: an 8 GiB log instead of 1 GiB, and a log on a RAM disk,
+    change nothing (each checkout logs 1.1–1.3 GiB).
+  - What is left is one FUSE round trip per system call, about 330k of
+    them (stats, opens, writes, unlinks, closes) from a single-threaded
+    git, some 35 µs each. git's parallel checkout overlaps them:
+    recommend `checkout.workers` (§11).
 - **Lower filesystems.** Everything above ran over ext4 unless it says
   otherwise. Over ZFS (`PAVO_LOWER_FS=zfs` in the crash and power-cut
   tests, `PAVO_XFS_BASE` on ZFS datasets for xfstests; pools made with

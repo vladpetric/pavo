@@ -90,9 +90,22 @@ impl Classifier {
         self.tracked = None;
     }
 
-    /// Some ignore file changed: drop every cached rule set.
-    pub fn invalidate_rules(&mut self) {
-        self.dirs.clear();
+    /// The ignore file governing `dir`'s subtree changed: drop the cached
+    /// rule sets of `dir` and of every directory below it (each holds its
+    /// ancestors' rules). The root's covers everything.
+    pub fn invalidate_rules_under(&mut self, dir: &[u8]) {
+        if dir.is_empty() {
+            self.dirs.clear();
+            return;
+        }
+        self.dirs.retain(|d, _| !(d.starts_with(dir) && (d.len() == dir.len() || d[dir.len()] == b'/')));
+    }
+
+    /// The directory whose subtree a rule file governs: a `.gitignore`'s own,
+    /// the root for `.git/info/exclude`. Patterns in a `.gitignore` match
+    /// only paths below its directory.
+    pub fn rule_scope(path: &[u8]) -> &[u8] {
+        if path == b".git/info/exclude" { b"" } else { parent_of(path) }
     }
 
     /// Whether a change to `path` can change classes.

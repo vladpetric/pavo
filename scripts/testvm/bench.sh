@@ -7,6 +7,12 @@
 # Arms run interleaved, REPS rounds, so drift hits every arm alike.
 #   bench.sh setup            download and commit the tree (once)
 #   bench.sh run [REPS]       results to /var/tmp/bench/results.tsv
+# Checkouts: a second tree (KVER2) committed on a branch, then per arm
+#   git checkout between the two and back, timed, with the bytes written to
+#   the log device (from /proc/diskstats).
+#   bench.sh checkout-setup   add the second commit (after setup)
+#   bench.sh checkout [REPS]  results to /var/tmp/bench/checkout.tsv
+# ARMS picks the arms (as named below), CK_WORKERS git's checkout.workers.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 C=$here/pavo-ctl.sh
@@ -14,12 +20,17 @@ L=${LOWER:-/mnt/lower}
 M=${MNT:-/mnt/pavo}
 B=/var/tmp/bench
 VER=${KVER:-6.6.60}
+VER2=${KVER2:-6.12.6}
+LOG_DEV=${LOG_DEV:-/dev/disk/by-id/virtio-pavolog}
 JOBS=${JOBS:-$(nproc)}
 mkdir -p "$B"
 
 now() { date +%s.%N; }
 since() { awk -v a="$1" -v b="$(now)" 'BEGIN { printf "%.3f", b - a }'; }
 drop() { sync; echo 3 > /proc/sys/vm/drop_caches; }
+# Sectors written to the log device so far.
+logw() { awk -v d="$(basename "$(readlink -f "$LOG_DEV")")" '$3 == d { print $10 }' /proc/diskstats; }
+mib() { awk -v a="$1" -v b="$(logw)" 'BEGIN { printf "%.1f", (b - a) * 512 / 1048576 }'; }
 
 case ${1:-} in
     setup)
@@ -44,7 +55,7 @@ case ${1:-} in
         reps=${2:-3}
         out=$B/results.tsv
         echo -e "rep\tarm\tstatus_cold\tstatus_warm\tbuild\tstatus_after\tunmount" > "$out"
-        arms=(native pavo-serve pavo-serve-nopt pavo-full)
+        read -r -a arms <<< "${ARMS:-native pavo-serve pavo-serve-nopt pavo-full}"
         for rep in $(seq 1 "$reps"); do
             for arm in "${arms[@]}"; do
                 # A clean tree and cold caches for every arm.
@@ -70,8 +81,49 @@ case ${1:-} in
             done
         done
         ;;
+    checkout-setup)
+        tarball=$B/linux-$VER2.tar.xz
+        [[ -f $tarball ]] || curl -sfL -o "$tarball" "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$VER2.tar.xz"
+        sha256sum "$tarball" | tee -a "$B/tarball.sha256"
+        cd "$L"
+        git branch -f old HEAD
+        git checkout -q -B new
+        git rm -q -r .
+        tar --strip-components=1 -xf "$tarball"
+        git -c user.email=bench@pavo -c user.name=bench add -A
+        git -c user.email=bench@pavo -c user.name=bench commit -qm "linux $VER2"
+        git checkout -q old
+        git gc -q
+        echo "checkout-setup: $(git diff --name-only old new | wc -l) paths differ"
+        ;;
+    checkout)
+        reps=${2:-3}
+        out=$B/checkout.tsv
+        echo -e "rep\tarm\tto_new\tlog_mib_new\tto_old\tlog_mib_old\tunmount" > "$out"
+        read -r -a arms <<< "${ARMS:-native pavo-serve}"
+        # git's parallel checkout (checkout.workers; 1 is git's default).
+        W=${CK_WORKERS:-1}
+        for rep in $(seq 1 "$reps"); do
+            for arm in "${arms[@]}"; do
+                (cd "$L" && git clean -xdfq -e /.pavo/ -e /lost+found/ && git checkout -q -f old)
+                case $arm in
+                    native) dir=$L ;;
+                    pavo-serve) "$C" mount -o integrity=serve; dir=$M ;;
+                esac
+                drop
+                (cd "$dir" && git status --short > /dev/null)
+                w=$(logw); t=$(now); (cd "$dir" && git -c checkout.workers="$W" checkout -q new); to_new=$(since "$t"); m_new=$(mib "$w")
+                w=$(logw); t=$(now); (cd "$dir" && git -c checkout.workers="$W" checkout -q old); to_old=$(since "$t"); m_old=$(mib "$w")
+                um=0
+                if [[ $arm != native ]]; then
+                    t=$(now); "$C" umount; um=$(since "$t")
+                fi
+                echo -e "$rep\t$arm\t$to_new\t$m_new\t$to_old\t$m_old\t$um" | tee -a "$out"
+            done
+        done
+        ;;
     *)
-        echo "usage: $0 setup|run [REPS]" >&2
+        echo "usage: $0 setup|run [REPS]|checkout-setup|checkout [REPS]" >&2
         exit 2
         ;;
 esac

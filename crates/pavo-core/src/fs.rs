@@ -225,6 +225,15 @@ impl Ns {
         Some(p)
     }
 
+    /// The node at `path`, when every directory on the way is loaded.
+    fn lookup(&self, path: &[u8]) -> Option<u64> {
+        let mut ino = ROOT;
+        for c in path.split(|&b| b == b'/').filter(|c| !c.is_empty()) {
+            ino = self.dirs.get(&ino)?.get(OsStr::from_bytes(c))?;
+        }
+        Some(ino)
+    }
+
     fn child_path(&self, dir: u64, name: &OsStr) -> Option<Vec<u8>> {
         let mut p = self.path_of(dir)?;
         if !p.is_empty() {
@@ -471,22 +480,44 @@ impl Pavo {
         ns.path_of(ino).filter(|p| Classifier::is_rule_file(p) || Classifier::is_index(p))
     }
 
-    /// An ignore file or the index changed (as `trigger` records). Classes are
-    /// recomputed and the transitions logged *before* the trigger: a crash
-    /// that keeps the new rules then keeps the files they newly protect, and
-    /// one that loses the trigger leaves those files ignored, so stale lower
-    /// copies of them never count.
-    fn rules_changed(&self, ns: &mut Ns, path: &[u8], trigger: Vec<Record>) -> Result<()> {
+    /// Ignore files or the index changed (at `paths`, as `trigger` records).
+    /// Classes are recomputed and the transitions logged *before* the
+    /// trigger: a crash that keeps the new rules then keeps the files they
+    /// newly protect, and one that loses the trigger leaves those files
+    /// ignored, so stale lower copies of them never count. Only the subtree
+    /// a `.gitignore` governs is walked; the index and `.git/info/exclude`
+    /// govern everything. (A checkout that rewrote 77 of the kernel's
+    /// `.gitignore` files walked all 80k loaded nodes for each: 31 s instead
+    /// of 4.)
+    fn rules_changed(&self, ns: &mut Ns, paths: &[&[u8]], trigger: Vec<Record>) -> Result<()> {
+        let mut tops = Vec::new();
         {
             let mut cl = self.classifier.lock().unwrap();
-            if Classifier::is_rule_file(path) {
-                cl.invalidate_rules();
-            }
-            if Classifier::is_index(path) {
-                cl.invalidate_index();
+            for &path in paths {
+                if Classifier::is_rule_file(path) {
+                    let scope = Classifier::rule_scope(path);
+                    cl.invalidate_rules_under(scope);
+                    tops.push(ns.lookup(scope).unwrap_or(ROOT));
+                }
+                if Classifier::is_index(path) {
+                    cl.invalidate_index();
+                    tops.push(ROOT);
+                }
             }
         }
-        let post = self.reclassify(ns, ROOT)?;
+        if tops.contains(&ROOT) {
+            tops = vec![ROOT];
+        }
+        tops.sort_unstable();
+        tops.dedup();
+        let mut post = Vec::new();
+        for top in tops {
+            // The directory's own class does not depend on the rules below
+            // it, so its current class is the old one its unclassified
+            // children inherit.
+            let inherited = if top == ROOT { None } else { Some(self.class_of(ns, top)?) };
+            post.extend(self.reclassify_from(ns, top, inherited)?);
+        }
         self.log_records(post)?;
         if !trigger.is_empty() {
             self.log_group(trigger)?;
@@ -1816,7 +1847,7 @@ impl Filesystem for Pavo {
             out = (self.attr_of(&node, &st), attr_ttl(&st));
         }
         if let (Some(p), Some(d)) = (path, deferred) {
-            self.rules_changed(&mut self.ns.write().unwrap(), &p, d)?;
+            self.rules_changed(&mut self.ns.write().unwrap(), &[&p], d)?;
         }
         Ok(out)
     }
@@ -2130,12 +2161,7 @@ impl Filesystem for Pavo {
             // Renaming an ignore file or the index (git renames index.lock
             // over index): transitions first, then the rename.
             self.log_records(post)?;
-            {
-                let mut cl = self.classifier.lock().unwrap();
-                cl.invalidate_rules();
-                cl.invalidate_index();
-            }
-            self.rules_changed(&mut ns, &to, recs)?;
+            self.rules_changed(&mut ns, &[&from, &to], recs)?;
         } else {
             recs.extend(post);
             self.log_records(recs)?;
@@ -2269,7 +2295,7 @@ impl Filesystem for Pavo {
             self.open_common(&node, &mut st, flags)
         };
         if let (Some(p), Some(d)) = (path, deferred) {
-            self.rules_changed(&mut self.ns.write().unwrap(), &p, d)?;
+            self.rules_changed(&mut self.ns.write().unwrap(), &[&p], d)?;
         }
         Ok(opened)
     }
@@ -2428,7 +2454,7 @@ impl Filesystem for Pavo {
             }
         }
         if let (Some(p), Some(d)) = (path, deferred) {
-            self.rules_changed(&mut self.ns.write().unwrap(), &p, d)?;
+            self.rules_changed(&mut self.ns.write().unwrap(), &[&p], d)?;
         }
         Ok(n)
     }
@@ -2765,7 +2791,7 @@ impl Pavo {
         }
         if rule {
             // Removing an ignore file or the index: transitions first.
-            self.rules_changed(&mut ns, &path, rec.into_iter().collect())?;
+            self.rules_changed(&mut ns, &[&path], rec.into_iter().collect())?;
         }
         if !is_dir && class == Class::Persistent && ns.links.get(&ino).is_some_and(|l| !l.is_empty()) {
             // The file keeps other names; if none of them is kept any more it
@@ -2830,6 +2856,12 @@ impl Pavo {
     /// never computed was never changed, so it is in place in the lower
     /// filesystem; it inherits the old class of its parent.
     fn reclassify(&self, ns: &mut Ns, top: u64) -> Result<Vec<Record>> {
+        self.reclassify_from(ns, top, None)
+    }
+
+    /// `reclassify`, with `inherited` the old class `top` had if it has none
+    /// cached.
+    fn reclassify_from(&self, ns: &mut Ns, top: u64, inherited: Option<Class>) -> Result<Vec<Record>> {
         let mut recs = Vec::new();
         // Links for kept names of persistent files: after every adoption, so
         // the directories they go into exist.
@@ -2840,7 +2872,7 @@ impl Pavo {
         // map's). Once each: the walk meets a file once per loaded name.
         let mut file_adopts = Vec::new();
         let mut queued = HashSet::new();
-        let mut stack: Vec<(u64, Option<Class>)> = vec![(top, None)];
+        let mut stack: Vec<(u64, Option<Class>)> = vec![(top, inherited)];
         while let Some((ino, inherited)) = stack.pop() {
             let Ok(node) = self.node(ino) else { continue };
             // Recomputed here anyway.
