@@ -4,6 +4,7 @@ pub mod acl;
 pub mod apply;
 pub mod classify;
 pub mod fs;
+pub mod integrity;
 pub mod limits;
 pub mod log;
 pub mod lower;

@@ -2,6 +2,7 @@
 
 use clap::{Parser, Subcommand};
 use pavo_core::fs::Pavo;
+use pavo_core::integrity::Integrity;
 use pavo_core::log::{self as plog, Log};
 use pavo_core::lower::Lower;
 use pavo_core::recovery;
@@ -51,7 +52,8 @@ enum Cmd {
         /// Accept trusted.pavo.debug.* xattrs (bit flips etc.); tests only.
         #[arg(long)]
         debug_hooks: bool,
-        /// Mount options: dev, nodev, suid, nosuid (default nodev,nosuid).
+        /// Mount options: dev, nodev, suid, nosuid (default nodev,nosuid);
+        /// integrity=persist|serve|full (default: serve with ECC, else full).
         /// Others are ignored, so fstab-style lists pass through.
         #[arg(short = 'o', long = "options", default_value = "")]
         options: String,
@@ -184,15 +186,30 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             unmount_on_signal(mountpoint.clone());
             let mut opts = MountOptions { fsname, ..MountOptions::default() };
+            let mut integrity = None;
             for o in options.split(',') {
                 match o {
                     "dev" => opts.dev = true,
                     "nodev" => opts.dev = false,
                     "suid" => opts.suid = true,
                     "nosuid" => opts.suid = false,
-                    _ => {}
+                    _ => {
+                        if let Some(v) = o.strip_prefix("integrity=") {
+                            integrity = Some(v.parse::<Integrity>()?);
+                        }
+                    }
                 }
             }
+            let ecc = pavo_core::integrity::host_has_ecc();
+            if !ecc {
+                log::warn!(
+                    "this machine has no ECC memory (no EDAC memory controller): a flipped bit in RAM goes \
+                     unnoticed everywhere except in PAVO's checksummed data"
+                );
+            }
+            let integrity = integrity.unwrap_or(pavo_core::integrity::default_level(ecc));
+            log::info!("integrity level {integrity} (ECC {})", if ecc { "present" } else { "absent" });
+            fs.set_integrity(integrity);
             let session = Session::mount(&mountpoint, &opts)
                 .map_err(|e| format!("mount {}: {e}", mountpoint.display()))?;
             let ppid = unsafe { libc::getppid() };

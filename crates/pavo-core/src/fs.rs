@@ -230,6 +230,8 @@ pub struct Pavo {
     /// Accept `trusted.pavo.debug.*` xattrs (tests only): flip bits, corrupt
     /// CRCs, run the scrubber, read the counters.
     debug_hooks: std::sync::atomic::AtomicBool,
+    /// DESIGN.md §10.2; set before the session starts.
+    integrity: Mutex<crate::integrity::Integrity>,
     pub counters: Counters,
 }
 
@@ -273,6 +275,7 @@ impl Pavo {
             classifier: Mutex::new(Classifier::new(git_repo)),
             rule_lock: Mutex::new(()),
             debug_hooks: std::sync::atomic::AtomicBool::new(false),
+            integrity: Mutex::new(crate::integrity::Integrity::Serve),
             counters: Counters::default(),
         };
         let mut rst = Self::state_from_stat(&st, Kind::Dir, Obj { id: 0, base: true });
@@ -890,6 +893,15 @@ impl Pavo {
         self.debug_hooks.store(true, Ordering::Relaxed);
     }
 
+    /// Before the session starts: INIT negotiates by it.
+    pub fn set_integrity(&self, level: crate::integrity::Integrity) {
+        *self.integrity.lock().unwrap() = level;
+    }
+
+    pub fn integrity(&self) -> crate::integrity::Integrity {
+        *self.integrity.lock().unwrap()
+    }
+
     /// Repairs a RAM-tier block that failed its CRC (DESIGN.md §10.4), from
     /// the lower copy of a persistent file once writeback has applied every
     /// record for it. True when the block is good again. Takes no locks on
@@ -999,7 +1011,8 @@ impl Pavo {
     fn debug_stats(&self) -> Vec<u8> {
         let c = &self.counters;
         format!(
-            "corrupt={} repaired={} unrepairable={} scrubbed_blocks={}",
+            "integrity={} corrupt={} repaired={} unrepairable={} scrubbed_blocks={}",
+            self.integrity(),
             c.corrupt.load(Ordering::Relaxed),
             c.repaired.load(Ordering::Relaxed),
             c.unrepairable.load(Ordering::Relaxed),
@@ -1026,7 +1039,12 @@ impl Pavo {
 
     fn open_common(&self, st: &mut NodeState) -> Opened {
         st.opens += 1;
-        Opened { fh: self.next_fh.fetch_add(1, Ordering::Relaxed), flags: pavo_fuse::abi::fopen::KEEP_CACHE, backing_id: 0 }
+        use pavo_fuse::abi::fopen::{DIRECT_IO, KEEP_CACHE};
+        // At `full`, no read may come from the page cache unverified: every
+        // read reaches pavod (§10.2). Otherwise the cache is kept, since
+        // pavod is the only writer.
+        let flags = if self.integrity() == crate::integrity::Integrity::Full { DIRECT_IO } else { KEEP_CACHE };
+        Opened { fh: self.next_fh.fetch_add(1, Ordering::Relaxed), flags, backing_id: 0 }
     }
 
     fn release_common(&self, ino: u64) -> Result<()> {
@@ -1058,9 +1076,13 @@ impl Pavo {
 
 impl Filesystem for Pavo {
     fn init_config(&self) -> pavo_fuse::InitConfig {
-        use pavo_fuse::abi::init_flags::{DONT_MASK, POSIX_ACL, SETXATTR_EXT};
+        use pavo_fuse::abi::init_flags::{DIRECT_IO_ALLOW_MMAP, DONT_MASK, POSIX_ACL, SETXATTR_EXT};
         let mut c = pavo_fuse::InitConfig::default();
         c.want |= POSIX_ACL | DONT_MASK | SETXATTR_EXT;
+        if self.integrity() == crate::integrity::Integrity::Full {
+            // Direct I/O files must still mmap: git maps packs and the index.
+            c.want |= DIRECT_IO_ALLOW_MMAP;
+        }
         c
     }
 
@@ -1674,7 +1696,7 @@ impl Filesystem for Pavo {
         }
     }
 
-    fn write(&self, _ctx: &Ctx, ino: u64, _fh: u64, offset: u64, data: &[u8], _wflags: u32, flags: u32) -> Result<u32> {
+    fn write(&self, ctx: &Ctx, ino: u64, _fh: u64, offset: u64, data: &[u8], _wflags: u32, flags: u32) -> Result<u32> {
         self.ensure_class(ino)?;
         let rule = self.rule_path(ino);
         let _rule_guard = rule.as_ref().map(|_| self.rule_lock.lock().unwrap());
@@ -1712,7 +1734,7 @@ impl Filesystem for Pavo {
                     if !self.repair_block(ino, c.block)? {
                         return Err(Errno::EIO);
                     }
-                    return self.write(_ctx, ino, _fh, offset, data, _wflags, flags);
+                    return self.write(ctx, ino, _fh, offset, data, _wflags, flags);
                 }
             }
             let size = m.size();
@@ -1720,11 +1742,39 @@ impl Filesystem for Pavo {
             st.size = size;
             st.mtime = t;
             st.ctime = t;
+            // An unprivileged write clears setuid, and setgid when the file
+            // is group-executable or the writer is not in its group (the
+            // VFS rule). The kernel does this for cached writes, not for
+            // direct I/O ones (integrity=full); again here is harmless.
+            let kill = if ctx.uid != 0 && st.mode & (libc::S_ISUID | libc::S_ISGID) != 0 {
+                let mut m = st.mode & !libc::S_ISUID;
+                if st.mode & libc::S_IXGRP != 0 || !caller_in_group(ctx, st.gid) {
+                    m &= !libc::S_ISGID;
+                }
+                (m != st.mode).then_some(m)
+            } else {
+                None
+            };
+            if let Some(m) = kill {
+                st.mode = m;
+            }
             path = ns.path_of(ino);
             if Self::logs(&mut st) && st.nlink > 0 {
                 if let Some(path) = path.clone() {
-                    let rec = Record::Write { path, obj: st.obj, offset, mtime: ts(t), data: data.to_vec() };
-                    self.emit(&mut deferred, vec![rec])?;
+                    let mut recs = vec![Record::Write { path: path.clone(), obj: st.obj, offset, mtime: ts(t), data: data.to_vec() }];
+                    if let Some(m) = kill {
+                        recs.push(Record::SetAttr {
+                            path,
+                            obj: st.obj,
+                            mode: Some(m & 0o7777),
+                            uid: None,
+                            gid: None,
+                            size: None,
+                            atime: None,
+                            mtime: Some(ts(t)),
+                        });
+                    }
+                    self.emit(&mut deferred, recs)?;
                 }
             }
             n = data.len() as u32;
@@ -2687,6 +2737,19 @@ const SPILLING: &[u8] = b".pavo/spilling";
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Whether the requesting process has `gid` as its group or a supplementary
+/// one (/proc/<pid>/status; unreadable counts as not).
+fn caller_in_group(ctx: &Ctx, gid: u32) -> bool {
+    if ctx.gid == gid {
+        return true;
+    }
+    std::fs::read_to_string(format!("/proc/{}/status", ctx.pid)).is_ok_and(|s| {
+        s.lines()
+            .find_map(|l| l.strip_prefix("Groups:"))
+            .is_some_and(|g| g.split_whitespace().any(|x| x.parse() == Ok(gid)))
+    })
 }
 
 fn join_path(dir: &[u8], name: &[u8]) -> Vec<u8> {

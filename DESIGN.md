@@ -377,6 +377,12 @@ The guarantees:
   without PAVO.
 - **`serve` and the page cache.** At `serve`, a verified read also fills the
   FUSE page cache, and later hits on that cache are kernel memory.
+- **As built (v0.1).** ECC detection, the `integrity=` option (`pavo mount
+  -o integrity=...`), the no-ECC warning, and `full`'s FOPEN_DIRECT_IO with
+  FUSE_DIRECT_IO_ALLOW_MMAP (git maps packs and the index). `persist`
+  behaves as `serve` until passthrough exists. Direct-I/O writes skip the
+  kernel's setuid/setgid clearing, so `pavod` applies the VFS rule to every
+  unprivileged write itself (pjdfstest chmod/12.t at `full`).
 - **What `full` still misses.** Apart from the short window before a
   request's CRC pass (§10.1), mmap is the one gap in the RAM tier. An mmap of a
   direct-I/O file (FUSE_DIRECT_IO_ALLOW_MMAP) is served from the page cache, so
