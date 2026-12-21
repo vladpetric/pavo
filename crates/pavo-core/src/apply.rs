@@ -246,8 +246,18 @@ fn apply_one(lower: &Lower, lsn: u64, rec: &Record, dirty: &Dirty) -> io::Result
                 // Anything else here is a stale copy of an ignored object
                 // (the overlay saw the name free, and replay is exact up to
                 // one operation, rule 1). A directory keeps its contents and
-                // takes over the identity; anything else is replaced.
+                // takes over the identity, its attributes reset as a fresh
+                // create would have them (the records after this one set the
+                // xattrs it has); anything else is replaced.
                 if st.st_mode & libc::S_IFMT == libc::S_IFDIR && *kind == Kind::Dir {
+                    for x in sys::listxattrat(dir.as_fd(), &name)? {
+                        if !x.starts_with(crate::lower::RESERVED_PREFIX) {
+                            match sys::removexattrat(dir.as_fd(), &name, &cstr(&x)?) {
+                                Err(e) if e.raw_os_error() == Some(libc::ENODATA) => {}
+                                r => r?,
+                            }
+                        }
+                    }
                     Lower::set_id(dir.as_fd(), &name, obj.id)?;
                     let dfd = std::os::fd::AsRawFd::as_raw_fd(&dir);
                     // SAFETY: valid C string and descriptor.
