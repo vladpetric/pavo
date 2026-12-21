@@ -807,6 +807,10 @@ found real bugs; their messages in the git log name them.
     them (stats, opens, writes, unlinks, closes) from a single-threaded
     git, some 35 µs each. git's parallel checkout overlaps them:
     recommend `checkout.workers` (§11).
+  - Negative entries: a name `lookup` does not find is cached by the
+    kernel (node id 0, the entry TTL), which the 24 h positive TTL already
+    assumes is safe (every change comes through the mount). No effect on
+    checkout, whose misses are all first probes.
 - **Lower filesystems.** Everything above ran over ext4 unless it says
   otherwise. Over ZFS (`PAVO_LOWER_FS=zfs` in the crash and power-cut
   tests, `PAVO_XFS_BASE` on ZFS datasets for xfstests; pools made with

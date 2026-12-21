@@ -224,6 +224,11 @@ pub struct InitConfig {
     pub time_gran: u32,
     /// For FUSE_PASSTHROUGH: 1 when backing files are on a non-stacked fs.
     pub max_stack_depth: u32,
+    /// How long the kernel may cache a name `lookup` did not find (ENOENT
+    /// goes out as an entry with node id 0). Zero: not at all. Only for a
+    /// filesystem whose namespace changes through the mount alone; the
+    /// kernel drops a cached miss when it creates the name.
+    pub negative_ttl: std::time::Duration,
 }
 
 impl Default for InitConfig {
@@ -245,6 +250,7 @@ impl Default for InitConfig {
             congestion_threshold: 48,
             time_gran: 1,
             max_stack_depth: 0,
+            negative_ttl: std::time::Duration::ZERO,
         }
     }
 }

@@ -9,7 +9,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 #[derive(Clone, Debug)]
 pub struct MountOptions {
@@ -49,6 +50,8 @@ pub struct Channel {
     invalidating: AtomicUsize,
     /// FUSE_SETXATTR_EXT was granted: SETXATTR has the longer layout.
     setxattr_ext: AtomicBool,
+    /// `InitConfig::negative_ttl`, in nanoseconds.
+    negative_ttl: AtomicU64,
 }
 
 impl Channel {
@@ -153,6 +156,7 @@ impl Session {
                 workers: AtomicUsize::new(1),
                 invalidating: AtomicUsize::new(0),
                 setxattr_ext: AtomicBool::new(false),
+                negative_ttl: AtomicU64::new(0),
             }),
             mountpoint: mountpoint.to_path_buf(),
         })
@@ -337,7 +341,22 @@ impl<F: Filesystem> Worker<F> {
                 self.reply_empty(u, Ok(()));
                 return Served::Unmounted;
             }
-            Op::Lookup { name } => self.reply_pod(u, fs.lookup(&ctx, ino, name).map(|e| e.to_abi())),
+            Op::Lookup { name } => {
+                let neg = self.ch.negative_ttl.load(Ordering::Relaxed);
+                let r = match fs.lookup(&ctx, ino, name) {
+                    Err(Errno::ENOENT) if neg > 0 => {
+                        // Node id 0: a miss the kernel caches for entry_valid.
+                        let ttl = Duration::from_nanos(neg);
+                        Ok(abi::EntryOut {
+                            entry_valid: ttl.as_secs(),
+                            entry_valid_nsec: ttl.subsec_nanos(),
+                            ..Default::default()
+                        })
+                    }
+                    r => r.map(|e| e.to_abi()),
+                };
+                self.reply_pod(u, r)
+            }
             Op::Forget { nlookup } => fs.forget(ino, nlookup),
             Op::BatchForget { items } => {
                 for it in items {
@@ -505,6 +524,7 @@ impl<F: Filesystem> Worker<F> {
         }
         let granted = cfg.want & offered;
         self.ch.setxattr_ext.store(granted & abi::init_flags::SETXATTR_EXT != 0, Ordering::Relaxed);
+        self.ch.negative_ttl.store(cfg.negative_ttl.as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
         let out = abi::InitOut {
             major: abi::KERNEL_VERSION,
             minor: arg.minor.min(abi::KERNEL_MINOR_VERSION),

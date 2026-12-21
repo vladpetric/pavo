@@ -1697,6 +1697,9 @@ impl Filesystem for Pavo {
         use pavo_fuse::abi::init_flags::{DONT_MASK, PASSTHROUGH, POSIX_ACL, SETXATTR_EXT};
         let mut c = pavo_fuse::InitConfig::default();
         c.want |= POSIX_ACL | DONT_MASK | SETXATTR_EXT;
+        // Every change comes through the mount, so a miss stays one (git
+        // probes many names that do not exist).
+        c.negative_ttl = TTL;
         if self.passthrough_wanted.load(Ordering::Relaxed) {
             c.want |= PASSTHROUGH;
             // Backing files are memfds, on tmpfs: not a stacked filesystem.
