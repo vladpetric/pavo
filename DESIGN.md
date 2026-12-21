@@ -496,9 +496,14 @@ found real bugs; their messages in the git log name them.
   volatile write cache may persist. Then recovery and the same oracle.
   (Killing the VM is not a power-cut test: with `cache=none` every completed
   guest write survives it.)
-- **Integrity (to do).** A debug interface flips bits in RAM-tier blocks, in
-  CRCs and in metadata; each flip must be detected and repaired or reported
-  (§10.4), and none may reach the log or the lower filesystem.
+- **Integrity** (`integrity.sh`). Through debug hooks (`pavo mount
+  --debug-hooks`: `trusted.pavo.debug.{flip,crc,scrub,stats}`), bits are
+  flipped in RAM-tier data and CRCs, the kernel page cache is dropped, and:
+  a persistent file reads correctly (repaired from the lower copy, data or
+  CRC); an ignored file returns EIO and is left out of the spill; the
+  scrubber repairs a flip by itself; a partial write into a corrupt block
+  repairs it first; after a clean unmount the lower copies are exact. (Not
+  yet: flips in in-memory metadata.)
 - **Benchmarks (to do).** Against native ext4 and ZFS, tmpfs and overlayfs,
   with a control arm: `git status` and `git checkout` on Linux-sized and
   Chromium-sized repos, a large C build, a cargo build.
