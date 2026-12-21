@@ -212,6 +212,7 @@ fn run(cli: Cli) -> Result<(), String> {
             fs.set_integrity(integrity);
             let session = Session::mount(&mountpoint, &opts)
                 .map_err(|e| format!("mount {}: {e}", mountpoint.display()))?;
+            fs.set_channel(session.channel());
             let ppid = unsafe { libc::getppid() };
             let parent = std::fs::read(format!("/proc/{ppid}/cmdline"))
                 .map(|b| String::from_utf8_lossy(&b).replace('\0', " "))

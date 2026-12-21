@@ -232,6 +232,9 @@ pub struct Pavo {
     debug_hooks: std::sync::atomic::AtomicBool,
     /// DESIGN.md §10.2; set before the session starts.
     integrity: Mutex<crate::integrity::Integrity>,
+    /// For telling the kernel what pavod changed on its own (set once the
+    /// session is mounted; absent in tests without FUSE).
+    channel: std::sync::OnceLock<Arc<pavo_fuse::Channel>>,
     pub counters: Counters,
 }
 
@@ -276,6 +279,7 @@ impl Pavo {
             rule_lock: Mutex::new(()),
             debug_hooks: std::sync::atomic::AtomicBool::new(false),
             integrity: Mutex::new(crate::integrity::Integrity::Serve),
+            channel: std::sync::OnceLock::new(),
             counters: Counters::default(),
         };
         let mut rst = Self::state_from_stat(&st, Kind::Dir, Obj { id: 0, base: true });
@@ -900,6 +904,10 @@ impl Pavo {
 
     pub fn integrity(&self) -> crate::integrity::Integrity {
         *self.integrity.lock().unwrap()
+    }
+
+    pub fn set_channel(&self, ch: Arc<pavo_fuse::Channel>) {
+        let _ = self.channel.set(ch);
     }
 
     /// Repairs a RAM-tier block that failed its CRC (DESIGN.md §10.4), from
@@ -1703,6 +1711,7 @@ impl Filesystem for Pavo {
         let mut deferred = rule.as_ref().map(|_| Vec::new());
         let path;
         let n;
+        let killed;
         {
             let ns = self.ns.read().unwrap();
             let node = self.node(ino)?;
@@ -1778,6 +1787,15 @@ impl Filesystem for Pavo {
                 }
             }
             n = data.len() as u32;
+            killed = kill.is_some();
+        }
+        if killed {
+            // The kernel refreshes size and times after a direct write, not
+            // the mode it caches: drop its attributes (no pages, so nothing
+            // waits on a read this worker would have to serve).
+            if let Some(ch) = self.channel.get() {
+                let _ = ch.inval_inode(ino, -1, 0);
+            }
         }
         if let (Some(p), Some(d)) = (path, deferred) {
             self.rules_changed(&mut self.ns.write().unwrap(), &p, d)?;
