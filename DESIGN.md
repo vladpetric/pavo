@@ -536,8 +536,11 @@ found real bugs; their messages in the git log name them.
   per inode and every durable log length, recovery must land on a state the
   overlay passed through, no older than the last fsync. It also reruns with
   each rule of §8 switched off and must then find a counterexample, so the
-  model is shown strong enough to catch what each rule prevents. N = 4 (34k
-  sequences) passes; it found rule 4.
+  model is shown strong enough to catch what each rule prevents. Starts
+  include pre-PAVO hard links and an ignored file changed in RAM, whose
+  adoption needs create-replaces. N = 4 (39k sequences) passes, and every
+  rule (marker, fdatasync before moves, stamping, create-replaces, object
+  marks) is shown necessary; it found rule 4.
 - **POSIX conformance.** pjdfstest: 8798 of 8798 pass.
 - **xfstests** through `/sbin/mount.fuse.pavo` (FSTYP=fuse), on an ext4 lower
   made with `ea_inode` (64 KiB xattr values, which xfstests expects of FUSE);

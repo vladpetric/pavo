@@ -284,13 +284,16 @@ def recover (rules : Rules) (l : Lower) (rs : List Rec) (ckpt durable : Nat) : L
 def NAMES : List Name := [0, 1, 2]
 
 /-- The lower state shows the overlay state: the same names, the same data
-under them, and two names share an inode exactly when they share an object. -/
-def agrees (l : Lower) (s : Spec) : Bool :=
+under them, and two names share an inode exactly when they share an object.
+Names in `junk` may hold a stale object while the overlay has none there (an
+ignored name's leftover, which the crash property does not cover). -/
+def agrees (l : Lower) (s : Spec) (junk : List Name := []) : Bool :=
   NAMES.all (fun n =>
     let li := lookup l.names n
     let so := lookup s.names n
     match li, so with
     | none, none => true
+    | some _, none => junk.contains n
     | some i, some o => (l.inode i).data == (lookup s.data o).getD 0
     | _, _ => false) &&
   NAMES.all (fun a => NAMES.all (fun b =>

@@ -21,6 +21,9 @@ inductive Op where
   | rename (a b : Name)
   | link (a b : Name)
   | fsync
+  /-- A rule change makes an ignored name kept: the file there, changed in
+  RAM while ignored, is logged in full under a fresh identity (DESIGN §7). -/
+  | adopt (n : Name)
 deriving Repr, DecidableEq, Inhabited
 
 structure Overlay where
@@ -29,33 +32,38 @@ structure Overlay where
   nextVal : Nat
   /-- Objects that predate PAVO (their records say `base`). -/
   base : List Oid
+  /-- Ignored names: each holds a file whose content (in RAM) is newer than
+  its stale lower copy. Other operations leave these names alone. -/
+  hidden : List (Name × Nat) := []
 deriving Repr, Inhabited
 
 def Overlay.obj (o : Overlay) (oid : Oid) : Obj := { oid, base := o.base.contains oid }
 
-/-- One operation: none if it fails (as the overlay would refuse it), else the
-record it logs (fsync logs none) and the next overlay state. -/
-def Overlay.step (o : Overlay) : Op → Option (Option Rec × Overlay)
+def Overlay.free (o : Overlay) (n : Name) : Bool :=
+  (lookup o.spec.names n).isNone && (lookup o.hidden n).isNone
+
+/-- One operation: none if it fails (as the overlay would refuse it, or it
+touches an ignored name), else the records it logs and the next state. -/
+def Overlay.step (o : Overlay) : Op → Option (List Rec × Overlay)
   | .create n =>
-    if (lookup o.spec.names n).isSome then none
+    if !o.free n then none
     else
-      let obj := o.obj o.nextOid
-      let r := Rec.create n obj
-      some (some r, { o with spec := o.spec.apply r, nextOid := o.nextOid + 1 })
+      let r := Rec.create n (o.obj o.nextOid)
+      some ([r], { o with spec := o.spec.apply r, nextOid := o.nextOid + 1 })
   | .write n =>
     match lookup o.spec.names n with
     | none => none
     | some oid =>
       let r := Rec.write n (o.obj oid) o.nextVal
-      some (some r, { o with spec := o.spec.apply r, nextVal := o.nextVal + 1 })
+      some ([r], { o with spec := o.spec.apply r, nextVal := o.nextVal + 1 })
   | .unlink n =>
     match lookup o.spec.names n with
     | none => none
     | some oid =>
       let r := Rec.remove n (o.obj oid)
-      some (some r, { o with spec := o.spec.apply r })
+      some ([r], { o with spec := o.spec.apply r })
   | .rename a b =>
-    if a == b then none
+    if a == b || (lookup o.hidden b).isSome then none
     else match lookup o.spec.names a with
       | none => none
       | some oid =>
@@ -64,20 +72,28 @@ def Overlay.step (o : Overlay) : Op → Option (Option Rec × Overlay)
         if rep == some oid then none
         else
           let r := Rec.rename a b (o.obj oid) (rep.map o.obj)
-          some (some r, { o with spec := o.spec.apply r })
+          some ([r], { o with spec := o.spec.apply r })
   | .link a b =>
-    if a == b then none
-    else match lookup o.spec.names a, lookup o.spec.names b with
-      | some oid, none =>
+    if a == b || !o.free b then none
+    else match lookup o.spec.names a with
+      | some oid =>
         let r := Rec.link a b (o.obj oid)
-        some (some r, { o with spec := o.spec.apply r })
-      | _, _ => none
-  | .fsync => some (none, o)
+        some ([r], { o with spec := o.spec.apply r })
+      | none => none
+  | .fsync => some ([], o)
+  | .adopt n =>
+    match lookup o.hidden n with
+    | none => none
+    | some v =>
+      let obj := o.obj o.nextOid
+      let rs := [Rec.create n obj, Rec.write n obj v]
+      some (rs, { o with spec := rs.foldl Spec.apply o.spec, nextOid := o.nextOid + 1,
+                         hidden := o.hidden.filter (·.1 != n) })
 
 def allOps : List Op :=
   NAMES.map .create ++ NAMES.map .write ++ NAMES.map .unlink ++
   (NAMES.flatMap fun a => NAMES.map fun b => Op.rename a b) ++
-  (NAMES.flatMap fun a => NAMES.map fun b => Op.link a b) ++ [.fsync]
+  (NAMES.flatMap fun a => NAMES.map fun b => Op.link a b) ++ [.fsync] ++ NAMES.map .adopt
 
 /-- A starting point: the lower filesystem before PAVO and the overlay's view
 of it. -/
@@ -85,6 +101,8 @@ structure Start where
   name : String
   lower : Lower
   overlay : Overlay
+  /-- Lower names holding stale objects the overlay does not show. -/
+  junk : List Name := []
 
 def starts : List Start :=
   [ { name := "one pre-PAVO file"
@@ -97,23 +115,15 @@ def starts : List Start :=
       lower := { names := [(0, 0), (1, 1)], inodes := [(0, { id := none, data := 7 }), (1, { id := none, data := 8 })],
                  nextIno := 2, marker := 0 }
       overlay := { spec := { names := [(0, 100), (1, 101)], data := [(100, 7), (101, 8)] }, nextOid := 200, nextVal := 1,
-                   base := [100, 101] } } ]
-
-/-- Every valid operation sequence of length exactly `len`. -/
-partial def sequences (o : Overlay) (len : Nat) : List (List Op × List Rec × Nat) :=
-  -- (ops, records, records before the last fsync)
-  if len == 0 then [([], [], 0)]
-  else
-    allOps.flatMap fun op =>
-      match o.step op with
-      | none => []
-      | some (r, o') =>
-        (sequences o' (len - 1)).map fun (ops, rs, f) =>
-          let rs' := r.toList ++ rs
-          -- The fsync point counts records before the last fsync.
-          let f' := if op == .fsync then (if rs.isEmpty && f == 0 then rs'.length else f + r.toList.length)
-                    else f + r.toList.length
-          (op :: ops, rs', if op == .fsync && f == 0 && !ops.contains .fsync then rs'.length else f')
+                   base := [100, 101] } },
+    -- An ignored file whose lower copy is stale (changed in RAM while
+    -- ignored): adopting it must replace that copy (create-replaces).
+    { name := "a pre-PAVO file and an ignored file changed in RAM"
+      lower := { names := [(0, 0), (2, 1)], inodes := [(0, { id := none, data := 7 }), (1, { id := none, data := 9 })],
+                 nextIno := 2, marker := 0 }
+      overlay := { spec := { names := [(0, 100)], data := [(100, 7)] }, nextOid := 200, nextVal := 1, base := [100],
+                   hidden := [(2, 5)] }
+      junk := [2] } ]
 
 /-- The records before the last fsync in `ops`. -/
 def fsyncPoint (o : Overlay) (ops : List Op) : Nat := Id.run do
@@ -123,9 +133,9 @@ def fsyncPoint (o : Overlay) (ops : List Op) : Nat := Id.run do
   for op in ops do
     match cur.step op with
     | none => pure ()
-    | some (r, o') =>
+    | some (rs, o') =>
       cur := o'
-      count := count + r.toList.length
+      count := count + rs.length
       if op == .fsync then point := count
   return point
 
@@ -135,9 +145,9 @@ def records (o : Overlay) (ops : List Op) : List Rec := Id.run do
   for op in ops do
     match cur.step op with
     | none => pure ()
-    | some (r, o') =>
+    | some (rs, o') =>
       cur := o'
-      out := out ++ r.toList
+      out := out ++ rs
   return out
 
 /-- Valid sequences up to `len` operations. -/
@@ -176,7 +186,7 @@ def checkSeq (rules : Rules) (st : Start) (ops : List Op) : Option Counterexampl
       for (crashed, ckptLsn) in crashStates st.lower trace p do
         for d in [max started f:rs.length + 1] do
           let rec_ := recover rules crashed rs ckptLsn d
-          let ok := (List.range (d + 1)).any fun k => k >= f && agrees rec_ (specAfter st.overlay.spec rs k)
+          let ok := (List.range (d + 1)).any fun k => k >= f && agrees rec_ (specAfter st.overlay.spec rs k) st.junk
           if !ok then
             return some { start := st.name, ops, recs := rs, ckpt := ck, crashAfter := p, durable := d, crashed, recovered := rec_ }
   return none
