@@ -3181,9 +3181,18 @@ impl Pavo {
         sys::fdatasync(mfd.as_fd())?;
         drop(mfd);
         self.lower.syncfs()?;
-        let ctx = |what: &str, p: &[u8], e: io::Error| io::Error::new(e.kind(), format!("{what} {}: {e}", String::from_utf8_lossy(p)));
+        // One entry that fails is reported and left out; the spill goes on.
+        // Stopping would leave the marker, and recovery would then discard
+        // every ignored file the spill had written.
+        let mut failed = 0u64;
+        let note = |failed: &mut u64, what: &str, p: &[u8], e: io::Error| {
+            log::error!("spill: {what} {}: {e}", String::from_utf8_lossy(p));
+            *failed += 1;
+        };
         for p in &deletes {
-            remove_lower(&self.lower, p).map_err(|e| ctx("deleting", p, e))?;
+            if let Err(e) = remove_lower(&self.lower, p) {
+                note(&mut failed, "deleting", p, e);
+            }
         }
         let mut written: HashMap<u64, Vec<u8>> = HashMap::new();
         // Persistent files are in the lower filesystem under their kept
@@ -3197,18 +3206,24 @@ impl Pavo {
         }
         written.extend(persistent_in_subtrees);
         for (ino, path) in &subtrees {
-            self.spill_subtree(&ns, *ino, path, &mut written).map_err(|e| ctx("writing", path, e))?;
+            if let Err(e) = self.spill_subtree(&ns, *ino, path, &mut written, &mut failed) {
+                note(&mut failed, "writing", path, e);
+            }
         }
         // Links to kept copies, once every directory they go into exists.
         for (ino, path) in &later_links {
-            self.spill_link(*ino, path, &written).map_err(|e| ctx("linking", path, e))?;
+            if let Err(e) = self.spill_link(*ino, path, &written) {
+                note(&mut failed, "linking", path, e);
+            }
         }
         for ino in touch {
             if let Some(path) = ns.path_of(ino) {
                 let node = self.node(ino).map_err(errno_io)?;
                 let st = node.st.lock().unwrap();
-                let (dir, name) = self.lower.parent(&path)?;
-                set_attrs(dir.as_fd(), &name, node.kind, &st)?;
+                let r = self.lower.parent(&path).and_then(|(dir, name)| set_attrs(dir.as_fd(), &name, node.kind, &st));
+                if let Err(e) = r {
+                    note(&mut failed, "setting attributes of", &path, e);
+                }
             }
         }
         self.lower.syncfs()?;
@@ -3216,6 +3231,9 @@ impl Pavo {
         // SAFETY: valid C string.
         sys::cvt(unsafe { libc::unlinkat(std::os::fd::AsRawFd::as_raw_fd(&self.lower.root()), c.as_ptr(), 0) })?;
         self.lower.syncfs()?;
+        if failed > 0 {
+            return Err(io::Error::other(format!("{failed} entries could not be spilled (see above); the rest were")));
+        }
         Ok(())
     }
 
@@ -3237,7 +3255,14 @@ impl Pavo {
         Ok(())
     }
 
-    fn spill_subtree(&self, ns: &Ns, ino: u64, path: &[u8], written: &mut HashMap<u64, Vec<u8>>) -> io::Result<()> {
+    fn spill_subtree(
+        &self,
+        ns: &Ns,
+        ino: u64,
+        path: &[u8],
+        written: &mut HashMap<u64, Vec<u8>>,
+        failed: &mut u64,
+    ) -> io::Result<()> {
         let node = self.node(ino).map_err(errno_io)?;
         let (dir, name) = self.lower.parent(path)?;
         let dfd = std::os::fd::AsRawFd::as_raw_fd(&dir);
@@ -3334,7 +3359,11 @@ impl Pavo {
                 .unwrap_or_default();
             drop(st);
             for (n, child) in children {
-                self.spill_subtree(ns, child, &join_path(path, &n), written)?;
+                let p = join_path(path, &n);
+                if let Err(e) = self.spill_subtree(ns, child, &p, written, failed) {
+                    log::error!("spill: writing {}: {e}", String::from_utf8_lossy(&p));
+                    *failed += 1;
+                }
             }
             let st = node.st.lock().unwrap();
             return set_attrs(dir.as_fd(), &name, node.kind, &st);

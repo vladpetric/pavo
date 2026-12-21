@@ -257,3 +257,29 @@ fn spill_moves_staged_files_into_place() {
     assert_eq!(std::fs::metadata(lower.join("ign1")).unwrap().ino(), std::fs::metadata(lower.join("ign1b")).unwrap().ino());
     assert!(staged(&m.dir).is_empty(), "moved, not copied");
 }
+
+/// One entry that cannot be spilled is reported and left out; the rest of
+/// the spill still lands, and no torn-spill marker stays behind for
+/// recovery to discard it all with.
+#[test]
+fn spill_goes_on_past_a_failing_entry() {
+    if !root() {
+        return;
+    }
+    let mut m = mount("spillfail", true);
+    let fs = &m.fs;
+    let c = ctx();
+    let ip = put(fs, "p", b"persistent");
+    // An ignored name for the persistent file: the spill links it to `p`.
+    fs.link(&c, ip, ROOT, OsStr::new("ign-link")).unwrap();
+    put(fs, "ign-other", b"other");
+    m.log.wait_applied(m.log.head()).unwrap();
+    // Behind PAVO's back (which the contract forbids): the kept copy goes.
+    std::fs::remove_file(m.dir.join("lower/p")).unwrap();
+    m.wb.take().unwrap().finish();
+    let e = fs.spill().unwrap_err();
+    assert!(e.to_string().contains("could not be spilled"), "{e}");
+    let lower = m.dir.join("lower");
+    assert_eq!(std::fs::read(lower.join("ign-other")).unwrap(), b"other");
+    assert!(!lower.join(".pavo/spilling").exists(), "no torn spill left");
+}
