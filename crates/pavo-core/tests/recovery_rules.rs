@@ -176,3 +176,49 @@ fn replay_restores_the_size_below_the_mark() {
     assert_eq!(&got[10..13], b"one");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A write that crosses into a new block is logged as two records, the
+/// first carrying the size between them. Skipped below the object's mark,
+/// neither may set its own size: the first would cut off what the second
+/// wrote, and the second would grow the file back zero-filled (the crash
+/// test found it: a hard link renamed after the write). The mark's size is
+/// the one that holds.
+#[test]
+fn replay_below_the_mark_keeps_a_write_logged_in_pieces() {
+    if !root() {
+        return;
+    }
+    let dir = scratch("size-pieces");
+    std::fs::write(dir.join("lower/a"), vec![b'x'; 3000]).unwrap();
+    std::fs::hard_link(dir.join("lower/a"), dir.join("lower/b")).unwrap();
+    let obj = Obj { id: 17, base: true };
+    let piece = |offset: u64, n: usize, byte: u8, size: u64| Record::Write {
+        path: "a".into(),
+        obj,
+        offset,
+        mtime: Time::default(),
+        data: vec![byte; n],
+        size: Some(size),
+    };
+    let recs = vec![
+        piece(2000, 2096, b'y', 4096),
+        piece(4096, 3000, b'z', 7096),
+        Record::Rename {
+            from: "b".into(),
+            to: "c".into(),
+            obj,
+            replaced: None,
+            exchange: false,
+            moves_dir: false,
+            from_parent_mtime: Time::default(),
+            to_parent_mtime: Time::default(),
+        },
+    ];
+    writeback_then_replay(&dir, recs);
+    let got = std::fs::read(dir.join("lower/a")).unwrap();
+    assert_eq!(got.len(), 7096);
+    assert!(got[..2000].iter().all(|&b| b == b'x'));
+    assert!(got[2000..4096].iter().all(|&b| b == b'y'));
+    assert!(got[4096..].iter().all(|&b| b == b'z'), "the second piece survives the first one's skip");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

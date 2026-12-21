@@ -107,7 +107,8 @@ fn sync_file(lower: &Lower, dir: BorrowedFd, name: &CStr, obj: Obj, dirty: &Dirt
         let fd: OwnedFd = unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) };
         sys::fdatasync(fd.as_fd())?;
     }
-    match lower.set_obj_lsn(dir, name, lsn) {
+    let size = (kind == libc::S_IFREG).then_some(st.st_size as u64);
+    match lower.set_obj_lsn(dir, name, lsn, size) {
         // Some filesystems refuse xattrs on symlinks. There, a symlink's old
         // attribute change can replay after a crash; ext4 and xfs allow it.
         Err(e) if kind == libc::S_IFLNK && matches!(e.raw_os_error(), Some(libc::EPERM | libc::ENOTSUP)) => Ok(()),
@@ -252,6 +253,22 @@ fn apply_one(lower: &Lower, lsn: u64, rec: &Record, dirty: &Dirty) -> io::Result
     use Outcome::*;
     // Rule 4: an object record below the object's lsn mark is already durable.
     let marked = |dir: BorrowedFd, name: &CStr| -> io::Result<bool> { Ok(lsn < lower.obj_lsn(dir, name)?) };
+    // A data or size record below the mark: the file is put back at its size
+    // as of the mark, which the lower filesystem may have grown behind our
+    // back since (fix_size). Not at the record's own size: that is right
+    // only as of the record, and an object's records come in pieces (a
+    // write into a new block is two), so a skipped record's size would cut
+    // off what later skipped ones wrote (the crash test found it).
+    let below_mark = |dir: BorrowedFd, name: &CStr| -> io::Result<bool> {
+        let (mark, size) = lower.obj_mark(dir, name)?;
+        if lsn >= mark {
+            return Ok(false);
+        }
+        if let Some(fd) = open_regular(dir, name)? {
+            fix_size(fd.as_fd(), size)?;
+        }
+        Ok(true)
+    };
     match rec {
         Record::Pad { .. } => Ok(Skipped("pad")),
 
@@ -443,7 +460,8 @@ fn apply_one(lower: &Lower, lsn: u64, rec: &Record, dirty: &Dirty) -> io::Result
             if !Lower::matches(dir.as_fd(), &name, *obj)? {
                 return Ok(Skipped("not the object"));
             }
-            if marked(dir.as_fd(), &name)? {
+            let skip = if size.is_some() { below_mark(dir.as_fd(), &name)? } else { marked(dir.as_fd(), &name)? };
+            if skip {
                 return Ok(Skipped("below the object's lsn mark"));
             }
             let dfd = std::os::fd::AsRawFd::as_raw_fd(&dir);
@@ -476,12 +494,7 @@ fn apply_one(lower: &Lower, lsn: u64, rec: &Record, dirty: &Dirty) -> io::Result
             if !Lower::matches(dir.as_fd(), &name, *obj)? {
                 return Ok(Skipped("not the object"));
             }
-            if marked(dir.as_fd(), &name)? {
-                // Already there, but the size may still have been grown
-                // under it since (fix_size); this record's is right as of it.
-                if let Some(fd) = open_regular(dir.as_fd(), &name)? {
-                    fix_size(fd.as_fd(), *size)?;
-                }
+            if below_mark(dir.as_fd(), &name)? {
                 return Ok(Skipped("below the object's lsn mark"));
             }
             let Some(fd) = open_regular(dir.as_fd(), &name)? else { return Ok(Skipped("not a regular file")) };
@@ -496,10 +509,7 @@ fn apply_one(lower: &Lower, lsn: u64, rec: &Record, dirty: &Dirty) -> io::Result
             if !Lower::matches(dir.as_fd(), &name, *obj)? {
                 return Ok(Skipped("not the object"));
             }
-            if marked(dir.as_fd(), &name)? {
-                if let Some(fd) = open_regular(dir.as_fd(), &name)? {
-                    fix_size(fd.as_fd(), *size)?;
-                }
+            if below_mark(dir.as_fd(), &name)? {
                 return Ok(Skipped("below the object's lsn mark"));
             }
             let Some(fd) = open_regular(dir.as_fd(), &name)? else { return Ok(Skipped("not a regular file")) };

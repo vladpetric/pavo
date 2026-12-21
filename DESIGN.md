@@ -368,11 +368,19 @@ change was made, so applied in order each one finds the right object.
      filesystem rebound to a fresh log ignores marks from the old one. Found
      by the model checker (`formal/`); the crash harness had not hit it.
 - **Sizes.** Write and fallocate records carry the file's size after them,
-  and applying one (in writeback or replay, also when the record is skipped
-  below the object's mark, once the object's id matches) puts the lower
-  file at that size if it is not. It always is, unless the lower filesystem
-  grew it behind PAVO's back: ZFS's intent-log replay does, after a power
-  cut (§13, Lower filesystems).
+  and applying one (in writeback or replay) puts the lower file at that
+  size if it is not. It always is, unless the lower filesystem grew it
+  behind PAVO's back: ZFS's intent-log replay does, after a power cut (§13,
+  Lower filesystems). A rule-4 mark carries the file's size when it was
+  set, which, with every record before it applied, is the size as of the
+  mark; a data or size record skipped below the mark puts the file back
+  at that size, never at its own. A record's own size is right only as of
+  that record, and one `write(2)` can be several records (the kernel's
+  page-cache path ends the first request at a page boundary), so restoring
+  a skipped record's size truncated what the next skipped piece had
+  written, and the next grew the file back zero-filled. The crash test
+  found that three times in some 340 rounds: a write crossing a page
+  boundary, then a hard link renamed or removed (which sets the mark).
 - **Checkpoint.** Every 4096 records or 500 ms: `syncfs(lower)`, then the
   superblock's checkpoint advances, freeing log space. On ZFS, syncfs only
   commits the intent log, so the checkpoint also waits until the pool has

@@ -147,23 +147,37 @@ impl Lower {
         let _ = self.log_uuid.set(uuid);
     }
 
-    /// The object's lsn mark (rule 4): the log's uuid, then the LSN. 0 when
-    /// it has none, or one from another log (the lower filesystem may have
-    /// been bound to a log before; its LSNs mean nothing to this one).
-    pub fn obj_lsn(&self, dir: BorrowedFd, name: &CStr) -> io::Result<u64> {
+    /// The object's lsn mark (rule 4): the log's uuid, the LSN, and for a
+    /// regular file its size when the mark was set. (0, None) when it has
+    /// none, or one from another log (the lower filesystem may have been
+    /// bound to a log before; its LSNs mean nothing to this one). Marks
+    /// from before sizes were kept have none.
+    pub fn obj_mark(&self, dir: BorrowedFd, name: &CStr) -> io::Result<(u64, Option<u64>)> {
         match (sys::getxattrat(dir, name, LSN_XATTR)?, self.log_uuid.get()) {
-            (Some(v), Some(uuid)) if v.len() == 24 && v[..16] == uuid[..] => {
-                Ok(u64::from_le_bytes(v[16..].try_into().unwrap()))
+            (Some(v), Some(uuid)) if (v.len() == 24 || v.len() == 32) && v[..16] == uuid[..] => {
+                let lsn = u64::from_le_bytes(v[16..24].try_into().unwrap());
+                let size = (v.len() == 32).then(|| u64::from_le_bytes(v[24..32].try_into().unwrap()));
+                Ok((lsn, size))
             }
-            _ => Ok(0),
+            _ => Ok((0, None)),
         }
     }
 
-    pub fn set_obj_lsn(&self, dir: BorrowedFd, name: &CStr, lsn: u64) -> io::Result<()> {
+    pub fn obj_lsn(&self, dir: BorrowedFd, name: &CStr) -> io::Result<u64> {
+        Ok(self.obj_mark(dir, name)?.0)
+    }
+
+    /// Marks the object with `lsn` and, for a regular file, its size now
+    /// (which, with every record before `lsn` applied, is its size as of
+    /// `lsn`).
+    pub fn set_obj_lsn(&self, dir: BorrowedFd, name: &CStr, lsn: u64, size: Option<u64>) -> io::Result<()> {
         let uuid = self.log_uuid.get().ok_or_else(|| io::Error::other("lower filesystem not bound to a log"))?;
-        let mut v = [0u8; 24];
-        v[..16].copy_from_slice(uuid);
-        v[16..].copy_from_slice(&lsn.to_le_bytes());
+        let mut v = Vec::with_capacity(32);
+        v.extend_from_slice(uuid);
+        v.extend_from_slice(&lsn.to_le_bytes());
+        if let Some(s) = size {
+            v.extend_from_slice(&s.to_le_bytes());
+        }
         sys::setxattrat(dir, name, LSN_XATTR, &v, 0)
     }
 
