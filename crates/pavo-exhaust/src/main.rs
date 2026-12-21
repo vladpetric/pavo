@@ -52,6 +52,8 @@ enum Op {
     Toggle(usize),
     /// Toggles the name in `.git/info/exclude` (two rule sources only).
     Exclude(usize),
+    /// Toggles xattr `user.x` on the file.
+    Xattr(usize),
 }
 
 fn two_sources() -> bool {
@@ -61,7 +63,7 @@ fn two_sources() -> bool {
 fn all_ops() -> Vec<Op> {
     let mut v = Vec::new();
     for i in 0..3 {
-        v.extend([Op::Create(i), Op::Write(i), Op::Unlink(i), Op::Toggle(i)]);
+        v.extend([Op::Create(i), Op::Write(i), Op::Unlink(i), Op::Toggle(i), Op::Xattr(i)]);
         if two_sources() {
             v.push(Op::Exclude(i));
         }
@@ -79,6 +81,8 @@ fn all_ops() -> Vec<Op> {
 struct Model {
     names: [Option<u32>; 3],
     data: HashMap<u32, String>,
+    /// Files with `user.x`.
+    xattr: HashSet<u32>,
     /// Per name, its `.gitignore` line: 0 none, 1 `/n`, 2 `!/n`.
     gi: [u8; 3],
     /// Names in `.git/info/exclude`.
@@ -129,6 +133,12 @@ impl Model {
             }
             Op::Toggle(i) => self.gi[i] = (self.gi[i] + 1) % if two_sources() { 3 } else { 2 },
             Op::Exclude(i) => self.excl ^= 1 << i,
+            Op::Xattr(i) => {
+                let Some(f) = self.names[i] else { return false };
+                if !self.xattr.remove(&f) {
+                    self.xattr.insert(f);
+                }
+            }
         }
         true
     }
@@ -186,7 +196,8 @@ fn starts() -> Vec<Start> {
 impl Start {
     fn model(&self) -> Model {
         let gi = std::array::from_fn(|i| (self.ignored >> i) & 1);
-        let mut m = Model { names: [None; 3], data: HashMap::new(), gi, excl: self.excl, next: 3, writes: 0 };
+        let mut m =
+            Model { names: [None; 3], data: HashMap::new(), xattr: HashSet::new(), gi, excl: self.excl, next: 3, writes: 0 };
         for i in 0..3 {
             if self.map[i] != 0 {
                 let f = self.map[i] as u32;
@@ -260,17 +271,32 @@ fn run(fs: &Pavo, op: Op, m: &Model) -> Result<(), String> {
         Op::Link(i, j) => fs.link(&c, ino(fs, NAMES[i]), ROOT, n(j)).map(|_| ()).map_err(|e| format!("{e:?}")),
         Op::Toggle(_) => overwrite(fs, ".gitignore", &m.rules()),
         Op::Exclude(_) => overwrite(fs, ".git/info/exclude", &m.exclude()),
+        Op::Xattr(i) => {
+            let f = ino(fs, NAMES[i]);
+            if m.xattr.contains(&m.names[i].unwrap()) {
+                fs.setxattr(&c, f, OsStr::new("user.x"), b"1", 0, 0).map_err(|e| format!("{e:?}"))
+            } else {
+                fs.removexattr(&c, f, OsStr::new("user.x")).map_err(|e| format!("{e:?}"))
+            }
+        }
     }
 }
 
 /// What the lower filesystem shows: the rules, and per name (inode, content).
-fn observe(dir: &Path) -> (String, String, [Option<(u64, String)>; 3]) {
+fn has_xattr(p: &Path) -> bool {
+    let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+    let mut b = [0u8; 8];
+    // SAFETY: valid C strings and buffer.
+    unsafe { libc::lgetxattr(c.as_ptr(), c"user.x".as_ptr(), b.as_mut_ptr().cast(), b.len()) >= 0 }
+}
+
+fn observe(dir: &Path) -> (String, String, [Option<(u64, String, bool)>; 3]) {
     let rules = fs::read_to_string(dir.join(".gitignore")).unwrap_or_else(|_| "<missing>".into());
     let exclude = fs::read_to_string(dir.join(".git/info/exclude")).unwrap_or_else(|_| "<missing>".into());
     let names = std::array::from_fn(|i| {
         let p = dir.join(NAMES[i]);
         let md = fs::symlink_metadata(&p).ok()?;
-        Some((md.ino(), fs::read_to_string(&p).unwrap_or_else(|_| "<unreadable>".into())))
+        Some((md.ino(), fs::read_to_string(&p).unwrap_or_else(|_| "<unreadable>".into()), has_xattr(&p)))
     });
     (rules, exclude, names)
 }
@@ -288,13 +314,15 @@ fn compare(dir: &Path, m: &Model, all: bool) -> Result<(), String> {
     for &i in &checked {
         match (&got[i], m.names[i]) {
             (None, None) => {}
-            (Some((_, data)), Some(f)) if *data == m.data[&f] => {}
-            (g, f) => return Err(format!("{}: got {g:?}, want {:?}", NAMES[i], f.map(|f| &m.data[&f]))),
+            (Some((_, data, x)), Some(f)) if *data == m.data[&f] && *x == m.xattr.contains(&f) => {}
+            (g, f) => {
+                return Err(format!("{}: got {g:?}, want {:?}", NAMES[i], f.map(|f| (&m.data[&f], m.xattr.contains(&f)))));
+            }
         }
     }
     for &i in &checked {
         for &j in &checked {
-            if let (Some((x, _)), Some((y, _)), Some(p), Some(q)) = (&got[i], &got[j], m.names[i], m.names[j]) {
+            if let (Some((x, ..)), Some((y, ..)), Some(p), Some(q)) = (&got[i], &got[j], m.names[i], m.names[j]) {
                 if i < j && (x == y) != (p == q) {
                     return Err(format!("{} and {}: same inode {}, same file {}", NAMES[i], NAMES[j], x == y, p == q));
                 }
