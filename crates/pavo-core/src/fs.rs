@@ -62,6 +62,17 @@ struct Backing {
     staged: Option<Staged>,
 }
 
+/// A node open by passthrough to its memfd (DESIGN.md §12).
+struct Passthrough {
+    /// The kernel's backing id, released at the last close.
+    id: i32,
+    /// The memfd's (mtime, ctime) as last taken over: when they move, the
+    /// kernel wrote.
+    times: (Timespec, Timespec),
+    /// Adopted while open: the content is logged again at fsync and close.
+    relog: bool,
+}
+
 /// A file in `.pavo/staging` that only one node uses. Recovery removes
 /// any left behind, so ignored files still revert to the last spill.
 struct Staged {
@@ -128,6 +139,10 @@ struct NodeState {
     backing: Option<Backing>,
     /// `Pavo::clock` at the last read or write, for choosing what to evict.
     used: u32,
+    /// Open by passthrough; every open is, until the last closes. (Such an
+    /// open has no FOPEN_KEEP_CACHE, so the kernel drops the inode's cached
+    /// pages, and nothing caches them while it lasts.)
+    pt: Option<Passthrough>,
 }
 
 pub struct Node {
@@ -247,6 +262,9 @@ pub struct Counters {
     pub evicted_bytes: AtomicU64,
     /// Candidates whose lower copy did not match: left in RAM.
     pub evict_mismatch: AtomicU64,
+    /// Opens served by passthrough, and passthrough sessions started.
+    pub pt_opens: AtomicU64,
+    pub pt_sessions: AtomicU64,
 }
 
 pub struct Pavo {
@@ -277,6 +295,10 @@ pub struct Pavo {
     logged: Box<[AtomicU64]>,
     /// Coarse seconds since mount, for `NodeState::used` (`tick`).
     clock: std::sync::atomic::AtomicU32,
+    /// The kernel granted FUSE_PASSTHROUGH, and `-o passthrough=off` was
+    /// not given.
+    passthrough: std::sync::atomic::AtomicBool,
+    passthrough_wanted: std::sync::atomic::AtomicBool,
     pub counters: Counters,
 }
 
@@ -324,6 +346,8 @@ impl Pavo {
             channel: std::sync::OnceLock::new(),
             logged: (0..4096).map(|_| AtomicU64::new(0)).collect(),
             clock: std::sync::atomic::AtomicU32::new(0),
+            passthrough: std::sync::atomic::AtomicBool::new(false),
+            passthrough_wanted: std::sync::atomic::AtomicBool::new(true),
             counters: Counters::default(),
         };
         let mut rst = Self::state_from_stat(&st, Kind::Dir, Obj { id: 0, base: true });
@@ -361,6 +385,7 @@ impl Pavo {
             recheck_class: false,
             backing: None,
             used: 0,
+            pt: None,
         }
     }
 
@@ -495,13 +520,20 @@ impl Pavo {
             Content::Lower => st.lower_blocks,
             Content::None => st.lower_blocks,
         };
+        let (mut size, mut mtime, mut ctime) = (st.size, st.mtime, st.ctime);
+        if let Some((sz, times)) = Self::pt_view(st) {
+            size = sz;
+            if let Some((m, c)) = times {
+                (mtime, ctime) = (m, c);
+            }
+        }
         FileAttr {
             ino: node.ino,
-            size: st.size,
+            size,
             blocks,
             atime: st.atime,
-            mtime: st.mtime,
-            ctime: st.ctime,
+            mtime,
+            ctime,
             mode: st.mode,
             nlink: st.nlink,
             uid: st.uid,
@@ -509,6 +541,36 @@ impl Pavo {
             rdev: st.rdev,
             blksize: 4096,
         }
+    }
+
+    /// While open by passthrough: the memfd's size, and its times if the
+    /// kernel wrote since they were last taken over.
+    fn pt_view(st: &NodeState) -> Option<(u64, Option<(Timespec, Timespec)>)> {
+        let pt = st.pt.as_ref()?;
+        let Content::Mem(m) = &st.content else { return None };
+        let f = sys::fstat(m.fd()?).ok()?;
+        let times = (stat_time(f.st_mtime, f.st_mtime_nsec), stat_time(f.st_ctime, f.st_ctime_nsec));
+        Some((f.st_size as u64, (times != pt.times).then_some(times)))
+    }
+
+    /// Takes over what passthrough changed: the memfd is rescanned (size,
+    /// CRCs, holes) and its times adopted if the kernel wrote. Anything that
+    /// uses a passthrough node's content calls this first.
+    fn pt_settle(&self, node: &Node, st: &mut NodeState) -> Result<()> {
+        let Some((_, times)) = Self::pt_view(st) else { return Ok(()) };
+        let Content::Mem(m) = &mut st.content else { return Ok(()) };
+        m.rescan().map_err(|e| {
+            log::error!("inode {}: rescanning its memfd: {e}", node.ino);
+            Errno::from(e)
+        })?;
+        st.size = m.size();
+        if let Some((mt, ct)) = times {
+            st.mtime = mt;
+            st.ctime = ct;
+            st.pt.as_mut().unwrap().times = (mt, ct);
+            st.eph_dirty |= st.class == Some(Class::Ephemeral);
+        }
+        Ok(())
     }
 
     /// An Entry reply for `node`; counts the kernel's new reference.
@@ -732,6 +794,7 @@ impl Pavo {
             recheck_class: false,
             backing: None,
             used: 0,
+            pt: None,
         };
         if class == Class::Persistent {
             let mut recs = vec![Record::Create {
@@ -786,6 +849,7 @@ impl Pavo {
             return None;
         }
         let mut st = node.st.lock().unwrap();
+        self.pt_settle(&node, &mut st).ok()?;
         let size = st.size.min(MAX);
         let mut out = Vec::with_capacity(size as usize);
         match &st.content {
@@ -974,6 +1038,16 @@ impl Pavo {
         self.debug_hooks.store(true, Ordering::Relaxed);
     }
 
+    /// Tests only, before anything is classified: every file is ignored.
+    pub fn set_test_ignore_all(&self) {
+        self.classifier.lock().unwrap().ignore_everything();
+    }
+
+    /// Before the session starts: `-o passthrough=off` (DESIGN.md §12).
+    pub fn set_passthrough(&self, on: bool) {
+        self.passthrough_wanted.store(on, Ordering::Relaxed);
+    }
+
     /// Before the session starts: INIT negotiates by it.
     pub fn set_integrity(&self, level: crate::integrity::Integrity) {
         *self.integrity.lock().unwrap() = level;
@@ -1052,6 +1126,9 @@ impl Pavo {
             let bad = {
                 let st = node.st.lock().unwrap();
                 let Content::Mem(m) = &st.content else { continue };
+                if st.pt.is_some() {
+                    continue; // the kernel may be changing the bytes
+                }
                 checked += m.allocated() / memfile::BLOCK;
                 m.scrub().unwrap_or_default()
             };
@@ -1288,7 +1365,7 @@ impl Pavo {
     fn debug_stats(&self) -> Vec<u8> {
         let c = &self.counters;
         format!(
-            "integrity={} corrupt={} repaired={} unrepairable={} scrubbed_blocks={} resident={} evicted={} evicted_bytes={} evict_mismatch={}",
+            "integrity={} corrupt={} repaired={} unrepairable={} scrubbed_blocks={} resident={} evicted={} evicted_bytes={} evict_mismatch={} pt_opens={} pt_sessions={}",
             self.integrity(),
             c.corrupt.load(Ordering::Relaxed),
             c.repaired.load(Ordering::Relaxed),
@@ -1297,7 +1374,9 @@ impl Pavo {
             memfile::resident_bytes(),
             c.evicted.load(Ordering::Relaxed),
             c.evicted_bytes.load(Ordering::Relaxed),
-            c.evict_mismatch.load(Ordering::Relaxed)
+            c.evict_mismatch.load(Ordering::Relaxed),
+            c.pt_opens.load(Ordering::Relaxed),
+            c.pt_sessions.load(Ordering::Relaxed)
         )
         .into_bytes()
     }
@@ -1318,27 +1397,126 @@ impl Pavo {
         Ok(st.xattrs.as_mut().unwrap())
     }
 
-    fn open_common(&self, st: &mut NodeState) -> Opened {
+    fn open_common(&self, node: &Node, st: &mut NodeState, open_flags: u32) -> Opened {
+        use pavo_fuse::abi::fopen::{KEEP_CACHE, PASSTHROUGH};
+        let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+        let writable = open_flags as i32 & libc::O_ACCMODE != libc::O_RDONLY;
+        // The mode is chosen at the first open and kept until the last
+        // close: the kernel fails an open that does not match (§12).
+        if st.opens == 0 && st.pt.is_none() && self.may_pass_through(node, st, writable) {
+            if let Err(e) = self.pt_start(node, st) {
+                log::warn!("inode {}: passthrough: {e}; served by pavod", node.ino);
+            }
+        }
         st.opens += 1;
-        use pavo_fuse::abi::fopen::KEEP_CACHE;
+        if let Some(pt) = &st.pt {
+            self.counters.pt_opens.fetch_add(1, Ordering::Relaxed);
+            return Opened { fh, flags: PASSTHROUGH, backing_id: pt.id };
+        }
         // pavod is the only writer, so the page cache may outlive an open. At
         // `full` it does not: every open drops it, so reads go through pavod's
         // checks again (§10.2). Not FOPEN_DIRECT_IO: direct writes and shared
         // writable mmap of the same pages lose writes (xfstests generic/346).
         let flags = if self.integrity() == crate::integrity::Integrity::Full { 0 } else { KEEP_CACHE };
-        Opened { fh: self.next_fh.fetch_add(1, Ordering::Relaxed), flags, backing_id: 0 }
+        Opened { fh, flags, backing_id: 0 }
+    }
+
+    /// Ignored files, written or already in RAM, when passthrough is on and
+    /// the level is not `full` (DESIGN.md §12).
+    fn may_pass_through(&self, node: &Node, st: &NodeState, writable: bool) -> bool {
+        node.kind == Kind::File
+            && st.class == Some(Class::Ephemeral)
+            && st.nlink > 0
+            && (writable || matches!(st.content, Content::Mem(_)))
+            && self.passthrough.load(Ordering::Relaxed)
+            && self.integrity() != crate::integrity::Integrity::Full
+            && self.channel.get().is_some()
+    }
+
+    /// Registers the node's memfd (copying the file into RAM first) as its
+    /// passthrough backing file.
+    fn pt_start(&self, node: &Node, st: &mut NodeState) -> io::Result<()> {
+        let ch = self.channel.get().ok_or(io::Error::from_raw_os_error(libc::EINVAL))?;
+        self.copy_up(node, st, u64::MAX).map_err(errno_io)?;
+        let Content::Mem(m) = &mut st.content else { return Err(io::Error::from_raw_os_error(libc::EINVAL)) };
+        let fd = m.backing_fd()?;
+        let f = sys::fstat(fd)?;
+        let id = ch.backing_open(&fd)?;
+        let times = (stat_time(f.st_mtime, f.st_mtime_nsec), stat_time(f.st_ctime, f.st_ctime_nsec));
+        st.pt = Some(Passthrough { id, times, relog: false });
+        self.counters.pt_sessions.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Logs a passthrough file's whole content again: it was adopted while
+    /// open, and the kernel's writes since went around the log.
+    fn relog(&self, ino: u64) -> Result<()> {
+        let mut ns = self.ns.write().unwrap();
+        let Some(path) = self.persistent_name(&mut ns, ino) else { return Ok(()) };
+        let node = self.node(ino)?;
+        let mut st = node.st.lock().unwrap();
+        if st.class != Some(Class::Persistent) || st.nlink == 0 {
+            return Ok(());
+        }
+        self.pt_settle(&node, &mut st)?;
+        let Content::Mem(m) = &st.content else { return Ok(()) };
+        let (obj, mtime) = (st.obj, ts(st.mtime));
+        let mut recs = Vec::new();
+        let mut off = 0u64;
+        while off < st.size {
+            let mut chunk = Vec::new();
+            m.read(off, 1 << 20, &mut chunk).map_err(|e| self.mem_err(ino, e))?;
+            if chunk.is_empty() {
+                break;
+            }
+            let n = chunk.len() as u64;
+            recs.push(if chunk.iter().any(|&b| b != 0) {
+                Record::Write { path: path.clone(), obj, offset: off, mtime, data: chunk }
+            } else {
+                let mode = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+                Record::Fallocate { path: path.clone(), obj, mode, offset: off, len: n, mtime }
+            });
+            off += n;
+        }
+        recs.push(Record::SetAttr {
+            path,
+            obj,
+            mode: None,
+            uid: None,
+            gid: None,
+            size: Some(st.size),
+            atime: None,
+            mtime: Some(mtime),
+        });
+        self.log_records(recs)
     }
 
     fn release_common(&self, ino: u64) -> Result<()> {
         let node = self.node(ino)?;
+        let mut relog = false;
         let dead = {
             let mut st = node.st.lock().unwrap();
             st.opens = st.opens.saturating_sub(1);
             if st.opens == 0 {
                 st.lower_fd = None;
+                if st.pt.is_some() {
+                    // The last passthrough open: take over what the kernel
+                    // wrote, then let the backing file go.
+                    if let Err(e) = self.pt_settle(&node, &mut st) {
+                        log::error!("inode {ino}: after passthrough: {e:?}");
+                    }
+                    let pt = st.pt.take().unwrap();
+                    if let Some(Err(e)) = self.channel.get().map(|ch| ch.backing_close(pt.id)) {
+                        log::warn!("inode {ino}: releasing backing file {}: {e}", pt.id);
+                    }
+                    relog = pt.relog && st.nlink > 0;
+                }
             }
             st.nlink == 0 && st.opens == 0 && st.nlookup == 0
         };
+        if relog {
+            self.relog(ino)?;
+        }
         if dead {
             self.maybe_drop(ino);
         }
@@ -1347,6 +1525,7 @@ impl Pavo {
 
     /// Truncates (or extends) a file to `size`. Caller holds `st`.
     fn set_size(&self, node: &Node, st: &mut NodeState, size: u64) -> Result<()> {
+        self.pt_settle(node, st)?;
         self.copy_up(node, st, size)?;
         if let Content::Mem(m) = &mut st.content {
             m.truncate(size).map_err(|e| self.mem_err(node.ino, e))?;
@@ -1358,10 +1537,23 @@ impl Pavo {
 
 impl Filesystem for Pavo {
     fn init_config(&self) -> pavo_fuse::InitConfig {
-        use pavo_fuse::abi::init_flags::{DONT_MASK, POSIX_ACL, SETXATTR_EXT};
+        use pavo_fuse::abi::init_flags::{DONT_MASK, PASSTHROUGH, POSIX_ACL, SETXATTR_EXT};
         let mut c = pavo_fuse::InitConfig::default();
         c.want |= POSIX_ACL | DONT_MASK | SETXATTR_EXT;
+        if self.passthrough_wanted.load(Ordering::Relaxed) {
+            c.want |= PASSTHROUGH;
+            // Backing files are memfds, on tmpfs: not a stacked filesystem.
+            c.max_stack_depth = 1;
+        }
         c
+    }
+
+    fn init(&self, info: &pavo_fuse::InitInfo) {
+        let granted = info.granted & pavo_fuse::abi::init_flags::PASSTHROUGH != 0;
+        self.passthrough.store(granted && self.passthrough_wanted.load(Ordering::Relaxed), Ordering::Relaxed);
+        if self.passthrough_wanted.load(Ordering::Relaxed) && !granted {
+            log::warn!("the kernel did not grant FUSE_PASSTHROUGH: ignored files are served by pavod");
+        }
     }
 
     fn lookup(&self, _ctx: &Ctx, parent: u64, name: &OsStr) -> Result<Entry> {
@@ -1533,7 +1725,7 @@ impl Filesystem for Pavo {
         let mut ns = self.ns.write().unwrap();
         let (node, entry) = self.make_node(&mut ns, ctx, parent, name, Kind::File, libc::S_IFREG | (mode & 0o7777), 0, umask, None)?;
         let mut st = node.st.lock().unwrap();
-        Ok((entry, self.open_common(&mut st)))
+        Ok((entry, self.open_common(&node, &mut st, _flags)))
     }
 
     fn unlink(&self, _ctx: &Ctx, parent: u64, name: &OsStr) -> Result<()> {
@@ -1903,7 +2095,8 @@ impl Filesystem for Pavo {
 
     fn open(&self, _ctx: &Ctx, ino: u64, flags: u32) -> Result<Opened> {
         let trunc = flags as i32 & libc::O_TRUNC != 0;
-        if trunc {
+        // A writer's class decides passthrough (open_common).
+        if trunc || flags as i32 & libc::O_ACCMODE != libc::O_RDONLY {
             self.ensure_class(ino)?;
         }
         let rule = if trunc { self.rule_path(ino) } else { None };
@@ -1939,7 +2132,7 @@ impl Filesystem for Pavo {
                     }
                 }
             }
-            self.open_common(&mut st)
+            self.open_common(&node, &mut st, flags)
         };
         if let (Some(p), Some(d)) = (path, deferred) {
             self.rules_changed(&mut self.ns.write().unwrap(), &p, d)?;
@@ -1950,6 +2143,7 @@ impl Filesystem for Pavo {
     fn read(&self, ctx: &Ctx, ino: u64, fh: u64, offset: u64, size: u32, out: &mut Vec<u8>) -> Result<()> {
         let node = self.node(ino)?;
         let mut st = node.st.lock().unwrap();
+        self.pt_settle(&node, &mut st)?;
         if let Content::Mem(_) = st.content {
             st.used = self.clock.load(Ordering::Relaxed);
         }
@@ -2017,6 +2211,7 @@ impl Filesystem for Pavo {
             if node.kind != Kind::File {
                 return Err(err(libc::EINVAL));
             }
+            self.pt_settle(&node, &mut st)?;
             st.used = self.clock.load(Ordering::Relaxed);
             let offset = if flags as i32 & libc::O_APPEND != 0 { st.size } else { offset };
             // As generic_write_checks: refuse at the size limit, cut short before it.
@@ -2106,7 +2301,11 @@ impl Filesystem for Pavo {
         self.release_common(ino)
     }
 
-    fn fsync(&self, _ctx: &Ctx, _ino: u64, _fh: u64, _datasync: bool) -> Result<()> {
+    fn fsync(&self, _ctx: &Ctx, ino: u64, _fh: u64, _datasync: bool) -> Result<()> {
+        let relog = self.node(ino).is_ok_and(|n| n.st.lock().unwrap().pt.as_ref().is_some_and(|p| p.relog));
+        if relog {
+            self.relog(ino)?;
+        }
         self.wait_durable()
     }
 
@@ -2306,6 +2505,7 @@ impl Filesystem for Pavo {
         if node.kind != Kind::File {
             return Err(err(libc::ENODEV));
         }
+        self.pt_settle(&node, &mut st)?;
         if !(punch || zero) && st.class != Some(Class::Ephemeral) {
             self.reserve(length + 4096)?;
         }
@@ -2343,6 +2543,7 @@ impl Filesystem for Pavo {
         };
         let node = self.node(ino)?;
         let mut st = node.st.lock().unwrap();
+        self.pt_settle(&node, &mut st)?;
         match &st.content {
             Content::Mem(m) => m.seek(offset, data).ok_or(err(libc::ENXIO)),
             Content::Lower => {
@@ -2585,6 +2786,12 @@ impl Pavo {
         let parent_mtime = self.node(ns.parent_of(ino)).map(|p| p.st.lock().unwrap().mtime).unwrap_or(now());
         let single = ns.links.get(&ino).is_none_or(|l| l.len() <= 1);
         let mut st = node.st.lock().unwrap();
+        // Open by passthrough: adopt what is there now, and log the content
+        // again later (DESIGN.md §12).
+        self.pt_settle(&node, &mut st)?;
+        if let Some(pt) = &mut st.pt {
+            pt.relog = true;
+        }
         // Unchanged and in place, the lower filesystem already has it. Only
         // for a single name, though: with several, some names may be ones the
         // lower filesystem never had (a link made while ignored), and records
@@ -2782,6 +2989,11 @@ impl Pavo {
             return Ok(());
         }
         let mut ns = self.ns.write().unwrap();
+        let open: Vec<Arc<Node>> = self.nodes.read().unwrap().values().cloned().collect();
+        for n in open {
+            let mut st = n.st.lock().unwrap();
+            self.pt_settle(&n, &mut st).map_err(errno_io)?;
+        }
         let mut deletes: Vec<Vec<u8>> = Vec::new();
         // (node, the path of this name): a file may have several.
         let mut writes: Vec<(u64, Vec<u8>)> = Vec::new();

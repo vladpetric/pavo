@@ -533,7 +533,37 @@ so they can go upstream. PAVO runs without any of them, just more slowly.
   comes later: it is compiled into the development host's kernel but switched off
   (`fuse.enable_uring=N`), so the kernel does not offer it (§14).
 - **Passthrough.** Backing files are registered with
-  `FUSE_DEV_IOC_BACKING_OPEN` and released at the last close.
+  `FUSE_DEV_IOC_BACKING_OPEN` and released at the last close. The kernel
+  allows an inode to be open either through its page cache or by
+  passthrough to one backing file, never both: while one passthrough open
+  exists, every other open must name the same backing file, or it fails
+  (EIO). So `pavod` picks the mode at the first open of a node and keeps it
+  until the last close. As built:
+  - **Ignored files** opened for writing, or already in the RAM tier, at
+    `persist` and `serve`, pass through to their memfd (not at `full`, and
+    not with `-o passthrough=off`). An unchanged ignored file opened
+    read-only is served by `pavod` from the lower copy, so as not to copy it
+    into RAM just to read it.
+  - **While passthrough opens exist**, the memfd's bytes change behind the
+    RAM tier's back, so its CRCs are stale. Anything `pavod` does with the
+    content first rescans the memfd: truncate, fallocate, lseek, a read or
+    write that still reaches it, adoption, the spill. `getattr` takes size
+    and times from the memfd. The scrubber and eviction leave such files
+    alone. At the last close the memfd is rescanned (new CRCs, all-zero
+    blocks punched out) and the backing file released. The page cache
+    needs nothing: a passthrough open has no `FOPEN_KEEP_CACHE`, so the
+    kernel drops the inode's cached pages, and nothing fills them until
+    the last passthrough close.
+  - **Adopted while open.** If a rule change makes the file persistent
+    while passthrough opens exist, it is adopted with its content at that
+    moment, and its content is logged again at `fsync` and at the last
+    close. Writes in between are as durable as those to an ignored file.
+  - **Not by passthrough:** persistent files (every write must be logged,
+    and at `serve` every read verified), and unchanged tracked files opened
+    read-only. A writer could open such a file while a reader passes
+    through to the lower copy, and the reader would then see stale data
+    until writeback. The page cache (`FOPEN_KEEP_CACHE`) serves their
+    repeated reads instead.
 - **Caching.** `pavod` is the only writer, so entry and attr timeouts are
   effectively infinite. Every change invalidates explicitly with
   `FUSE_NOTIFY_INVAL_INODE` and `FUSE_NOTIFY_INVAL_ENTRY`. Directory listings
@@ -579,9 +609,8 @@ found real bugs; their messages in the git log name them.
   a directory that can be renamed between `d` and `e`, each with a rule that
   can ignore it whole, and that, while empty, can be replaced by a symlink to
   `.` (which `/d/` does not match, and which no record may resolve through).
-  Clean as of the last run: length 3, single rule source (325k cases) and
-  directories (1.8M), both before symlinks; length 2 with symlinks (40k flat,
-  114k directories); length 2, two rule sources (412k). With the ELOOP replay
+  Clean as of the last run: length 3 with symlinks, single rule source
+  (617k cases) and directories (2.1M); length 2, two rule sources (412k). With the ELOOP replay
   fix reverted, length 3 with symlinks fails at once. It found files reading their content through a lower
   inode writeback unlinked, files classified from their loaded names alone
   while others sat in directories not loaded yet, and hard-linked files
@@ -655,6 +684,16 @@ found real bugs; their messages in the git log name them.
   and all ignored); xfstests quick 642/652 (the expected failures above);
   crash test 300 rounds; power cuts 25 runs, 1399 cut points; exhaustive
   length 2 (40k flat, 114k directory cases); fuzzer 20 min.
+- **Passthrough** (§12, `passthrough.sh`, at `serve`). pavod's view while
+  a passthrough writer is open (size, truncate, lseek over a hole, a
+  second open, mmap); unlink and rename while open; no stale page cache
+  after passthrough writes; a file adopted while open keeps what was
+  fsynced, and after the last close everything, across a crash. A build
+  that does not log adopted files again fails it. `-o test_ignore_all`
+  (tests only) takes every file for ignored, so suites written for plain
+  filesystems run through passthrough and the spill. pjdfstest passes
+  8798/8798 that way (300 passthrough sessions), the crash test 300
+  rounds at `serve`.
 - **Benchmarks (to do).** Against native ext4 and ZFS, tmpfs and overlayfs,
   with a control arm: `git status` and `git checkout` on Linux-sized and
   Chromium-sized repos, a large C build, a cargo build.

@@ -561,6 +561,56 @@ impl MemFile {
         Ok(true)
     }
 
+    /// The memfd, created if need be, for passthrough: the kernel then
+    /// changes the bytes behind our back, and `rescan` must follow.
+    pub fn backing_fd(&mut self) -> io::Result<BorrowedFd<'_>> {
+        self.changed();
+        self.ensure_fd()
+    }
+
+    /// Takes the size and bytes from the memfd as they are now (after
+    /// passthrough writes): every block's CRC recomputed, all-zero blocks
+    /// punched out, preallocation dropped where data now is.
+    pub fn rescan(&mut self) -> io::Result<()> {
+        self.changed();
+        let Some(fd) = &self.fd else { return Ok(()) };
+        let size = sys::fstat(fd.as_fd())?.st_size as u64;
+        let raw = std::os::fd::AsRawFd::as_raw_fd(fd);
+        let mut crcs = Crcs::default();
+        let mut blk = [0u8; BLOCK_USIZE];
+        let mut pos = 0u64;
+        while pos < size {
+            // SAFETY (both): plain syscalls on our descriptor.
+            let data = unsafe { libc::lseek(raw, pos as i64, libc::SEEK_DATA) };
+            if data < 0 {
+                let e = io::Error::last_os_error();
+                if e.raw_os_error() == Some(libc::ENXIO) {
+                    break; // only the hole at EOF is left
+                }
+                return Err(e);
+            }
+            let hole = unsafe { libc::lseek(raw, data, libc::SEEK_HOLE) };
+            let end = if hole < 0 { size } else { (hole as u64).min(size) };
+            let mut b = data as u64 / BLOCK;
+            while b * BLOCK < end {
+                let n = sys::pread(fd.as_fd(), &mut blk, b * BLOCK)?;
+                blk[n..].fill(0);
+                if blk.iter().all(|&x| x == 0) {
+                    sys::fallocate(fd.as_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, b * BLOCK, BLOCK)?;
+                } else {
+                    crcs.set(b, Some(crc(&blk)));
+                    self.prealloc.remove(b, b + 1);
+                }
+                b += 1;
+            }
+            pos = b * BLOCK;
+        }
+        self.crcs = crcs;
+        self.prealloc.remove(size.div_ceil(BLOCK), u64::MAX);
+        self.size = size;
+        Ok(())
+    }
+
     /// Gives up the bytes, keeping only the CRCs (they no longer count as
     /// resident).
     pub fn into_sums(mut self) -> Sums {
@@ -746,6 +796,39 @@ mod tests {
         // Short source.
         sys::ftruncate(dst.as_fd(), 10000).unwrap();
         assert!(!m.same_as(dst.as_fd(), 20000).unwrap());
+    }
+
+    #[test]
+    fn rescan_follows_writes_behind_its_back() {
+        let mut m = MemFile::new().unwrap();
+        m.write(0, &[1u8; 3 * 4096]).unwrap();
+        m.preallocate(5 * 4096, 4 * 4096);
+        let fd = m.backing_fd().unwrap().try_clone_to_owned().unwrap();
+        let mut model = vec![1u8; 3 * 4096];
+        // Zeros over data, data in a hole and in preallocation, a longer file.
+        sys::pwrite_all(fd.as_fd(), &[0u8; 4096], 4096).unwrap();
+        model[4096..8192].fill(0);
+        sys::pwrite_all(fd.as_fd(), b"tail", 6 * 4096 + 10).unwrap();
+        model.resize(6 * 4096 + 14, 0);
+        model[6 * 4096 + 10..].copy_from_slice(b"tail");
+        m.rescan().unwrap();
+        m.check_invariants();
+        assert_eq!(m.size(), model.len() as u64);
+        let mut out = Vec::new();
+        m.read(0, model.len() as u32, &mut out).unwrap();
+        assert_eq!(out, model);
+        assert_eq!(m.block_crc(1), None, "the zeroed block is a hole again");
+        assert_eq!(m.resident(), 3 * 4096);
+        // Shorter, behind its back too.
+        sys::ftruncate(fd.as_fd(), 100).unwrap();
+        m.rescan().unwrap();
+        m.check_invariants();
+        assert_eq!(m.size(), 100);
+        assert_eq!(m.allocated(), 4096);
+        // A file with no memfd yet has nothing to rescan.
+        let mut e = MemFile::new().unwrap();
+        e.rescan().unwrap();
+        assert_eq!(e.size(), 0);
     }
 
     #[test]

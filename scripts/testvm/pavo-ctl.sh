@@ -45,7 +45,8 @@ case ${1:-} in
         mountpoint -q "$LOWER" || mount "$LOWER_DEV" "$LOWER"
         setsid nohup pavo mount --lower "$LOWER" --log "$LOG_DEV" "$@" "$MNT" >> "$LOGFILE" 2>&1 < /dev/null &
         for _ in $(seq 1 100); do
-            grep -q "fuse.pavo" /proc/mounts && exit 0
+            # This mount point: other tests may have PAVO mounts of their own.
+            awk -v m="$MNT" '$2 == m && $3 == "fuse.pavo" { f = 1 } END { exit !f }' /proc/mounts && exit 0
             [[ -z $(daemon_pid) ]] && break
             sleep 0.1
         done

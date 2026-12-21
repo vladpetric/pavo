@@ -57,7 +57,9 @@ enum Cmd {
         /// integrity=persist|serve|full (default: serve with ECC, else full);
         /// ram=SIZE, the RAM tier's budget (default: half the memory);
         /// evict_idle=SECONDS, how long a file must be unused before it is
-        /// evicted for the budget (default 2; 0 with ram=1 tests eviction).
+        /// evicted for the budget (default 2; 0 with ram=1 tests eviction);
+        /// passthrough=on|off, for ignored files (default on; never at full);
+        /// test_ignore_all, tests only: every file counts as ignored.
         /// Others are ignored, so fstab-style lists pass through.
         #[arg(short = 'o', long = "options", default_value = "")]
         options: String,
@@ -199,6 +201,12 @@ fn run(cli: Cli) -> Result<(), String> {
                     "nodev" => opts.dev = false,
                     "suid" => opts.suid = true,
                     "nosuid" => opts.suid = false,
+                    "passthrough=on" => fs.set_passthrough(true),
+                    "passthrough=off" => fs.set_passthrough(false),
+                    "test_ignore_all" => {
+                        log::warn!("test_ignore_all: every file is taken for ignored; a crash loses them all");
+                        fs.set_test_ignore_all();
+                    }
                     _ => {
                         if let Some(v) = o.strip_prefix("integrity=") {
                             integrity = Some(v.parse::<Integrity>()?);

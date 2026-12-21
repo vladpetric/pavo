@@ -33,6 +33,8 @@ pub type ReadFn<'a> = dyn FnMut(&[u8]) -> Option<Vec<u8>> + 'a;
 pub struct Classifier {
     /// The lower root is a git work tree (has `.git`).
     enabled: bool,
+    /// Tests only: every path is ignored (`-o test_ignore_all`).
+    ignore_all: bool,
     /// Tracked paths and every directory above one.
     tracked: Option<Arc<Tracked>>,
     /// Per directory: the rules that apply to its children, and whether the
@@ -69,7 +71,14 @@ fn join(dir: &[u8], name: &[u8]) -> Vec<u8> {
 
 impl Classifier {
     pub fn new(enabled: bool) -> Classifier {
-        Classifier { enabled, tracked: None, dirs: HashMap::new() }
+        Classifier { enabled, ignore_all: false, tracked: None, dirs: HashMap::new() }
+    }
+
+    /// Tests only: takes every path for ignored, so suites written for plain
+    /// filesystems run through the ignored-file paths (passthrough, spill).
+    pub fn ignore_everything(&mut self) {
+        self.enabled = true;
+        self.ignore_all = true;
     }
 
     pub fn enabled(&self) -> bool {
@@ -147,6 +156,9 @@ impl Classifier {
     pub fn classify(&mut self, path: &[u8], is_dir: bool, read: &mut ReadFn) -> Class {
         if !self.enabled || path == b".git" || path.starts_with(b".git/") {
             return Class::Persistent;
+        }
+        if self.ignore_all {
+            return Class::Ephemeral;
         }
         let tracked = self.tracked(read);
         if tracked.files.contains(path) || (is_dir && tracked.dirs.contains(path)) {
