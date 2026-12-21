@@ -126,9 +126,10 @@ def check_point(img, op_done, durable, history, ops, debug=False, fulls=None):
             return f"recover failed: {r.stderr.strip()}"
         got = ct.kept_manifest(mnt, ct.SUB, ct.manifest(os.path.join(mnt, ct.SUB)))
         ok = [k for k in range(durable, min(op_done + 1, len(history) - 1) + 1) if history[k] == got]
-        full = fulls[op_done] + "\n" + fulls[op_done + 1] if fulls else ""
-        if not ok and op_done < len(ops) and ct.partial_write_ok(got, history[op_done], history[op_done + 1], ops[op_done], full):
-            ok = [op_done]
+        if not ok and op_done < len(ops):
+            full = fulls[op_done] + "\n" + fulls[op_done + 1] if fulls else ""
+            if ct.partial_write_ok(got, history[op_done], history[op_done + 1], ops[op_done], full):
+                ok = [op_done]
         if not ok:
             with open("/var/tmp/pcut-got.txt", "w") as f:
                 f.write(got)
