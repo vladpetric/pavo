@@ -907,8 +907,10 @@ Conclusions:
   varied between 5.8 and 11.6 GiB/s across runs, so treat these as indicative.
   P0 measures this properly.
 - **FUSE-over-io_uring is not offered** while `fuse.enable_uring=N` (the
-  default). The test VM sets `/sys/module/fuse/parameters/enable_uring` to
-  `Y`.
+  default). The daemon then serves `/dev/fuse` and logs that it did. The test
+  VM sets `/sys/module/fuse/parameters/enable_uring` to `Y`; a host gets the
+  io_uring figures of §13 only with the same setting (persistently, the
+  module option `fuse enable_uring=1`).
 
 ## 15. Phases
 

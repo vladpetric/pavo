@@ -645,6 +645,9 @@ impl<F: Filesystem> Worker<F> {
         let granted = cfg.want & offered;
         self.ch.setxattr_ext.store(granted & abi::init_flags::SETXATTR_EXT != 0, Ordering::Relaxed);
         self.ch.uring.store(granted & abi::init_flags::OVER_IO_URING != 0, Ordering::Relaxed);
+        if cfg.want & !offered & abi::init_flags::OVER_IO_URING != 0 {
+            log::info!("FUSE over io_uring not offered (fuse.enable_uring off?): serving /dev/fuse");
+        }
         self.ch.negative_ttl.store(cfg.negative_ttl.as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
         // As the kernel sizes a ring entry's payload (fuse_uring_create).
         let max_pages = (cfg.max_write / 4096) as usize;
