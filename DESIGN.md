@@ -334,8 +334,20 @@ change was made, so applied in order each one finds the right object.
      path that no longer exists. The mark carries the uuid so a lower
      filesystem rebound to a fresh log ignores marks from the old one. Found
      by the model checker (`formal/`); the crash harness had not hit it.
+- **Sizes.** Write and fallocate records carry the file's size after them,
+  and applying one (in writeback or replay, also when the record is skipped
+  below the object's mark, once the object's id matches) puts the lower
+  file at that size if it is not. It always is, unless the lower filesystem
+  grew it behind PAVO's back: ZFS's intent-log replay does, after a power
+  cut (§13, Lower filesystems).
 - **Checkpoint.** Every 4096 records or 500 ms: `syncfs(lower)`, then the
-  superblock's checkpoint advances, freeing log space.
+  superblock's checkpoint advances, freeing log space. On ZFS, syncfs only
+  commits the intent log, so the checkpoint also waits until the pool has
+  synced the transaction group that was open (from the pool's txg history
+  kstat; `zpool sync` if there is none). Then no ZFS intent-log replay can
+  touch writes from before the checkpoint, whose records recovery no
+  longer has. The wait is up to `zfs_txg_timeout` (5 s) when the pool is
+  quiet, and short under load, when txgs close sooner.
 - **Errors.** A transient lower error (a full disk) is retried forever; the log
   fills and writers wait. A permanent one (EFBIG, an oversized xattr) should
   not happen, because the overlay enforces the lower filesystem's limits
@@ -710,9 +722,51 @@ found real bugs; their messages in the git log name them.
   642/652 (the expected failures above; it found generic/080, 213, 215 and
   610). The crash test passes 300 rounds and power cuts 25 runs at `serve`
   with passthrough and eviction.
-- **Benchmarks (to do).** Against native ext4 and ZFS, tmpfs and overlayfs,
-  with a control arm: `git status` and `git checkout` on Linux-sized and
-  Chromium-sized repos, a large C build, a cargo build.
+- **Benchmarks** (`bench.sh`, in the test VM: 20 vCPUs, the lower an
+  ext4 on a virtio disk). A Linux 6.6.60 tree (81,798 files) committed at
+  the lower root; per arm, interleaved: `git status` with cold caches and
+  warm, `make defconfig` and `make -j20 vmlinux`, `git status` after, the
+  unmount. The first round (means of 3):
+
+  | | native | `serve` | `serve`, no passthrough | `full` |
+  |---|---|---|---|---|
+  | git status, cold | 1.4 s | 47.5 s | 50.2 s | 46.6 s |
+  | git status, warm | 0.15 s | 1.08 s | 1.12 s | 1.11 s |
+  | build | 94.6 s | 146.5 s | 151.9 s | 184.0 s |
+
+  What it found, and the fixes (`serve`, after):
+  - stat(2) showed PAVO's own node numbers, new at each mount; git's
+    index records st_ino, so every first status after a mount rehashed the
+    tree. Now the lower object's inode number: cold status 47 s to 6 s.
+  - Directory listings were not cached in the kernel: `FOPEN_CACHE_DIR`
+    (§12). Warm status 1.0 s to 0.45 s.
+  - Directories loaded holding the namespace lock across their I/O; now
+    read first, then installed: cold status 5.1 s to 1.35 s.
+  - 16 FUSE workers fought over the kernel's request-queue lock (a third
+    of pavod's cycles). Build: 149 s with 16 workers, 130 s with 2-4; the
+    default is 4, and warm status is then 0.27 s.
+  - Readers' closes skip FLUSH: build 132.8 s to 126.6 s.
+  Left: the build at +34% over native. Most of pavod's remaining time is
+  that same queue lock, which every request and every submitter takes;
+  FUSE over io_uring (per-CPU queues, §12) is the way past it. Not yet
+  measured: ZFS, tmpfs and overlayfs as controls, bigger repositories,
+  other builds.
+- **Lower filesystems.** Everything above ran over ext4 unless it says
+  otherwise. Over ZFS (`PAVO_LOWER_FS=zfs` in the crash and power-cut
+  tests, `PAVO_XFS_BASE` on ZFS datasets for xfstests; pools made with
+  a typical home dataset's properties: xattr=sa, acltype=posix, atime=off, lz4,
+  dnodesize=auto): pjdfstest 8798/8798, xfstests quick 642/652 (the
+  expected failures), the crash test 300 rounds. The power-cut test failed
+  once in 13 runs: after recovery a file was zero-padded to its 128 KiB
+  block boundary, a size it never had. ZFS (2.4) does that itself: its
+  intent-log replay of a whole-block write into a file's last partial block
+  grows the file to the block boundary (OpenZFS PR #19274, merged to master
+  in October 2026, in no release yet). It is taken on pools without a
+  separate log device and with logbias=latency, which is the development host's setup, and
+  affects any program, not only PAVO. PAVO now defends against it (§8):
+  write records carry the file's size after them, which replay restores,
+  and on ZFS a checkpoint waits until the pool has synced the txg that
+  held the writes, so ZFS never replays anything older than PAVO does.
 - **Test host.** the development host, in a VM.
 
 ## 14. Kernel feature check (`pavo-probe`)
