@@ -527,7 +527,7 @@ found real bugs; their messages in the git log name them.
   filesystem.
 - **Exhaustive class-logic test** (`pavo-exhaust`, root, in the VM). Every
   sequence of successful operations up to a bound (create, overwrite,
-  unlink, rename, link, ignore-rule changes) runs on `Pavo` in-process from
+  unlink, rename, link, symlink, xattr, ignore-rule changes) runs on `Pavo` in-process from
   every small start state: three names in a git work tree, each absent or
   one of two pre-PAVO inodes, any rule set (`EXHAUST_RULES=two` adds
   `info/exclude` and negations). Each case crashes after every operation,
@@ -536,9 +536,12 @@ found real bugs; their messages in the git log name them.
   after that operation exactly. A clean unmount must reproduce the whole
   tree, ignored names included. `EXHAUST_DIRS=1` puts two of the names in
   a directory that can be renamed between `d` and `e`, each with a rule that
-  can ignore it whole. Clean as of the last run: length 3,
-  single rule source (325k cases) and directories (1.26M); length 2, two
-  rule sources (412k). It found files reading their content through a lower
+  can ignore it whole, and that, while empty, can be replaced by a symlink to
+  `.` (which `/d/` does not match, and which no record may resolve through).
+  Clean as of the last run: length 3, single rule source (325k cases) and
+  directories (1.8M), both before symlinks; length 2 with symlinks (40k flat,
+  114k directories); length 2, two rule sources (412k). With the ELOOP replay
+  fix reverted, length 3 with symlinks fails at once. It found files reading their content through a lower
   inode writeback unlinked, files classified from their loaded names alone
   while others sat in directories not loaded yet, and hard-linked files
   mishandled when their directory moved across the ignore boundary.

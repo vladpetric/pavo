@@ -4,7 +4,7 @@
 //! small state: each name absent or one of two pre-PAVO inodes (so hard
 //! links), and any set of the names ignored by `/.gitignore`. Every sequence
 //! of successful operations up to a length bound (create, overwrite, unlink,
-//! rename, link, and toggling a name's ignore rule) runs through `Pavo`
+//! rename, link, symlink, and toggling a name's ignore rule) runs through `Pavo`
 //! directly, without FUSE. Then:
 //!
 //! - **Crash** after every operation j, with writeback having applied the
@@ -19,7 +19,10 @@
 //! With `EXHAUST_DIRS=1`, the names are `a`, `d/b` and `d/c` in a directory
 //! that can also be renamed to `e`; rules `/d/` and `/e/` can ignore it whole
 //! (git then lets no negation re-include a name in it). Rules for the names
-//! in it are unanchored (`b`), so they follow it.
+//! in it are unanchored (`b`), so they follow it. While empty, the directory
+//! can be replaced by a symlink to `.` (and back): `/d/` does not match the
+//! symlink, records for names that were in the directory must not resolve
+//! through it, and nothing may appear in the root under those names.
 //!
 //! With `EXHAUST_RULES=two`, `.git/info/exclude` is a second rule source
 //! (operations toggle a name in it) and `.gitignore` lines may also negate
@@ -69,6 +72,8 @@ enum Op {
     Unlink(usize),
     Rename(usize, usize),
     Link(usize, usize),
+    /// Creates a symlink at the name.
+    Symlink(usize),
     /// Cycles the name's `.gitignore` line: none, ignore, (negate).
     Toggle(usize),
     /// Toggles the name in `.git/info/exclude` (two rule sources only).
@@ -80,6 +85,9 @@ enum Op {
     ToggleDirE,
     /// Renames the directory between `d` and `e` (directories only).
     RenameDir,
+    /// Replaces the empty directory with a symlink, or the symlink with an
+    /// empty directory (directories only).
+    DirLink,
 }
 
 fn two_sources() -> bool {
@@ -89,12 +97,12 @@ fn two_sources() -> bool {
 fn all_ops() -> Vec<Op> {
     let mut v = Vec::new();
     for i in 0..3 {
-        v.extend([Op::Create(i), Op::Write(i), Op::Unlink(i), Op::Toggle(i), Op::Xattr(i)]);
+        v.extend([Op::Create(i), Op::Write(i), Op::Unlink(i), Op::Symlink(i), Op::Toggle(i), Op::Xattr(i)]);
         if two_sources() {
             v.push(Op::Exclude(i));
         }
         if dirs() && i == 0 {
-            v.extend([Op::ToggleDir, Op::ToggleDirE, Op::RenameDir]);
+            v.extend([Op::ToggleDir, Op::ToggleDirE, Op::RenameDir, Op::DirLink]);
         }
         for j in 0..3 {
             if i != j {
@@ -109,7 +117,9 @@ fn all_ops() -> Vec<Op> {
 #[derive(Clone, Debug)]
 struct Model {
     names: [Option<u32>; 3],
+    /// File contents; a symlink's is `-> target`.
     data: HashMap<u32, String>,
+    symlinks: HashSet<u32>,
     /// Files with `user.x`.
     xattr: HashSet<u32>,
     /// Per name, its `.gitignore` line: 0 none, 1 `/n`, 2 `!/n`.
@@ -120,6 +130,8 @@ struct Model {
     dir_rule: bool,
     dir_rule_e: bool,
     dloc: u8,
+    /// The directory is a symlink.
+    dir_link: bool,
     next: u32,
     writes: u32,
 }
@@ -127,18 +139,28 @@ struct Model {
 impl Model {
     /// Applies `op` if it would succeed; false if it fails (and is skipped).
     fn step(&mut self, op: Op) -> bool {
+        // No name can be in the directory while it is a symlink.
+        let blocked = |j: usize| self.dir_link && j > 0;
         match op {
-            Op::Create(i) => {
-                if self.names[i].is_some() {
+            Op::Create(i) | Op::Symlink(i) => {
+                if self.names[i].is_some() || blocked(i) {
                     return false;
                 }
                 let f = self.next;
                 self.next += 1;
                 self.names[i] = Some(f);
-                self.data.insert(f, String::new());
+                if let Op::Symlink(_) = op {
+                    self.symlinks.insert(f);
+                    self.data.insert(f, format!("-> t{f}"));
+                } else {
+                    self.data.insert(f, String::new());
+                }
             }
             Op::Write(i) => {
                 let Some(f) = self.names[i] else { return false };
+                if self.symlinks.contains(&f) {
+                    return false;
+                }
                 self.writes += 1;
                 self.data.insert(f, format!("w{}\n", self.writes));
             }
@@ -151,7 +173,7 @@ impl Model {
                 let Some(f) = self.names[i] else { return false };
                 // Between two names of one file, rename does nothing; leave
                 // it out, it logs nothing either.
-                if self.names[j] == Some(f) {
+                if self.names[j] == Some(f) || blocked(j) {
                     return false;
                 }
                 self.names[j] = Some(f);
@@ -159,7 +181,7 @@ impl Model {
             }
             Op::Link(i, j) => {
                 let Some(f) = self.names[i] else { return false };
-                if self.names[j].is_some() {
+                if self.names[j].is_some() || blocked(j) {
                     return false;
                 }
                 self.names[j] = Some(f);
@@ -169,8 +191,17 @@ impl Model {
             Op::ToggleDir => self.dir_rule = !self.dir_rule,
             Op::ToggleDirE => self.dir_rule_e = !self.dir_rule_e,
             Op::RenameDir => self.dloc ^= 1,
+            Op::DirLink => {
+                if self.names[1].is_some() || self.names[2].is_some() {
+                    return false;
+                }
+                self.dir_link = !self.dir_link;
+            }
             Op::Xattr(i) => {
                 let Some(f) = self.names[i] else { return false };
+                if self.symlinks.contains(&f) {
+                    return false;
+                }
                 if !self.xattr.remove(&f) {
                     self.xattr.insert(f);
                 }
@@ -248,11 +279,13 @@ impl Start {
             names: [None; 3],
             data: HashMap::new(),
             xattr: HashSet::new(),
+            symlinks: HashSet::new(),
             gi,
             excl: self.excl,
             dir_rule: self.dir_rule,
             dir_rule_e: false,
             dloc: 0,
+            dir_link: false,
             next: 3,
             writes: 0,
         };
@@ -334,6 +367,10 @@ fn run(fs: &Pavo, op: Op, m: &Model) -> Result<(), String> {
             let _ = fs.release(&c, e.attr.ino, o.fh, 0);
             Ok(())
         }
+        Op::Symlink(i) => {
+            let target = &m.data[&m.names[i].unwrap()][3..];
+            fs.symlink(&c, dir(i), &n(i), target.as_bytes()).map(|_| ()).map_err(|e| format!("{e:?}"))
+        }
         Op::Write(i) => overwrite(fs, &name(i), &m.data[&m.names[i].unwrap()]),
         Op::Unlink(i) => fs.unlink(&c, dir(i), &n(i)).map_err(|e| format!("{e:?}")),
         Op::Rename(i, j) => fs.rename(&c, dir(i), &n(i), dir(j), &n(j), 0).map_err(|e| format!("{e:?}")),
@@ -342,6 +379,16 @@ fn run(fs: &Pavo, op: Op, m: &Model) -> Result<(), String> {
         Op::RenameDir => {
             let (from, to) = if m.dloc == 1 { ("d", "e") } else { ("e", "d") };
             fs.rename(&c, ROOT, OsStr::new(from), ROOT, OsStr::new(to), 0).map_err(|e| format!("{e:?}"))
+        }
+        Op::DirLink => {
+            let d = OsStr::new(["d", "e"][m.dloc as usize]);
+            if m.dir_link {
+                fs.rmdir(&c, ROOT, d).map_err(|e| format!("rmdir: {e:?}"))?;
+                fs.symlink(&c, ROOT, d, b".").map(|_| ()).map_err(|e| format!("symlink: {e:?}"))
+            } else {
+                fs.unlink(&c, ROOT, d).map_err(|e| format!("unlink: {e:?}"))?;
+                fs.mkdir(&c, ROOT, d, 0o755, 0).map(|_| ()).map_err(|e| format!("mkdir: {e:?}"))
+            }
         }
         Op::Exclude(_) => overwrite(fs, ".git/info/exclude", &m.exclude()),
         Op::Xattr(i) => {
@@ -369,7 +416,12 @@ fn observe(dir: &Path, m: &Model) -> (String, String, [Option<(u64, String, bool
     let names = std::array::from_fn(|i| {
         let p = dir.join(path(i, m.dloc));
         let md = fs::symlink_metadata(&p).ok()?;
-        Some((md.ino(), fs::read_to_string(&p).unwrap_or_else(|_| "<unreadable>".into()), has_xattr(&p)))
+        let data = if md.file_type().is_symlink() {
+            format!("-> {}", fs::read_link(&p).unwrap().display())
+        } else {
+            fs::read_to_string(&p).unwrap_or_else(|_| "<unreadable>".into())
+        };
+        Some((md.ino(), data, has_xattr(&p)))
     });
     (rules, exclude, names)
 }
@@ -382,6 +434,24 @@ fn compare(dir: &Path, m: &Model, all: bool) -> Result<(), String> {
     }
     if exclude != m.exclude() {
         return Err(format!("info/exclude is {exclude:?}, want {:?}", m.exclude()));
+    }
+    if dirs() {
+        // `/d/` does not match the symlink: it is always kept.
+        let d = dir.join(["d", "e"][m.dloc as usize]);
+        let kind = fs::symlink_metadata(&d).map(|md| md.file_type());
+        let want_dir = !m.dir_link && (all || !m.ignored(1));
+        if m.dir_link && fs::read_link(&d).ok() != Some(PathBuf::from(".")) {
+            return Err(format!("{}: got {kind:?}, want a symlink to .", d.display()));
+        }
+        if want_dir && !kind.as_ref().is_ok_and(|k| k.is_dir()) {
+            return Err(format!("{}: got {kind:?}, want a directory", d.display()));
+        }
+        // Nothing resolved through the symlink into the root.
+        for stray in ["b", "c"] {
+            if fs::symlink_metadata(dir.join(stray)).is_ok() {
+                return Err(format!("stray /{stray}"));
+            }
+        }
     }
     let checked: Vec<usize> = (0..3).filter(|&i| all || !m.ignored(i)).collect();
     for &i in &checked {
