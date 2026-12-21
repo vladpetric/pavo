@@ -53,7 +53,7 @@ impl From<io::Error> for Error {
 }
 
 /// CRCs stored per chunk of 256 blocks. Absent chunk or `None` entry: hole.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct Crcs {
     chunks: BTreeMap<u64, Box<[Option<u32>; CHUNK_BLOCKS as usize]>>,
     /// Entries, counted in `RESIDENT` too.
@@ -230,6 +230,10 @@ pub struct MemFile {
     /// Changes with every change of content or size, and differs between
     /// MemFiles: equal versions mean the same unchanged bytes.
     version: u64,
+    /// The kernel may be changing the bytes (a passthrough writer): the CRCs
+    /// mean nothing, and every operation works on the memfd as it is, until
+    /// `rescan`.
+    raw: bool,
 }
 
 impl MemFile {
@@ -240,6 +244,7 @@ impl MemFile {
             crcs: Crcs::default(),
             prealloc: Ranges::default(),
             version: VERSIONS.fetch_add(1, Ordering::Relaxed),
+            raw: false,
         })
     }
 
@@ -309,7 +314,10 @@ impl MemFile {
     }
 
     pub fn size(&self) -> u64 {
-        self.size
+        match (&self.fd, self.raw) {
+            (Some(fd), true) => sys::fstat(fd.as_fd()).map_or(self.size, |st| st.st_size as u64),
+            _ => self.size,
+        }
     }
 
     pub fn fd(&self) -> Option<BorrowedFd<'_>> {
@@ -375,6 +383,16 @@ impl MemFile {
     /// Appends the bytes in [off, off+len) to `out`, verified. Reads past EOF
     /// return fewer bytes.
     pub fn read(&self, off: u64, len: u32, out: &mut Vec<u8>) -> Result<(), Error> {
+        if self.raw {
+            let size = self.size();
+            if off < size {
+                let start = out.len();
+                out.resize(start + ((size - off) as usize).min(len as usize), 0);
+                let n = sys::pread(self.raw_fd(), &mut out[start..], off)?;
+                out.truncate(start + n);
+            }
+            return Ok(());
+        }
         if off >= self.size {
             return Ok(());
         }
@@ -400,6 +418,11 @@ impl MemFile {
             return Ok(());
         }
         let end = off.checked_add(data.len() as u64).ok_or(io::Error::from_raw_os_error(libc::EFBIG))?;
+        if self.raw {
+            sys::pwrite_all(self.raw_fd(), data, off)?;
+            self.prealloc.remove(off / BLOCK, end.div_ceil(BLOCK));
+            return Ok(());
+        }
         if end > self.size {
             if let Some(fd) = &self.fd {
                 sys::ftruncate(fd.as_fd(), end)?;
@@ -431,6 +454,12 @@ impl MemFile {
     /// frees everything beyond it.
     pub fn truncate(&mut self, size: u64) -> Result<(), Error> {
         self.changed();
+        if self.raw {
+            sys::ftruncate(self.raw_fd(), size)?;
+            self.prealloc.remove(size.div_ceil(BLOCK), u64::MAX);
+            self.size = size;
+            return Ok(());
+        }
         if size < self.size {
             let last = size / BLOCK;
             if size % BLOCK != 0 {
@@ -459,6 +488,13 @@ impl MemFile {
     pub fn zero_range(&mut self, off: u64, len: u64) -> Result<(), Error> {
         self.changed();
         self.prealloc.remove(off.div_ceil(BLOCK), off.saturating_add(len) / BLOCK);
+        if self.raw {
+            let end = off.saturating_add(len).min(self.size());
+            if end > off {
+                sys::fallocate(self.raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, off, end - off)?;
+            }
+            return Ok(());
+        }
         let end = off.saturating_add(len).min(self.size);
         let mut pos = off;
         let mut blk = [0u8; BLOCK_USIZE];
@@ -480,6 +516,12 @@ impl MemFile {
 
     /// Next data or hole at or after `off`, for SEEK_DATA / SEEK_HOLE.
     pub fn seek(&self, off: u64, data: bool) -> Option<u64> {
+        if self.raw {
+            let whence = if data { libc::SEEK_DATA } else { libc::SEEK_HOLE };
+            // SAFETY: plain syscall on our descriptor.
+            let r = unsafe { libc::lseek(std::os::fd::AsRawFd::as_raw_fd(&self.raw_fd()), off as i64, whence) };
+            return (r >= 0).then_some(r as u64);
+        }
         if off >= self.size {
             return None;
         }
@@ -561,19 +603,36 @@ impl MemFile {
         Ok(true)
     }
 
-    /// The memfd, created if need be, for passthrough: the kernel then
-    /// changes the bytes behind our back, and `rescan` must follow.
+    /// The memfd, created if need be, for passthrough.
     pub fn backing_fd(&mut self) -> io::Result<BorrowedFd<'_>> {
-        self.changed();
         self.ensure_fd()
+    }
+
+    /// A passthrough writer may now change the bytes behind our back: no
+    /// CRCs until `rescan`.
+    pub fn set_raw(&mut self) -> io::Result<()> {
+        self.changed();
+        self.ensure_fd()?;
+        self.raw = true;
+        Ok(())
+    }
+
+    pub fn is_raw(&self) -> bool {
+        self.raw
+    }
+
+    fn raw_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_ref().expect("raw mode has a memfd").as_fd()
     }
 
     /// Takes the size and bytes from the memfd as they are now (after
     /// passthrough writes): every block's CRC recomputed, all-zero blocks
-    /// punched out, preallocation dropped where data now is.
-    pub fn rescan(&mut self) -> io::Result<()> {
+    /// punched out, preallocation dropped where data now is. True when the
+    /// content or size differs from what the CRCs said before.
+    pub fn rescan(&mut self) -> io::Result<bool> {
         self.changed();
-        let Some(fd) = &self.fd else { return Ok(()) };
+        self.raw = false;
+        let Some(fd) = &self.fd else { return Ok(false) };
         let size = sys::fstat(fd.as_fd())?.st_size as u64;
         let raw = std::os::fd::AsRawFd::as_raw_fd(fd);
         let mut crcs = Crcs::default();
@@ -605,10 +664,11 @@ impl MemFile {
             }
             pos = b * BLOCK;
         }
+        let changed = crcs != self.crcs || size != self.size;
         self.crcs = crcs;
         self.prealloc.remove(size.div_ceil(BLOCK), u64::MAX);
         self.size = size;
-        Ok(())
+        Ok(changed)
     }
 
     /// Gives up the bytes, keeping only the CRCs (they no longer count as
@@ -811,7 +871,8 @@ mod tests {
         sys::pwrite_all(fd.as_fd(), b"tail", 6 * 4096 + 10).unwrap();
         model.resize(6 * 4096 + 14, 0);
         model[6 * 4096 + 10..].copy_from_slice(b"tail");
-        m.rescan().unwrap();
+        assert!(m.rescan().unwrap(), "changed");
+        assert!(!m.rescan().unwrap(), "unchanged since");
         m.check_invariants();
         assert_eq!(m.size(), model.len() as u64);
         let mut out = Vec::new();
@@ -829,6 +890,39 @@ mod tests {
         let mut e = MemFile::new().unwrap();
         e.rescan().unwrap();
         assert_eq!(e.size(), 0);
+    }
+
+    #[test]
+    fn raw_mode_works_on_the_memfd_until_rescanned() {
+        let mut m = MemFile::new().unwrap();
+        m.write(0, &[1u8; 2 * 4096]).unwrap();
+        m.set_raw().unwrap();
+        let fd = m.fd().unwrap().try_clone_to_owned().unwrap();
+        let mut model = vec![1u8; 2 * 4096];
+        // The kernel writes, and so do we, with no CRCs in the way.
+        sys::pwrite_all(fd.as_fd(), b"kernel", 100).unwrap();
+        model[100..106].copy_from_slice(b"kernel");
+        assert_eq!(m.size(), model.len() as u64);
+        m.write(4000, b"pavod").unwrap();
+        model[4000..4005].copy_from_slice(b"pavod");
+        sys::pwrite_all(fd.as_fd(), b"far", 40000).unwrap();
+        model.resize(40003, 0);
+        model[40000..].copy_from_slice(b"far");
+        assert_eq!(m.size(), 40003);
+        assert_eq!(m.seek(9000, true), Some(36864), "data at the block of 40000");
+        m.zero_range(50, 4096).unwrap();
+        model[50..4146].fill(0);
+        let mut out = Vec::new();
+        m.read(0, 50000, &mut out).unwrap();
+        assert_eq!(out, model);
+        m.truncate(30000).unwrap();
+        model.truncate(30000);
+        m.rescan().unwrap();
+        assert!(!m.is_raw());
+        m.check_invariants();
+        out.clear();
+        m.read(0, 50000, &mut out).unwrap();
+        assert_eq!(out, model);
     }
 
     #[test]

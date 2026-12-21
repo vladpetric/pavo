@@ -544,16 +544,30 @@ so they can go upstream. PAVO runs without any of them, just more slowly.
     not with `-o passthrough=off`). An unchanged ignored file opened
     read-only is served by `pavod` from the lower copy, so as not to copy it
     into RAM just to read it.
-  - **While passthrough opens exist**, the memfd's bytes change behind the
-    RAM tier's back, so its CRCs are stale. Anything `pavod` does with the
-    content first rescans the memfd: truncate, fallocate, lseek, a read or
-    write that still reaches it, adoption, the spill. `getattr` takes size
-    and times from the memfd. The scrubber and eviction leave such files
-    alone. At the last close the memfd is rescanned (new CRCs, all-zero
-    blocks punched out) and the backing file released. The page cache
-    needs nothing: a passthrough open has no `FOPEN_KEEP_CACHE`, so the
-    kernel drops the inode's cached pages, and nothing fills them until
-    the last passthrough close.
+  - **While a passthrough writer exists** the kernel changes the memfd's
+    bytes behind the RAM tier's back, so the file's CRCs mean nothing:
+    its MemFile is in raw mode, where truncate, fallocate, lseek, and any
+    read or write that still reaches `pavod`, act on the memfd as it is,
+    unchecked. (The first design rescanned before each of those; xfstests
+    generic/610's 12,800 punches into a 100 MB file made that quadratic.)
+    Each close (FLUSH, synchronous, after the closing process's mappings
+    are gone) and the last release rescan it: new CRCs, all-zero blocks
+    punched out. So do adoption, relogging and the spill, before they hand
+    the content on. The scrubber and eviction leave such files alone.
+  - **Size and times** come from the memfd while passthrough lasts, and
+    attribute replies carry a zero TTL, since passthrough writes (mmap ones
+    above all) never tell the kernel's FUSE inode; the first passthrough
+    open drops the attributes the kernel had cached. The memfd's mtime is
+    set to the node's at that open, so any write moves it. One does not:
+    an mmap write to a page a read fault had already mapped writable
+    (tmpfs has no page_mkwrite). The rescan at close compares the CRCs, and
+    a change the mtime missed stamps mtime and ctime then (generic/080).
+  - **Space.** Nothing is reserved for ignored files, which reach the lower
+    filesystem at a spill; a fallocate larger than the lower filesystem's
+    free space still fails with ENOSPC (generic/213).
+  - **The page cache** needs nothing: a passthrough open has no
+    `FOPEN_KEEP_CACHE`, so the kernel drops the inode's cached pages, and
+    nothing fills them until the last passthrough close.
   - **Adopted while open.** If a rule change makes the file persistent
     while passthrough opens exist, it is adopted with its content at that
     moment, and its content is logged again at `fsync` and at the last
