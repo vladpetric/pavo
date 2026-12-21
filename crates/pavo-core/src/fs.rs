@@ -2408,19 +2408,35 @@ impl Pavo {
     fn forsake(&self, ns: &mut Ns, top: u64, path: &[u8]) -> Result<Vec<Record>> {
         let nodes = self.load_subtree(ns, top)?;
         let mut recs = Vec::new();
-        let base = ns.path_of(top).ok_or(Errno::ENOENT)?;
         let t = ts(now());
+        // A name moves with the subtree when its (old) path is under `path`.
+        let under = |p: &[u8]| p == path || (p.starts_with(path) && p.get(path.len()) == Some(&b'/'));
         for &ino in nodes.iter().rev() {
             let class = self.class_of(ns, ino)?;
             let node = self.node(ino)?;
+            let names: Vec<Vec<u8>> = ns
+                .links
+                .get(&ino)
+                .map(|l| l.iter().filter_map(|(p, n)| ns.child_path(*p, n)).collect())
+                .unwrap_or_default();
+            let (inside, outside): (Vec<Vec<u8>>, Vec<Vec<u8>>) = names.into_iter().partition(|p| under(p));
+            let is_dir = node.kind == Kind::Dir;
+            // A hard link from outside the subtree that git keeps: the file
+            // stays persistent, and only its names in the subtree go.
+            let stays = class == Class::Persistent
+                && !is_dir
+                && outside.iter().any(|p| self.classify_path(ns, p, false) == Class::Persistent);
             let mut st = node.st.lock().unwrap();
-            self.detach(&node, &mut st)?;
             if class == Class::Persistent {
-                let p = ns.path_of(ino).ok_or(Errno::ENOENT)?;
-                let mut rel = path.to_vec();
-                rel.extend_from_slice(&p[base.len()..]);
-                recs.push(Record::Remove { path: rel, obj: st.obj, dir: node.kind == Kind::Dir, parent_mtime: t });
+                // Every kept name in the subtree is in the lower filesystem.
+                for p in inside.iter().filter(|p| self.classify_path(ns, p, is_dir) == Class::Persistent) {
+                    recs.push(Record::Remove { path: p.clone(), obj: st.obj, dir: is_dir, parent_mtime: t });
+                }
             }
+            if stays {
+                continue;
+            }
+            self.detach(&node, &mut st)?;
             st.class = Some(Class::Ephemeral);
             st.eph_dirty = true;
             st.moved = true;
