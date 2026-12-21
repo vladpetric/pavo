@@ -42,6 +42,15 @@ enum Cmd {
         /// Mount source shown in /proc/mounts.
         #[arg(long, default_value = "pavo")]
         fsname: String,
+        /// Seconds between scrubs of the RAM tier (0: never).
+        #[arg(long, default_value_t = 300)]
+        scrub_interval: u64,
+        /// Scrub rate limit, bytes per second.
+        #[arg(long, default_value = "1G")]
+        scrub_rate: String,
+        /// Accept trusted.pavo.debug.* xattrs (bit flips etc.); tests only.
+        #[arg(long)]
+        debug_hooks: bool,
         mountpoint: PathBuf,
     },
     /// Replays the log onto the lower filesystem without mounting.
@@ -120,7 +129,8 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("end {}", r.end);
             Ok(())
         }
-        Cmd::Mount { lower, log, no_log, threads, fsname, mountpoint } => {
+        Cmd::Mount { lower, log, no_log, threads, fsname, scrub_interval, scrub_rate, debug_hooks, mountpoint } => {
+            let scrub_rate = parse_size(&scrub_rate)?;
             let l = Arc::new(Lower::open(&lower).map_err(|e| format!("open {}: {e}", lower.display()))?);
             l.ensure_meta().map_err(|e| format!("{}: {e}", lower.display()))?;
             let lock = l
@@ -152,6 +162,22 @@ fn run(cli: Cli) -> Result<(), String> {
             let limits = pavo_core::limits::Limits::probe(&l).map_err(|e| format!("probing {}: {e}", lower.display()))?;
             log::info!("lower limits: {limits:?}");
             let fs = Arc::new(Pavo::new(l.clone(), plog_.clone(), limits).map_err(|e| format!("init: {e}"))?);
+            if debug_hooks {
+                log::warn!("debug hooks are on: trusted.pavo.debug.* can corrupt data");
+                fs.enable_debug_hooks();
+            }
+            if scrub_interval > 0 {
+                let f = fs.clone();
+                std::thread::Builder::new()
+                    .name("scrub".into())
+                    .spawn(move || {
+                        loop {
+                            std::thread::sleep(std::time::Duration::from_secs(scrub_interval));
+                            f.scrub(scrub_rate);
+                        }
+                    })
+                    .map_err(|e| format!("scrub thread: {e}"))?;
+            }
             unmount_on_signal(mountpoint.clone());
             let opts = MountOptions { fsname, ..MountOptions::default() };
             let session = Session::mount(&mountpoint, &opts)

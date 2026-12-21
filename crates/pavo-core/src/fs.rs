@@ -1403,6 +1403,20 @@ impl Filesystem for Pavo {
             }
         }
         let replaced_dir = !exchange && dnode.as_ref().is_some_and(|d| d.kind == Kind::Dir);
+        // A replaced file that keeps other names may have lost its last kept
+        // one: then it turns ignored, and its remaining names were never
+        // logged, so their lower copies (if any) cannot be trusted.
+        if let (false, Some(dn), Some(Class::Persistent)) = (exchange, &dnode, c_rep) {
+            if dn.kind != Kind::Dir
+                && ns.links.get(&dn.ino).is_some_and(|l| !l.is_empty())
+                && self.classify_node(&mut ns, dn.ino, false, None) == Class::Ephemeral
+            {
+                let mut st = dn.st.lock().unwrap();
+                st.class = Some(Class::Ephemeral);
+                st.eph_dirty = true;
+                st.moved = true;
+            }
+        }
         // Classes below the moved object(s) may have changed with their
         // paths: the transitions go in one group with the rename, after it,
         // since they name the new paths.
@@ -1930,6 +1944,17 @@ impl Pavo {
             // Removing an ignore file or the index: transitions first.
             self.rules_changed(&mut ns, &path, rec.into_iter().collect())?;
         }
+        if !is_dir && class == Class::Persistent && ns.links.get(&ino).is_some_and(|l| !l.is_empty()) {
+            // The file keeps other names; if none of them is kept any more it
+            // turns ignored, and its remaining names were never logged, so
+            // their lower copies (if any) cannot be trusted.
+            if self.classify_node(&mut ns, ino, false, None) == Class::Ephemeral {
+                let mut st = node.st.lock().unwrap();
+                st.class = Some(Class::Ephemeral);
+                st.eph_dirty = true;
+                st.moved = true;
+            }
+        }
         drop(ns);
         {
             let pn = self.node(parent)?;
@@ -1992,11 +2017,14 @@ impl Pavo {
                     match (old, new) {
                         (Some(Class::Ephemeral), Class::Persistent) => recs.extend(self.adopt(ns, ino)?),
                         (Some(Class::Persistent), Class::Ephemeral) => {
-                            // The lower copy (after pending writeback) is current.
+                            // With one name, the lower copy (after pending
+                            // writeback) is current. With several, ignored
+                            // names may never have reached the lower fs.
+                            let multi = ns.links.get(&ino).is_some_and(|l| l.len() > 1);
                             let mut st = node.st.lock().unwrap();
                             st.class = Some(Class::Ephemeral);
-                            st.eph_dirty = false;
-                            st.moved = false;
+                            st.eph_dirty = multi;
+                            st.moved = multi;
                         }
                         _ => {
                             if cached.is_some() || old.is_some() {
@@ -2253,7 +2281,11 @@ impl Pavo {
                     let st = node.st.lock().unwrap();
                     (st.eph_dirty, st.moved)
                 };
-                let in_place = node.st.lock().unwrap().lower_copy && !moved && lower_names.contains(name);
+                // An ignored file with several names is rewritten whole (one
+                // name written, the others linked): its lower names need not
+                // be one inode.
+                let multi = node.kind != Kind::Dir && ns.links.get(ino).is_some_and(|l| l.len() > 1);
+                let in_place = !multi && node.st.lock().unwrap().lower_copy && !moved && lower_names.contains(name);
                 if class == Class::Ephemeral && !(in_place && (!dirty || node.kind == Kind::Dir)) {
                     if lower_names.contains(name) {
                         deletes.push(join_path(&dpath, name));
@@ -2395,10 +2427,24 @@ impl Pavo {
                     let mut off = 0u64;
                     while off < st.size {
                         let mut chunk = Vec::new();
-                        m.read(off, 1 << 20, &mut chunk).map_err(|e| match e {
-                            memfile::Error::Io(e) => e,
-                            memfile::Error::Corrupt(_) => io::Error::from_raw_os_error(libc::EIO),
-                        })?;
+                        match m.read(off, 1 << 20, &mut chunk) {
+                            Ok(()) => {}
+                            Err(memfile::Error::Io(e)) => return Err(e),
+                            Err(memfile::Error::Corrupt(c)) => {
+                                // Never write corrupt data down. An ignored file
+                                // has no other copy: leave it out.
+                                log::error!(
+                                    "spill: {} has a corrupt block ({}); not written",
+                                    String::from_utf8_lossy(path),
+                                    c.block
+                                );
+                                drop(fd);
+                                // SAFETY: valid C string and descriptor.
+                                unsafe { libc::unlinkat(dfd, name.as_ptr(), 0) };
+                                written.remove(&ino);
+                                return Ok(());
+                            }
+                        }
                         if chunk.is_empty() {
                             break;
                         }

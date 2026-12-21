@@ -363,6 +363,15 @@ class Failure(Exception):
     pass
 
 
+OPLOG = []  # every (history index, op, outcome) of the current round
+
+
+def dump_oplog():
+    with open("/var/tmp/crash-ops.txt", "w") as f:
+        for idx, o, res in OPLOG:
+            f.write(f"op->{idx}: {o} {res}\n")
+
+
 def one_round(rng, round_no, n_ops, cycles, verbose):
     # The reference is ext4, like the lower filesystem: tmpfs differs in
     # details (no FALLOC_FL_ZERO_RANGE, say) that are not PAVO's to copy.
@@ -393,7 +402,8 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
     seed(os.path.join(LOWER, SUB), rng)
 
     wl = Workload(rng)
-    oplog = []  # (history index after the op, op, outcome)
+    oplog = OPLOG  # (history index after the op, op, outcome)
+    oplog.clear()
     refsub = os.path.join(ref, SUB)
 
     def record():
@@ -468,6 +478,10 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
             wait_no_pavo()
             got = digest(os.path.join(LOWER, SUB))
             if got != history[-1]:
+                with open("/var/tmp/crash-exp.txt", "w") as f:
+                    f.write(history[-1])
+                with open("/var/tmp/crash-got.txt", "w") as f:
+                    f.write(got)
                 import difflib
                 for l in list(difflib.unified_diff(history[-1].splitlines(), got.splitlines(), "mount", "lower after clean unmount", lineterm=""))[:40]:
                     print("   ", l)
@@ -549,7 +563,8 @@ def main():
         try:
             one_round(rng, rnd, a.ops, a.cycles, a.verbose)
         except Failure as e:
-            print(f"FAIL (seed {seed0}, round {rnd}): {e}")
+            dump_oplog()
+            print(f"FAIL (seed {seed0}, round {rnd}): {e} (all ops: /var/tmp/crash-ops.txt)")
             return 1
         print(f"round {rnd}: ok")
     print("all rounds passed")
