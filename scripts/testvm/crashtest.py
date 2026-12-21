@@ -125,13 +125,16 @@ def kept_manifest(repo, sub, m):
     paths = [l.split(" ", 1)[0] for l in lines if not l.startswith("LINKS ")]
     ign = {p[len(sub) + 1:] for p in git_ignored(repo, [f"{sub}/{p}" for p in paths])}
     out = []
+    links = []
     for l in lines:
         if l.startswith("LINKS "):
             names = [n for n in l.split()[1:] if n not in ign]
             if len(names) > 1:
-                out.append("LINKS " + " ".join(names))
+                links.append(names)
         elif l.split(" ", 1)[0] not in ign:
             out.append(l)
+    # Sorted again: dropping ignored names changes the order manifest() chose.
+    out += ["LINKS " + " ".join(n) for n in sorted(links)]
     return "\n".join(out)
 
 
