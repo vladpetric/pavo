@@ -1504,9 +1504,12 @@ impl Pavo {
     }
 
     fn open_common(&self, node: &Node, st: &mut NodeState, open_flags: u32) -> Opened {
-        use pavo_fuse::abi::fopen::{KEEP_CACHE, PASSTHROUGH};
+        use pavo_fuse::abi::fopen::{KEEP_CACHE, NOFLUSH, PASSTHROUGH};
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
         let writable = open_flags as i32 & libc::O_ACCMODE != libc::O_RDONLY;
+        // A reader's close has nothing for pavod to do (`flush`): spare the
+        // round trip (a compiler opens hundreds of headers per file).
+        let noflush = if writable { 0 } else { NOFLUSH };
         // The mode is chosen at the first open and kept until the last
         // close: the kernel fails an open that does not match (§12).
         if st.opens == 0 && st.pt.is_none() && self.may_pass_through(node, st, writable) {
@@ -1528,14 +1531,14 @@ impl Pavo {
         st.opens += 1;
         if let Some(pt) = &st.pt {
             self.counters.pt_opens.fetch_add(1, Ordering::Relaxed);
-            return Opened { fh, flags: PASSTHROUGH, backing_id: pt.id };
+            return Opened { fh, flags: PASSTHROUGH | noflush, backing_id: pt.id };
         }
         // pavod is the only writer, so the page cache may outlive an open. At
         // `full` it does not: every open drops it, so reads go through pavod's
         // checks again (§10.2). Not FOPEN_DIRECT_IO: direct writes and shared
         // writable mmap of the same pages lose writes (xfstests generic/346).
         let flags = if self.integrity() == crate::integrity::Integrity::Full { 0 } else { KEEP_CACHE };
-        Opened { fh, flags, backing_id: 0 }
+        Opened { fh, flags: flags | noflush, backing_id: 0 }
     }
 
     /// Ignored files, written or already in RAM, when passthrough is on and
