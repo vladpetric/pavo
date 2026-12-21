@@ -535,11 +535,13 @@ found real bugs; their messages in the git log name them.
   with recovery's own replay; the kept names must show the reference state
   after that operation exactly. A clean unmount must reproduce the whole
   tree, ignored names included. `EXHAUST_DIRS=1` puts two of the names in
-  a directory a `/d/` rule can ignore. Clean as of the last run: length 3,
+  a directory that can be renamed between `d` and `e`, each with a rule that
+  can ignore it whole. Clean as of the last run: length 3,
   single rule source (325k cases) and directories (1.26M); length 2, two
   rule sources (412k). It found files reading their content through a lower
-  inode writeback unlinked, and files classified from their loaded names
-  alone while others sat in directories not loaded yet.
+  inode writeback unlinked, files classified from their loaded names alone
+  while others sat in directories not loaded yet, and hard-linked files
+  mishandled when their directory moved across the ignore boundary.
 - **Model checker** (`formal/`, Lean 4, `lake build && .lake/build/bin/check
   N`). An executable model of writeback, crash and recovery over a flat
   namespace with hard links and pre-PAVO objects. For every operation
