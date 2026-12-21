@@ -5,18 +5,37 @@ set -euo pipefail
 name=$1
 mnt=$2
 shift 2
+opts=""
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -o) opts=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+# A remount (mount -o remount,ro ...) changes the existing mount in the
+# kernel; it must not start another daemon.
+if [[ ,$opts, == *,remount,* ]]; then
+    exec /usr/bin/mount -i -t fuse.pavo -o "$opts" "$name" "$mnt"
+fi
 base=${PAVO_XFS_BASE:-/mnt/xfsbase}
 lower=$base/$name
 log=$base/$name.log
 mkdir -p "$lower"
 [[ -f $log ]] || /usr/local/bin/pavo format-log "$log" --size 512M > /dev/null
-setsid /usr/local/bin/pavo mount --fsname "$name" --lower "$lower" --log "$log" "$mnt" >> "/var/log/pavo-$name.log" 2>&1 < /dev/null &
-pid=$!
-for _ in $(seq 1 400); do
+# The daemon runs as its own transient service: started from inside the
+# caller's cgroup (xfstests runs each test in a systemd scope), it would be
+# killed with that scope.
+unit="pavo-$name-$$"
+systemd-run --quiet --collect --unit="$unit" \
+    -p StandardOutput="append:/var/log/pavo-$name.log" -p StandardError="append:/var/log/pavo-$name.log" \
+    /usr/local/bin/pavo mount --fsname "$name" --lower "$lower" --log "$log" "$mnt"
+for _ in $(seq 1 1200); do
     if awk -v m="$mnt" '$2 == m && $3 == "fuse.pavo" { found = 1 } END { exit !found }' /proc/mounts; then
         exit 0
     fi
-    kill -0 "$pid" 2> /dev/null || break
+    case $(systemctl show -p ActiveState --value "$unit") in
+        failed|inactive) break ;;
+    esac
     sleep 0.05
 done
 echo "mount.fuse.pavo: mounting $name on $mnt failed" >&2
