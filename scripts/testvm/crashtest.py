@@ -43,13 +43,21 @@ RENAME_NOREPLACE, RENAME_EXCHANGE = 1, 2
 FALLOC_FL_KEEP_SIZE, FALLOC_FL_PUNCH_HOLE, FALLOC_FL_ZERO_RANGE = 1, 2, 0x10
 AT_FDCWD = -100
 
-LOWER = "/mnt/lower"
-MNT = "/mnt/pavo"
-LOG_DEV = "/dev/disk/by-id/virtio-pavolog"
+# PAVO_CT_<NAME> overrides each, so two campaigns can run side by side
+# (on loop devices, say).
+E = lambda name, default: os.environ.get(f"PAVO_CT_{name}", default)
+LOWER = E("LOWER", "/mnt/lower")
+MNT = E("MNT", "/mnt/pavo")
+LOG_DEV = E("LOG_DEV", "/dev/disk/by-id/virtio-pavolog")
+LOWER_DEV = E("LOWER_DEV", "/dev/disk/by-id/virtio-pavotest")
+# Where results and evidence go: crash-*.txt, and before each recovery the
+# lower filesystem (with xattrs) and the log's first 64 MiB, so a failure
+# can be replayed.
+OUT = E("OUT", "/var/tmp")
 # PAVO_LOWER_FS=zfs: the lower filesystem is a ZFS pool on the same disk,
 # with the properties of a typical home dataset (DESIGN.md §13); default ext4.
 LOWER_FS = os.environ.get("PAVO_LOWER_FS", "ext4")
-ZPOOL = "pavoct"
+ZPOOL = E("POOL", "pavoct")
 
 
 def make_lower(dev, mnt, pool=ZPOOL):
@@ -82,10 +90,10 @@ if EVICT:
 # workload escape at most one level, and must find the same nothing there.
 SUB = "ct/w"
 SKIP_TOP = {".pavo", "lost+found"}
-REF_DEV = "/dev/disk/by-id/virtio-pavoscratch"
+REF_DEV = E("REF_DEV", "/dev/disk/by-id/virtio-pavoscratch")
 ROOT_IGNORE = b"*.o\nbuild/\n"
 IGNORE_PATTERNS = ["x", "*.o", "f2", "c/", "!x.o", "a/f1", "zz"]
-REF_MNT = "/mnt/ref"
+REF_MNT = E("REF_MNT", "/mnt/ref")
 
 
 def renameat2(a, b, flags):
@@ -398,7 +406,7 @@ def wait_no_pavo():
 
 
 def mount_pavo():
-    with open("/var/log/pavo-crashtest.log", "ab") as logf:
+    with open(f"{OUT}/pavo-crashtest.log", "ab") as logf:
         subprocess.Popen(["pavo", "mount", "--lower", LOWER, "--log", LOG_DEV, *OPTS, MNT],
                          stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, start_new_session=True)
     for _ in range(400):
@@ -406,7 +414,7 @@ def mount_pavo():
             if any(l.split()[1] == MNT and l.split()[2] == "fuse.pavo" for l in f):
                 return
         time.sleep(0.025)
-    raise RuntimeError("mount failed; see /var/log/pavo-crashtest.log")
+    raise RuntimeError(f"mount failed; see {OUT}/pavo-crashtest.log")
 
 
 def crash():
@@ -423,7 +431,7 @@ OPLOG = []  # every (history index, op, outcome) of the current round
 
 
 def dump_oplog():
-    with open("/var/tmp/crash-ops.txt", "w") as f:
+    with open(f"{OUT}/crash-ops.txt", "w") as f:
         for idx, o, res in OPLOG:
             f.write(f"op->{idx}: {o} {res}\n")
 
@@ -448,7 +456,7 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
         wait_no_pavo()
     unmount_lower(LOWER)
     sh("umount", LOWER, check=False)
-    make_lower("/dev/disk/by-id/virtio-pavotest", LOWER)
+    make_lower(LOWER_DEV, LOWER)
     os.makedirs(os.path.join(LOWER, SUB))
     sh("git", "init", "-q", LOWER)
     with open(os.path.join(LOWER, ".gitignore"), "wb") as f:
@@ -529,9 +537,9 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
             wait_no_pavo()
             got = digest(os.path.join(LOWER, SUB))
             if got != history[-1]:
-                with open("/var/tmp/crash-exp.txt", "w") as f:
+                with open(f"{OUT}/crash-exp.txt", "w") as f:
                     f.write(history[-1])
-                with open("/var/tmp/crash-got.txt", "w") as f:
+                with open(f"{OUT}/crash-got.txt", "w") as f:
                     f.write(got)
                 import difflib
                 for l in list(difflib.unified_diff(history[-1].splitlines(), got.splitlines(), "mount", "lower after clean unmount", lineterm=""))[:40]:
@@ -552,7 +560,9 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
             # Leave the crashed state for inspection (lower + log).
             print(f"stopped before recovery in cycle {cycle}")
             sys.exit(3)
-        # Recover and compare what git does not ignore.
+        # The evidence, then recover and compare what git does not ignore.
+        sh("tar", "--xattrs", "--xattrs-include=*", "-cf", f"{OUT}/crash-pre-lower.tar", "-C", LOWER, ".")
+        sh("dd", f"if={LOG_DEV}", f"of={OUT}/crash-pre-log.img", "bs=1M", "count=64", "status=none")
         r = sh("pavo", "recover", "--lower", LOWER, "--log", LOG_DEV, check=False)
         if r.returncode != 0:
             raise Failure(f"round {round_no} cycle {cycle}: recover failed: {r.stderr.strip()}")
@@ -567,9 +577,9 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
             import difflib
             best = min(range(start, len(history)),
                        key=lambda i: sum(1 for l in difflib.unified_diff(kept[i].splitlines(), got.splitlines(), lineterm="") if l[:1] in "+-"))
-            with open("/var/tmp/crash-got.txt", "w") as f:
+            with open(f"{OUT}/crash-got.txt", "w") as f:
                 f.write(got_full)
-            with open("/var/tmp/crash-exp.txt", "w") as f:
+            with open(f"{OUT}/crash-exp.txt", "w") as f:
                 f.write(history[best])
             print(f"closest expected state: after op {best}")
             for l in list(difflib.unified_diff(kept[best].splitlines(), got.splitlines(), "expected", "recovered", lineterm=""))[:40]:
@@ -583,7 +593,7 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
                 if near or related:
                     print(f"    op->{idx}: {o} {res}")
             raise Failure(f"round {round_no} cycle {cycle}: recovered state matches no prefix "
-                          f"(ops {start}..{len(history) - 1}); see /var/tmp/crash-got.txt")
+                          f"(ops {start}..{len(history) - 1}); see {OUT}/crash-got.txt")
         k = max(matches)
         if k < durable:
             raise Failure(f"round {round_no} cycle {cycle}: recovered state {k} is older than the last fsync {durable}")
@@ -620,7 +630,7 @@ def main():
             one_round(rng, rnd, a.ops, a.cycles, a.verbose)
         except Failure as e:
             dump_oplog()
-            print(f"FAIL (seed {seed0}, round {rnd}): {e} (all ops: /var/tmp/crash-ops.txt)")
+            print(f"FAIL (seed {seed0}, round {rnd}): {e} (all ops: {OUT}/crash-ops.txt)")
             return 1
         print(f"round {rnd}: ok")
     print("all rounds passed")

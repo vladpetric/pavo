@@ -71,12 +71,12 @@ fn run(lower: &Lower, log: &Log, stop: &AtomicBool, stats: &Stats) {
             loop {
                 match apply(lower, q.lsn, &q.record, &mut dirty) {
                     Ok(Outcome::Applied) => {
-                        log::trace!("lsn {}: applied: {:?}", q.lsn, q.record);
+                        log::trace!("lsn {}: applied: {}", q.lsn, q.record.summary());
                         stats.applied.fetch_add(1, Ordering::Relaxed);
                         break;
                     }
                     Ok(Outcome::Skipped(why)) => {
-                        log::debug!("lsn {}: skipped ({why}): {:?}", q.lsn, q.record);
+                        log::debug!("lsn {}: skipped ({why}): {}", q.lsn, q.record.summary());
                         stats.skipped.fetch_add(1, Ordering::Relaxed);
                         break;
                     }

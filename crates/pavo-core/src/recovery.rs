@@ -105,7 +105,7 @@ pub fn replay(
         match apply(lower, *lsn, rec, &mut dirty) {
             Ok(Outcome::Applied) => applied += 1,
             Ok(Outcome::Skipped(why)) => {
-                ::log::debug!("recovery lsn {lsn}: skipped ({why})");
+                ::log::debug!("recovery lsn {lsn}: skipped ({why}): {}", rec.summary());
                 skipped += 1;
             }
             Err(e) if crate::apply::is_permanent(rec, &e) => {

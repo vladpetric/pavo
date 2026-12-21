@@ -6,6 +6,7 @@ use pavo_core::integrity::Integrity;
 use pavo_core::log::{self as plog, Log};
 use pavo_core::lower::Lower;
 use pavo_core::pressure;
+use pavo_core::record::Record;
 use pavo_core::recovery;
 use pavo_core::writeback::Writeback;
 use pavo_fuse::{MountOptions, Session};
@@ -75,7 +76,13 @@ enum Cmd {
         log: PathBuf,
     },
     /// Prints the superblock and the records after the checkpoint.
-    DumpLog { log: PathBuf },
+    DumpLog {
+        log: PathBuf,
+        /// Every record from LSN 0 that still chains, older epochs too,
+        /// with its epoch: what a crash test's log held before recovery.
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 fn parse_size(s: &str) -> Result<u64, String> {
@@ -129,16 +136,20 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("recovered: {} records applied, {} skipped", r.applied, r.skipped);
             Ok(())
         }
-        Cmd::DumpLog { log } => {
+        Cmd::DumpLog { log, all } => {
+            let show = |rec: &Record| rec.summary();
+            if all {
+                let (sb, recs) = plog::scan_all(&log, 0).map_err(|e| format!("{}: {e}", log.display()))?;
+                println!("{sb:?}");
+                for (lsn, epoch, rec) in &recs {
+                    println!("{lsn:>12} e{epoch} {}", show(rec));
+                }
+                return Ok(());
+            }
             let r = plog::recover(&log).map_err(|e| format!("{}: {e}", log.display()))?;
             println!("{:?}", r.sb);
             for (lsn, rec) in &r.records {
-                let mut s = format!("{rec:?}");
-                if s.len() > 300 {
-                    s.truncate(300);
-                    s.push_str("...");
-                }
-                println!("{lsn:>12} {s}");
+                println!("{lsn:>12} {}", show(rec));
             }
             println!("end {}", r.end);
             Ok(())

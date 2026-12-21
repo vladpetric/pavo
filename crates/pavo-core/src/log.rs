@@ -208,6 +208,42 @@ pub fn recover(path: &Path) -> io::Result<Recovered> {
     Ok(Recovered { sb, records, end })
 }
 
+/// Every record from LSN `from` on, whatever its epoch, while they chain
+/// (each starts where the one before ended): for inspecting a log after the
+/// fact (`pavo dump-log`). Each comes with its epoch. Stops at the first
+/// position holding no valid record, or after a full capacity.
+pub fn scan_all(path: &Path, from: u64) -> io::Result<(Superblock, Vec<(u64, u32, Record)>)> {
+    let f = open_dev(path, false)?;
+    let mut buf = vec![0u8; SB_SIZE as usize];
+    let mut best: Option<Superblock> = None;
+    for slot in 0..2 {
+        f.read_exact_at(&mut buf, slot * SB_SIZE)?;
+        if let Some(sb) = Superblock::decode(&buf) {
+            if best.is_none_or(|b| sb.seq > b.seq) {
+                best = Some(sb);
+            }
+        }
+    }
+    let sb = best.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no valid log superblock"))?;
+    let mut out = Vec::new();
+    let mut lsn = from;
+    let mut hdr = [0u8; HEADER];
+    while lsn - from + HEADER as u64 <= sb.capacity {
+        read_wrapped(&f, sb.capacity, lsn, &mut hdr)?;
+        let epoch = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
+        let stamp = (sb.stamp() & !0xffff_ffff) | epoch as u64;
+        let Ok(len) = Record::peek_len(&hdr, lsn, stamp) else { break };
+        let mut rec = vec![0u8; len];
+        read_wrapped(&f, sb.capacity, lsn, &mut rec)?;
+        match Record::decode(&rec, lsn, stamp) {
+            Ok(r) => out.push((lsn, epoch, r)),
+            Err(_) => break,
+        }
+        lsn += len as u64;
+    }
+    Ok((sb, out))
+}
+
 fn read_wrapped(f: &File, cap: u64, lsn: u64, buf: &mut [u8]) -> io::Result<()> {
     let pos = lsn % cap;
     let first = ((cap - pos) as usize).min(buf.len());

@@ -278,6 +278,48 @@ pub fn valid_path(p: &[u8]) -> bool {
 }
 
 impl Record {
+    /// A one-line form for logs: byte strings as text when they are, data
+    /// as its length and an FNV-1a hash. Which write went where is what
+    /// matters there.
+    pub fn summary(&self) -> String {
+        let mut s = match self {
+            Record::Write { path, obj, offset, data, size, .. } => {
+                let h = data.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+                format!(
+                    "Write {{ path: {:?}, obj: {obj:?}, offset: {offset}, len: {}, size: {size:?}, fnv: {h:016x} }}",
+                    String::from_utf8_lossy(path),
+                    data.len()
+                )
+            }
+            r => format!("{r:?}"),
+        };
+        // Byte lists that are text, as text: `[97, 47, 98]` -> `"a/b"`.
+        let mut out = String::with_capacity(s.len());
+        while let Some(i) = s.find('[') {
+            out.push_str(&s[..i]);
+            let rest = &s[i..];
+            let j = rest.find(']').unwrap_or(rest.len() - 1);
+            let bytes: Option<Vec<u8>> = rest[1..j].split(", ").map(|x| x.parse::<u8>().ok()).collect();
+            match bytes {
+                Some(b) if !b.is_empty() && b.iter().all(|c| (0x20..0x7f).contains(c)) => {
+                    out.push_str(&format!("{:?}", String::from_utf8_lossy(&b)))
+                }
+                _ => out.push_str(&rest[..=j]),
+            }
+            s = rest[j + 1..].to_string();
+        }
+        out.push_str(&s);
+        if out.len() > 600 {
+            let mut k = 600;
+            while !out.is_char_boundary(k) {
+                k -= 1;
+            }
+            out.truncate(k);
+            out.push_str("...");
+        }
+        out
+    }
+
     /// Records that change which object a name refers to. Writeback records
     /// each one's LSN in the lower filesystem as it applies it (apply.rs).
     pub fn is_namespace(&self) -> bool {
@@ -571,6 +613,20 @@ impl Record {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summaries_show_paths_as_text_and_data_as_a_hash() {
+        let obj = Obj { id: 7, base: false };
+        let w = Record::Write { path: b"a/f1".to_vec(), obj, offset: 3, mtime: Time::default(), data: vec![0, 1, 2], size: Some(6) };
+        let s = w.summary();
+        assert!(s.contains(r#"path: "a/f1""#) && s.contains("len: 3") && s.contains("fnv: "), "{s}");
+        let l = Record::Link { path: b"a/f1".to_vec(), obj, newpath: b"a/x.o".to_vec(), parent_mtime: Time::default() };
+        let s = l.summary();
+        assert!(s.contains(r#""a/f1""#) && s.contains(r#""a/x.o""#), "{s}");
+        // Binary bytes stay a list.
+        let x = Record::SetXattr { path: b"p".to_vec(), obj, name: b"user.a".to_vec(), value: vec![0, 200] };
+        assert!(x.summary().contains("[0, 200]"));
+    }
 
     fn samples() -> Vec<Record> {
         let o = Obj { id: 0x1234_5678_9abc_def0_1122_3344_5566_7788, base: true };
