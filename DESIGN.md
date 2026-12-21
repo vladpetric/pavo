@@ -810,7 +810,10 @@ found real bugs; their messages in the git log name them.
   - Negative entries: a name `lookup` does not find is cached by the
     kernel (node id 0, the entry TTL), which the 24 h positive TTL already
     assumes is safe (every change comes through the mount). No effect on
-    checkout, whose misses are all first probes.
+    checkout, whose misses are all first probes; the build, whose include
+    searches probe the same missing names again and again, went from
+    125.9 s to 117.9 s and warm status from 0.30 s to 0.25 s (means of 2,
+    interleaved). That puts the build at +25% over native.
 - **Lower filesystems.** Everything above ran over ext4 unless it says
   otherwise. Over ZFS (`PAVO_LOWER_FS=zfs` in the crash and power-cut
   tests, `PAVO_XFS_BASE` on ZFS datasets for xfstests; pools made with
