@@ -559,14 +559,25 @@ caught too. Off by default; planned for P4.
 The changes are a patch series on git's `master`, written as generic features
 so they can go upstream. PAVO runs without any of them, just more slowly.
 
-1. **fsmonitor on Linux.** git's built-in fsmonitor client
-   (`core.fsmonitor=true`) talks to a daemon over simple-ipc. On Linux it is
-   compiled only alongside a native backend. The patch builds the IPC client on
-   Linux by itself, so an external daemon can serve it. `pavod` answers with
-   its LSN as the token, which makes its answers exact, and `git status` stops
-   calling `lstat` on every tracked file. Before the patch lands,
-   `core.fsmonitor` can point at a `pavo fsmonitor-hook` program, at the cost of
-   one fork per git command.
+1. **fsmonitor on Linux: no patch needed from git 2.55.** git's built-in
+   fsmonitor client (`core.fsmonitor=true`) talks to a daemon over simple-ipc.
+   git 2.55.0 added a Linux backend (inotify), so Linux builds now include
+   the IPC client, and `pavod` can serve it in place of git's own daemon.
+   `pavod` answers with its LSN as the token, which makes its answers exact,
+   and `git status` stops calling `lstat` on every tracked file. What git
+   2.55 expects of a FUSE work tree (`compat/fsmonitor/fsm-*-linux.c`,
+   `fsm-ipc-unix.c`, `fsmonitor-settings.c`):
+   - FUSE counts as a remote filesystem, so the client ignores fsmonitor
+     unless `fsmonitor.allowRemote=true`.
+   - For a remote work tree the socket is not `.git/fsmonitor--daemon.ipc`
+     but `<fsmonitor.socketDir or ~>/.git-fsmonitor-<SHA-1 of the work-tree
+     path>`. PAVO sets `fsmonitor.socketDir` to a directory it owns, binds
+     the socket at mount, and makes it reachable by the clone's owner.
+   - When nothing listens, the client starts `git fsmonitor--daemon` itself,
+     which would watch the mount with inotify and take the socket. `pavod`
+     must therefore be listening before the first git command runs.
+   For older git, `core.fsmonitor` can point at a `pavo fsmonitor-hook`
+   program, at the cost of one fork per git command.
 2. **Lazy checkout.** git tells PAVO "path P is blob OID with mode M" instead
    of writing the bytes. PAVO logs a blob record (§6.2), serves reads from the
    object database (`gix-odb`), and fills in the lower filesystem in the
