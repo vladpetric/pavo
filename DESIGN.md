@@ -352,7 +352,7 @@ The guarantees:
 |---|---|---|---|
 | `persist` | Passthrough; checksummed at last close | Passthrough to the memfd, not verified at read time | ECC machines that want maximum speed |
 | `serve` | Passthrough; checksummed at last close | Served by `pavod` and verified | Default on hosts with ECC |
-| `full` | Through `pavod`, checksummed on arrival | Served by `pavod` and verified, with FOPEN_DIRECT_IO so that re-reads cannot come from the kernel page cache unverified | Default on hosts without ECC; suspect hardware |
+| `full` | Through `pavod`, checksummed on arrival | Served by `pavod` and verified; the page cache is dropped at every open, so reads go through verification again | Default on hosts without ECC; suspect hardware |
 
 - **Default by ECC detection.** At mount, `pavod` checks whether the host has
   system ECC: a memory-controller driver bound under
@@ -378,15 +378,21 @@ The guarantees:
 - **`serve` and the page cache.** At `serve`, a verified read also fills the
   FUSE page cache, and later hits on that cache are kernel memory.
 - **As built (v0.1).** ECC detection, the `integrity=` option (`pavo mount
-  -o integrity=...`), the no-ECC warning, and `full`'s FOPEN_DIRECT_IO with
-  FUSE_DIRECT_IO_ALLOW_MMAP (git maps packs and the index). `persist`
-  behaves as `serve` until passthrough exists. Direct-I/O writes skip the
-  kernel's setuid/setgid clearing, so `pavod` applies the VFS rule to every
-  unprivileged write itself (pjdfstest chmod/12.t at `full`).
+  -o integrity=...`), the no-ECC warning, and `full` dropping the page cache
+  at every open (no FOPEN_KEEP_CACHE). `persist` behaves as `serve` until
+  passthrough exists.
+- **Why not FOPEN_DIRECT_IO at `full`** (the first design). Direct writes
+  and a shared writable mmap of the same pages are not coherent in FUSE: a
+  dirty mmap page written back later overwrites a direct write next to it
+  (xfstests generic/346 lost writes; SQLite in mmap mode mixes the two).
+  Losing data is worse than the gap it closed, so within one open a re-read
+  may come from the page cache, as at `serve`. While it was in, it also
+  showed that direct writes skip the kernel's setuid/setgid clearing:
+  `pavod` now applies the VFS rule to unprivileged writes itself, and drops
+  the kernel's cached attributes when it does.
 - **What `full` still misses.** Apart from the short window before a
-  request's CRC pass (§10.1), mmap is the one gap in the RAM tier. An mmap of a
-  direct-I/O file (FUSE_DIRECT_IO_ALLOW_MMAP) is served from the page cache, so
-  reads through that mapping are not verified.
+  request's CRC pass (§10.1): re-reads within one open, and mmap, are served
+  from the page cache, which is kernel memory (§10.1's table).
 
 ### 10.3 When CRCs are computed and checked
 

@@ -12,8 +12,8 @@ pub enum Integrity {
     /// Every read `pavod` serves is verified; a verified read may then be
     /// re-read from the kernel page cache. Default with ECC.
     Serve,
-    /// As `serve`, and files are opened with FOPEN_DIRECT_IO, so no re-read
-    /// comes from the page cache unverified. Default without ECC.
+    /// As `serve`, and the page cache is dropped at every open, so reads go
+    /// through verification again. Default without ECC.
     Full,
 }
 

@@ -1047,11 +1047,12 @@ impl Pavo {
 
     fn open_common(&self, st: &mut NodeState) -> Opened {
         st.opens += 1;
-        use pavo_fuse::abi::fopen::{DIRECT_IO, KEEP_CACHE};
-        // At `full`, no read may come from the page cache unverified: every
-        // read reaches pavod (§10.2). Otherwise the cache is kept, since
-        // pavod is the only writer.
-        let flags = if self.integrity() == crate::integrity::Integrity::Full { DIRECT_IO } else { KEEP_CACHE };
+        use pavo_fuse::abi::fopen::KEEP_CACHE;
+        // pavod is the only writer, so the page cache may outlive an open. At
+        // `full` it does not: every open drops it, so reads go through pavod's
+        // checks again (§10.2). Not FOPEN_DIRECT_IO: direct writes and shared
+        // writable mmap of the same pages lose writes (xfstests generic/346).
+        let flags = if self.integrity() == crate::integrity::Integrity::Full { 0 } else { KEEP_CACHE };
         Opened { fh: self.next_fh.fetch_add(1, Ordering::Relaxed), flags, backing_id: 0 }
     }
 
@@ -1084,13 +1085,9 @@ impl Pavo {
 
 impl Filesystem for Pavo {
     fn init_config(&self) -> pavo_fuse::InitConfig {
-        use pavo_fuse::abi::init_flags::{DIRECT_IO_ALLOW_MMAP, DONT_MASK, POSIX_ACL, SETXATTR_EXT};
+        use pavo_fuse::abi::init_flags::{DONT_MASK, POSIX_ACL, SETXATTR_EXT};
         let mut c = pavo_fuse::InitConfig::default();
         c.want |= POSIX_ACL | DONT_MASK | SETXATTR_EXT;
-        if self.integrity() == crate::integrity::Integrity::Full {
-            // Direct I/O files must still mmap: git maps packs and the index.
-            c.want |= DIRECT_IO_ALLOW_MMAP;
-        }
         c
     }
 
