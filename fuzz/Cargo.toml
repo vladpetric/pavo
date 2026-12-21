@@ -1,0 +1,52 @@
+[package]
+name = "pavo-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+pavo-core = { path = "../crates/pavo-core" }
+pavo-fuse = { path = "../crates/pavo-fuse" }
+
+# Not part of the main workspace.
+[workspace]
+
+[[bin]]
+name = "fuse_request"
+path = "fuzz_targets/fuse_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "record_decode"
+path = "fuzz_targets/record_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "acl"
+path = "fuzz_targets/acl.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "memfile"
+path = "fuzz_targets/memfile.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "log_recover"
+path = "fuzz_targets/log_recover.rs"
+test = false
+doc = false
+bench = false

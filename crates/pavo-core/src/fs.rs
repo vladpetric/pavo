@@ -1316,9 +1316,10 @@ impl Filesystem for Pavo {
                     if c_rep == Some(P) || d_in_place {
                         remove_to(&mut recs);
                     }
-                    if name_from == P {
-                        remove_from(&mut recs);
-                    }
+                    // Even an ignored name of a persistent file may be in the
+                    // lower filesystem (loaded from there, or spilled); the
+                    // removal matches by identity, so it is harmless if not.
+                    remove_from(&mut recs);
                     if name_to == P {
                         if let Some(other) = self.persistent_name(&mut ns, src).filter(|p| *p != from) {
                             recs.push(Record::Link { path: other, obj: sobj, newpath: to.clone(), parent_mtime: ts(t) });

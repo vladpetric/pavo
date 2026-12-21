@@ -497,6 +497,10 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
                 print(f"  cycle {cycle}: clean unmount, lower matches")
             durable = len(history) - 1
             continue
+        if os.environ.get("PAVO_CT_STOP_CYCLE") == str(cycle):
+            # Leave the crashed state for inspection (lower + log).
+            print(f"stopped before recovery in cycle {cycle}")
+            sys.exit(3)
         # Recover and compare what git does not ignore.
         r = sh("pavo", "recover", "--lower", LOWER, "--log", LOG_DEV, check=False)
         if r.returncode != 0:
