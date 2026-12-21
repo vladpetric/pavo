@@ -220,8 +220,7 @@ def run(seed, n_ops, n_cuts, debug_cut=None):
     for i in range(n_ops):
         op = wl.op()
         ops.append(op)
-        rm = ct.run_op(os.path.join(mnt, ct.SUB), op)
-        rr = ct.run_op(os.path.join(ref, REFSUB), op)
+        rm, rr = ct.run_both(os.path.join(mnt, ct.SUB), os.path.join(ref, REFSUB), op)
         if rm != rr:
             print(f"FAIL: op {i} {op}: mount {rm}, reference {rr}")
             return 1

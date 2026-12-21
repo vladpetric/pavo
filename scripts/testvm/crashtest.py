@@ -144,6 +144,19 @@ def _size(line):
     return int(parts[4]) if len(parts) > 5 and int(parts[1], 8) & 0o170000 == 0o100000 else None
 
 
+def run_both(mroot, refsub, op):
+    """Runs `op` on the mount and on the reference; their outcomes."""
+    rm = run_op(mroot, op)
+    rr = run_op(refsub, op)
+    if op[0] == "rename2" and op[3] == RENAME_EXCHANGE and rm == "EXDEV" and rr == "ok":
+        # PAVO refuses an exchange it cannot express (one side stays
+        # persistent while the other crosses the ignore boundary). An
+        # exchange is its own inverse: undo it on the reference.
+        run_op(refsub, op)
+        rr = "EXDEV"
+    return rm, rr
+
+
 def partial_write_ok(got, before, after, op, full=""):
     """Whether `got` is `before` with the write `op` partly applied: the
     kernel may split one write(2) into several FUSE writes, and neither POSIX
@@ -443,14 +456,7 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
                 # Kill while this op runs (or just before or after it).
                 t = threading.Timer(rng.random() * 0.003, crash)
                 t.start()
-            rm = run_op(mroot, op)
-            rr = run_op(refsub, op)
-            if op[0] == "rename2" and op[3] == RENAME_EXCHANGE and rm == "EXDEV" and rr == "ok":
-                # PAVO refuses an exchange it cannot express (one side stays
-                # persistent while the other crosses the ignore boundary).
-                # An exchange is its own inverse: undo it on the reference.
-                run_op(refsub, op)
-                rr = "EXDEV"
+            rm, rr = run_both(mroot, refsub, op)
             if mode == "async" and i == kill_at - 1:
                 t.join()
                 # The op raced with the crash: its outcome on the mount is
