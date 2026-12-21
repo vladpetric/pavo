@@ -12,6 +12,15 @@ if ! mountpoint -q /mnt/xfsbase; then
     mkdir -p /mnt/xfsbase
     mount -o loop "$img" /mnt/xfsbase
 fi
+# SCRATCH's lower is a filesystem of its own, as a scratch device would be:
+# tests that fill it (generic/103) must not leave TEST full.
+simg=/var/lib/pavo-xfs-scratch.img
+if ! mountpoint -q /mnt/xfsbase/pavo-scratch; then
+    [[ -f $simg ]] || { truncate -s 20G "$simg"; mkfs.ext4 -q -F -O ea_inode "$simg"; }
+    rm -rf /mnt/xfsbase/pavo-scratch /mnt/xfsbase/pavo-scratch.log
+    mkdir -p /mnt/xfsbase/pavo-scratch
+    mount -o loop "$simg" /mnt/xfsbase/pavo-scratch
+fi
 mkdir -p /mnt/xt-test /mnt/xt-scratch
 cat > /var/lib/xfstests/local.config <<CFG
 export FSTYP=fuse

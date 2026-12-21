@@ -183,8 +183,11 @@ Lower-filesystem space is reserved too: each queued record has a space cost
 (the data it writes, the length it allocates, a block per create), and a
 write or fallocate fails with ENOSPC when the lower filesystem's free space,
 minus the queued cost and a margin of 1% (at least 64 MiB), cannot take it.
-`statfs` reports free space net of the queued cost. (xfstests found the need:
-a 117 GB fallocate the RAM tier accepted could never be applied.)
+`statfs` reports free space net of the queued cost and the margin, so a
+writer filling exactly the reported space succeeds. (xfstests found the
+need: a 117 GB fallocate the RAM tier accepted could never be applied.)
+Fallocated blocks cost no RAM: the RAM tier records them as ranges that
+count in `st_blocks` until written.
 
 ## 7. Classifier
 
@@ -472,6 +475,18 @@ so they can go upstream. PAVO runs without any of them, just more slowly.
   effectively infinite. Every change invalidates explicitly with
   `FUSE_NOTIFY_INVAL_INODE` and `FUSE_NOTIFY_INVAL_ENTRY`. Directory listings
   use readdirplus.
+- **Direct I/O and the page cache.** Pages stay cached across opens
+  (FOPEN_KEEP_CACHE). The kernel does not invalidate them after an
+  asynchronous O_DIRECT write through FUSE, so the session invalidates the
+  written range before replying, while at least one worker stays free to
+  serve the reads that invalidation waits on (xfstests generic/451).
+- **Directory streams** stop at the entries that existed when they started
+  or were rewound. Cookies are insertion order, so a renamed entry moves past
+  the reader and would otherwise come round again (generic/736).
+- **Mount flags.** `noatime` (PAVO keeps no atime), and `nodev,nosuid` unless
+  `pavo mount -o dev,suid`. Timestamps are clamped to the lower
+  filesystem's range, probed at mount, as the kernel clamps them for a local
+  filesystem.
 - **Concurrency.** A sharded inode table. Per-core log buffers reserve LSNs
   with an atomic fetch-add, a single group-commit thread drives io_uring, and a
   separate pool of workers does writeback.
@@ -500,7 +515,20 @@ found real bugs; their messages in the git log name them.
   sequences) passes; it found rule 4.
 - **POSIX conformance.** pjdfstest: 8798 of 8798 pass.
 - **xfstests** through `/sbin/mount.fuse.pavo` (FSTYP=fuse), on an ext4 lower
-  made with `ea_inode` (64 KiB xattr values, which xfstests expects of FUSE).
+  made with `ea_inode` (64 KiB xattr values, which xfstests expects of FUSE);
+  SCRATCH's lower is a filesystem of its own. Expected failures, all limits
+  of FUSE or features PAVO leaves out:
+  - generic/003: atime. Without writeback_cache, FUSE marks inodes
+    S_NOATIME and leaves atime to the server; PAVO keeps none (the mount is
+    `noatime`), since a read that logged a record would cost the hot path.
+  - generic/683-685: setuid/setgid after fallocate, punch or zero by an
+    unprivileged user. The kernel's FUSE either recomputes the kill with
+    the old group-exec rule, or (with HANDLE_KILLPRIV_V2) drops it and
+    sends nothing a server could act on.
+  - generic/426, 467, 477, 756, 777: open_by_handle_at; PAVO has no NFS
+    export support (FUSE_EXPORT_SUPPORT, lookups of `.` and `..` by node).
+  - generic/732: the same lower mounted twice; PAVO refuses, by design (one
+    daemon owns a lower filesystem and its log).
 - **Crash test** (`crashtest.py`). A random workload runs on PAVO and, in
   lockstep, on an ext4 reference inside git repositories with ignore rules;
   it includes renames (also RENAME_EXCHANGE), hard links, ACL-free xattrs,
