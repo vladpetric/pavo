@@ -878,6 +878,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pavo-exhaust"
+version = "0.0.1"
+dependencies = [
+ "libc",
+ "pavo-core",
+ "pavo-fuse",
+]
+
+[[package]]
 name = "pavo-fuse"
 version = "0.0.1"
 dependencies = [

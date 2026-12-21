@@ -7,13 +7,17 @@ use pavo_core::log::{self, BLOCK, DATA, Log};
 use pavo_core::record::{Obj, Record, Time};
 use std::os::unix::fs::FileExt;
 
+const CAP: u64 = 64 * BLOCK;
+
 fuzz_target!(|data: &[u8]| {
     if data.len() < 4 {
         return;
     }
     let path = std::env::temp_dir().join(format!("pavo-fuzz-log-{}", std::process::id()));
     let _ = std::fs::remove_file(&path);
-    let sb = log::format(&path, Some(32 * BLOCK)).unwrap();
+    // Room for the most this writes (a block per record when each is waited
+    // for), since nothing checkpoints: a full log makes appends wait forever.
+    let sb = log::format(&path, Some(CAP)).unwrap();
     let lg = Log::start(&path, &sb, 0).unwrap();
     let n = data[0] as usize % 40 + 1;
     let mut written = Vec::new();
@@ -42,7 +46,7 @@ fuzz_target!(|data: &[u8]| {
     // Corrupt: pairs of (offset, byte) from the rest of the input.
     let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
     for c in data[4..].chunks_exact(3) {
-        let off = u16::from_le_bytes([c[0], c[1]]) as u64 * 4 % (32 * BLOCK);
+        let off = u16::from_le_bytes([c[0], c[1]]) as u64 * 4 % CAP;
         f.write_all_at(&[c[2]], DATA + off).unwrap();
     }
     let r = log::recover(&path).unwrap();

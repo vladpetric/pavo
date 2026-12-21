@@ -4,6 +4,7 @@
 use crate::apply::{Dirty, Outcome, apply};
 use crate::log::{self, Superblock};
 use crate::lower::{self, Lower};
+use crate::record::Record;
 use crate::sys;
 use std::io;
 use std::os::fd::AsFd;
@@ -68,21 +69,38 @@ pub fn recover(lower: &Lower, log_path: &Path) -> io::Result<Report> {
         }
     }
     lower.bind_log(r.sb.uuid);
-    let (mut applied, mut skipped) = (0, 0);
     let mut sb = r.sb;
+    let (applied, skipped) = replay(lower, &r.records, |lsn| {
+        // Rule 3: a later recovery must not replay anything before this.
+        lower.syncfs()?;
+        sb = log::write_checkpoint(log_path, &sb, lsn)?;
+        Ok(())
+    })?;
+    clean_staging(lower)?;
+    lower.syncfs()?;
+    Ok(Report { sb, end: r.end, applied, skipped })
+}
+
+/// Replays durable records onto a lower filesystem bound to their log,
+/// skipping what the applied marker says is there. `checkpoint` runs before
+/// a directory move (rule 3). Returns (applied, skipped).
+pub fn replay(
+    lower: &Lower,
+    records: &[(u64, Record)],
+    mut checkpoint: impl FnMut(u64) -> io::Result<()>,
+) -> io::Result<(usize, usize)> {
+    let (mut applied, mut skipped) = (0, 0);
     // Namespace records up to the marker are in the lower filesystem for sure
     // (apply.rs, rule 1).
     let marker = lower.applied()?;
     let mut dirty = Dirty::All;
-    for (lsn, rec) in &r.records {
+    for (lsn, rec) in records {
         if rec.is_namespace() && *lsn < marker {
             skipped += 1;
             continue;
         }
         if rec.moves_dir() {
-            // Rule 3: a later recovery must not replay anything before this.
-            lower.syncfs()?;
-            sb = log::write_checkpoint(log_path, &sb, *lsn)?;
+            checkpoint(*lsn)?;
         }
         match apply(lower, *lsn, rec, &mut dirty) {
             Ok(Outcome::Applied) => applied += 1,
@@ -99,9 +117,7 @@ pub fn recover(lower: &Lower, log_path: &Path) -> io::Result<Report> {
             }
         }
     }
-    clean_staging(lower)?;
-    lower.syncfs()?;
-    Ok(Report { sb, end: r.end, applied, skipped })
+    Ok((applied, skipped))
 }
 
 /// Removes anything left in `.pavo/staging` by an interrupted create.

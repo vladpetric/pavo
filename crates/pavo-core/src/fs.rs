@@ -1277,6 +1277,13 @@ impl Filesystem for Pavo {
             to_parent_mtime: ts(t),
         };
         use Class::{Ephemeral as E, Persistent as P};
+        // A file with several names may lose the last lower name its content
+        // is read through (as in `remove`): into RAM before any record.
+        for n in std::iter::once(&snode).chain(dnode.as_ref()) {
+            if n.kind == Kind::File && ns.links.get(&n.ino).is_some_and(|l| l.len() > 1) {
+                self.detach(n, &mut n.st.lock().unwrap())?;
+            }
+        }
         let s_in_place = Self::eph_in_place(&snode, &snode.st.lock().unwrap());
         let d_in_place = dnode.as_ref().is_some_and(|d| Self::eph_in_place(d, &d.st.lock().unwrap()));
         let sdir = snode.kind == Kind::Dir;
@@ -1955,7 +1962,14 @@ impl Pavo {
         let class = self.class_of(&mut ns, ino)?;
         let t = now();
         let (obj, in_place) = {
-            let st = node.st.lock().unwrap();
+            let mut st = node.st.lock().unwrap();
+            if !is_dir && ns.links.get(&ino).is_some_and(|l| l.len() > 1) {
+                // The file lives on under another name, but the removal may
+                // take away the last lower name its content is read through
+                // (its other names may be ignored ones the lower filesystem
+                // never had): bring the content into RAM before logging it.
+                self.detach(&node, &mut st)?;
+            }
             (st.obj, Self::eph_in_place(&node, &st))
         };
         let rec = (class == Class::Persistent || in_place)
@@ -2045,21 +2059,30 @@ impl Pavo {
         // File adoptions, after the walk for the same reason: a file's first
         // kept name may lie in a directory the walk adopts later (another
         // name brought the walk to the file first; the order is a hash
-        // map's).
+        // map's). Once each: the walk meets a file once per loaded name.
         let mut file_adopts = Vec::new();
+        let mut queued = HashSet::new();
         let mut stack: Vec<(u64, Option<Class>)> = vec![(top, None)];
         while let Some((ino, inherited)) = stack.pop() {
             let Ok(node) = self.node(ino) else { continue };
             let cached = node.st.lock().unwrap().class;
             let old = cached.or(inherited);
             if ino != ROOT {
-                if ns.path_of(ino).is_some() {
+                // The name records have used so far, so one the lower
+                // filesystem has (when the node was persistent); the
+                // reordering below may put another first.
+                let prev_first = ns.path_of(ino);
+                if prev_first.is_some() {
                     let new = self.classify_node(ns, ino, node.kind == Kind::Dir, None);
                     match (old, new) {
                         (Some(Class::Ephemeral), Class::Persistent) if node.kind == Kind::Dir => {
                             recs.extend(self.adopt(ns, ino)?)
                         }
-                        (Some(Class::Ephemeral), Class::Persistent) => file_adopts.push(ino),
+                        (Some(Class::Ephemeral), Class::Persistent) => {
+                            if queued.insert(ino) {
+                                file_adopts.push(ino);
+                            }
+                        }
                         (Some(Class::Persistent), Class::Ephemeral) => {
                             // With one name, the lower copy (after pending
                             // writeback) is current. With several, ignored
@@ -2078,16 +2101,23 @@ impl Pavo {
                     }
                     // A rule change may have made an ignored name of a
                     // persistent file a kept one, which the lower filesystem
-                    // lacks; a link to a name it has is a no-op there.
+                    // lacks; a link to a name it has is a no-op there. The
+                    // link comes from a name the lower filesystem has: the
+                    // one records used before, even if it is ignored now
+                    // (its kept names may all have changed).
                     if new == Class::Persistent && node.kind != Kind::Dir && ns.links.get(&ino).is_some_and(|l| l.len() > 1) {
                         let names: Vec<Vec<u8>> =
                             ns.links[&ino].iter().filter_map(|(p, n)| ns.child_path(*p, n)).collect();
                         let kept: Vec<Vec<u8>> =
                             names.into_iter().filter(|p| self.classify_path(ns, p, false) == Class::Persistent).collect();
+                        let source = match (old, prev_first) {
+                            (Some(Class::Persistent), Some(p)) => p,
+                            _ => kept[0].clone(),
+                        };
                         let obj = node.st.lock().unwrap().obj;
                         let t = ts(now());
-                        for newpath in kept.iter().skip(1) {
-                            links.push(Record::Link { path: kept[0].clone(), obj, newpath: newpath.clone(), parent_mtime: t });
+                        for newpath in kept.iter().filter(|p| **p != source) {
+                            links.push(Record::Link { path: source.clone(), obj, newpath: newpath.clone(), parent_mtime: t });
                         }
                     }
                 }
