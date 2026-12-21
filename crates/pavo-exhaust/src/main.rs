@@ -448,10 +448,16 @@ fn check(work: &Path, case: &Case) -> Result<(), String> {
                 l.ensure_meta().unwrap();
                 l.bind_log(r.sb.uuid);
                 let mut dirty = Dirty::Set(HashSet::new());
+                // Writeback checkpoints just before a directory move (rule 3):
+                // recovery never replays what came before one it applied.
+                let mut floor = 0;
                 for (lsn, rec) in recs.iter().filter(|(lsn, _)| *lsn < heads[k]) {
+                    if rec.moves_dir() {
+                        floor = *lsn;
+                    }
                     apply(&l, *lsn, rec, &mut dirty).map_err(|e| format!("writeback lsn {lsn}: {e}"))?;
                 }
-                let from = if checkpointed { heads[k] } else { 0 };
+                let from = if checkpointed { heads[k] } else { floor };
                 let replay: Vec<(u64, Record)> =
                     recs.iter().filter(|(lsn, _)| *lsn >= from && *lsn < heads[j]).cloned().collect();
                 recovery::replay(&l, &replay, |_| Ok(())).map_err(|e| format!("replay: {e}"))?;
