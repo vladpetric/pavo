@@ -203,7 +203,11 @@ count in `st_blocks` until written.
   `target/` makes its whole subtree ephemeral in O(1).
 - **A file with several names** is persistent if any name is kept. Records
   name it by a kept name (kept names are ordered first), and its ignored
-  names are made as links to the kept copy at the spill.
+  names are made as links to the kept copy at the spill. When a rule change
+  makes other names kept, they are linked from the name records used
+  before, which the lower filesystem has, even if that name is now ignored.
+  Before a name of such a file is removed, its content moves into RAM: the
+  name may be the last one the lower filesystem has.
 - **Invalidation needs no polling.** `pavod` is the filesystem, so it sees
   every write to a `.gitignore`, to `info/exclude`, and to the index (git
   renames `index.lock` over it). Each such change drops the cached rules and
@@ -229,9 +233,10 @@ count in `st_blocks` until written.
     while the adoption it caused was not, exposing a stale lower copy as a
     kept file.) A directory rename's transitions go in one atomic group with
     the rename.
-- **Deleting or moving an ignored object** whose own copy sits in the lower
-  filesystem (loaded from there, not moved since) logs the removal of that
-  copy. Ignored *content* never goes through the log, but ignored names never
+- **Deleting or moving an ignored object** that may have a copy in the
+  lower filesystem (loaded from there, or spilled) logs the removal of that
+  copy; the removal matches by identity, so it is a no-op where the copy is
+  not there. Ignored *content* never goes through the log, but ignored names never
   come back from the dead: without this, a crash after `git mv`-ing an
   ignored file and then un-ignoring its old name resurrected it.
 - **Spill.** At a clean unmount, after writeback drains, the lower filesystem
@@ -503,6 +508,17 @@ found real bugs; their messages in the git log name them.
   classifier against `git check-ignore` on random rules and paths. As root
   (in the VM), `tests/recovery_rules.rs` replays logs against a real lower
   filesystem.
+- **Exhaustive class-logic test** (`pavo-exhaust`, root, in the VM). Every
+  sequence of successful operations up to a bound (create, overwrite,
+  unlink, rename, link, ignore-rule changes) runs on `Pavo` in-process from
+  every small start state: three names in a git work tree, each absent or
+  one of two pre-PAVO inodes, any rule set (`EXHAUST_RULES=two` adds
+  `info/exclude` and negations). Each case crashes after every operation,
+  with every amount of writeback progress, checkpointed or not, and recovers
+  with recovery's own replay; the kept names must show the reference state
+  after that operation exactly. A clean unmount must reproduce the whole
+  tree, ignored names included. Length 3 is 325k cases. It found, at length
+  2, files reading their content through a lower inode writeback unlinked.
 - **Model checker** (`formal/`, Lean 4, `lake build && .lake/build/bin/check
   N`). An executable model of writeback, crash and recovery over a flat
   namespace with hard links and pre-PAVO objects. For every operation
