@@ -155,8 +155,26 @@ def check_point(img, op_done, durable, history, ops, debug=False, fulls=None):
         sh("losetup", "-d", dev, check=False)
 
 
+def clear_leftovers():
+    """Undoes what a run that stopped early (a divergence, an error) left:
+    the mount and its daemon, the lower, the dm devices, the loop devices."""
+    sh("umount", "/mnt/pc-pavo", check=False)
+    for _ in range(100):
+        if subprocess.run(["pgrep", "-f", "pavo mount --lower /mnt/pc-wlower "], capture_output=True).returncode:
+            break
+        time.sleep(0.05)
+    else:
+        sh("pkill", "-KILL", "-f", "pavo mount --lower /mnt/pc-wlower ", check=False)
+    sh("umount", "/mnt/pc-wlower", check=False)
+    remove_dm("pcwlog", "pcwlower", "pclw", "pcrlog", "pcrlower")
+    for line in sh("losetup", "-a", check=False).stdout.splitlines():
+        if WORK in line:
+            sh("losetup", "-d", line.split(":", 1)[0], check=False)
+
+
 def run(seed, n_ops, n_cuts, debug_cut=None):
     rng = random.Random(seed)
+    clear_leftovers()
     shutil.rmtree(WORK, ignore_errors=True)
     os.makedirs(WORK)
     base, lw = os.path.join(WORK, "base.img"), os.path.join(WORK, "lw.img")
