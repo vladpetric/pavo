@@ -154,9 +154,9 @@ def partial_write_ok(got, before, after, op, full=""):
         return False
     if op[0] == "ignore-add":
         op = ("append", ".gitignore")
-    # Follow symlinks, as open() did.
+    # Follow symlinks, as open() did (ignored ones are only in `full`).
     links = {}
-    for l in before.splitlines() + after.splitlines():
+    for l in before.splitlines() + after.splitlines() + full.splitlines():
         parts = l.split()
         if len(parts) >= 5 and parts[4].startswith("->"):
             links[parts[0]] = parts[4][2:]

@@ -133,6 +133,13 @@ def check_point(img, op_done, durable, history, ops, debug=False, fulls=None):
         if not ok:
             with open("/var/tmp/pcut-got.txt", "w") as f:
                 f.write(got)
+            if op_done < len(ops):
+                # The in-flight op's inputs, to rerun partial_write_ok on.
+                for name, text in [("before", history[op_done]), ("after", history[op_done + 1]),
+                                   ("full", fulls[op_done] + "\n" + fulls[op_done + 1] if fulls else ""),
+                                   ("op", repr(ops[op_done]))]:
+                    with open(f"/var/tmp/pcut-{name}.txt", "w") as f:
+                        f.write(text)
             older = [k for k, h in enumerate(history) if h == got]
             import difflib
             for best in range(durable, min(op_done + 1, len(history) - 1) + 1):
