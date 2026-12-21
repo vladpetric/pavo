@@ -141,8 +141,12 @@ pub enum Outcome {
     Skipped(&'static str),
 }
 
+/// A path that no longer leads where the record went: a component is
+/// missing, is not a directory, or is now a symlink (paths resolve without
+/// following symlinks, and a record's parents were directories when it was
+/// logged: a later, already applied record replaced one).
 fn is_gone(e: &io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR))
+    matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP))
 }
 
 /// Resolves the parent of `path`; a missing parent means the record's target
