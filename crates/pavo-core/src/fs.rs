@@ -163,6 +163,10 @@ struct Dir {
     entries: HashMap<OsString, (u64, u64)>,
     order: BTreeMap<u64, OsString>,
     next_cookie: u64,
+    /// Where a listing stops: the next cookie when the last stream started
+    /// (`readdir_common`). Per directory, not per stream: the kernel opens
+    /// directories without asking pavod (`opendir`).
+    stream_end: Option<u64>,
 }
 
 impl Dir {
@@ -298,7 +302,6 @@ pub struct Pavo {
     next_ino: AtomicU64,
     next_fh: AtomicU64,
     /// Open directory streams: where each stops (see `readdir_common`).
-    dir_ends: Mutex<HashMap<u64, u64>>,
     id_hi: u64,
     id_lo: AtomicU64,
     limits: Limits,
@@ -322,6 +325,8 @@ pub struct Pavo {
     /// not given.
     passthrough: std::sync::atomic::AtomicBool,
     passthrough_wanted: std::sync::atomic::AtomicBool,
+    /// FUSE over io_uring unless `-o uring=off`.
+    uring_wanted: std::sync::atomic::AtomicBool,
     pub counters: Counters,
 }
 
@@ -376,7 +381,6 @@ impl Pavo {
             nodes: RwLock::new(HashMap::new()),
             next_ino: AtomicU64::new(ROOT + 1),
             next_fh: AtomicU64::new(1),
-            dir_ends: Mutex::new(HashMap::new()),
             id_hi: sys::random_u64(),
             id_lo: AtomicU64::new(1),
             limits,
@@ -389,6 +393,7 @@ impl Pavo {
             clock: std::sync::atomic::AtomicU32::new(0),
             passthrough: std::sync::atomic::AtomicBool::new(false),
             passthrough_wanted: std::sync::atomic::AtomicBool::new(true),
+            uring_wanted: std::sync::atomic::AtomicBool::new(true),
             counters: Counters::default(),
         };
         let mut rst = Self::state_from_stat(&st, Kind::Dir, Obj { id: 0, base: true });
@@ -1180,6 +1185,11 @@ impl Pavo {
         self.classifier.lock().unwrap().ignore_everything();
     }
 
+    /// Before the session starts: `-o uring=off` (DESIGN.md §12).
+    pub fn set_uring(&self, on: bool) {
+        self.uring_wanted.store(on, Ordering::Relaxed);
+    }
+
     /// Before the session starts: `-o passthrough=off` (DESIGN.md §12).
     pub fn set_passthrough(&self, on: bool) {
         self.passthrough_wanted.store(on, Ordering::Relaxed);
@@ -1538,9 +1548,6 @@ impl Pavo {
         use pavo_fuse::abi::fopen::{KEEP_CACHE, NOFLUSH, PASSTHROUGH};
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
         let writable = open_flags as i32 & libc::O_ACCMODE != libc::O_RDONLY;
-        // A reader's close has nothing for pavod to do (`flush`): spare the
-        // round trip (a compiler opens hundreds of headers per file).
-        let noflush = if writable { 0 } else { NOFLUSH };
         // The mode is chosen at the first open and kept until the last
         // close: the kernel fails an open that does not match (§12).
         if st.opens == 0 && st.pt.is_none() && self.may_pass_through(node, st, writable) {
@@ -1559,6 +1566,12 @@ impl Pavo {
             st.pt.as_mut().unwrap().writable = true;
             st.eph_dirty |= st.class == Some(Class::Ephemeral);
         }
+        // A close has nothing for pavod to do (`flush`) unless a passthrough
+        // writer may have changed the bytes behind its back; the mode holds
+        // until the last close. Spare the round trip: a compiler opens
+        // hundreds of headers per file, a checkout closes every file it
+        // writes.
+        let noflush = if writable && st.pt.is_some() { 0 } else { NOFLUSH };
         st.opens += 1;
         if let Some(pt) = &st.pt {
             self.counters.pt_opens.fetch_add(1, Ordering::Relaxed);
@@ -1694,12 +1707,16 @@ impl Pavo {
 
 impl Filesystem for Pavo {
     fn init_config(&self) -> pavo_fuse::InitConfig {
-        use pavo_fuse::abi::init_flags::{DONT_MASK, PASSTHROUGH, POSIX_ACL, SETXATTR_EXT};
+        use pavo_fuse::abi::init_flags::{DONT_MASK, NO_OPENDIR_SUPPORT, OVER_IO_URING, PASSTHROUGH, POSIX_ACL, SETXATTR_EXT};
         let mut c = pavo_fuse::InitConfig::default();
-        c.want |= POSIX_ACL | DONT_MASK | SETXATTR_EXT;
+        c.want |= POSIX_ACL | DONT_MASK | SETXATTR_EXT | NO_OPENDIR_SUPPORT;
         // Every change comes through the mount, so a miss stays one (git
         // probes many names that do not exist).
         c.negative_ttl = TTL;
+        // Offered only with fuse.enable_uring (DESIGN.md §12).
+        if self.uring_wanted.load(Ordering::Relaxed) {
+            c.want |= OVER_IO_URING;
+        }
         if self.passthrough_wanted.load(Ordering::Relaxed) {
             c.want |= PASSTHROUGH;
             // Backing files are memfds, on tmpfs: not a stacked filesystem.
@@ -2485,24 +2502,15 @@ impl Filesystem for Pavo {
         self.wait_durable()
     }
 
-    fn opendir(&self, _ctx: &Ctx, ino: u64, _flags: u32) -> Result<Opened> {
-        let node = self.node(ino)?;
-        if node.kind != Kind::Dir {
-            return Err(err(libc::ENOTDIR));
-        }
-        let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-        self.dir_ends.lock().unwrap().insert(fh, u64::MAX);
-        // The kernel may keep listings: it drops one when the directory's
-        // i_version moves, which every entry change made through it does, and
-        // pavod changes no names on its own while mounted (git status scans
-        // every directory for untracked files: 1.0 s to 0.1 s on Linux).
-        use pavo_fuse::abi::fopen::{CACHE_DIR, KEEP_CACHE};
-        Ok(Opened { fh, flags: CACHE_DIR | KEEP_CACHE, backing_id: 0 })
-    }
-
-    fn releasedir(&self, _ctx: &Ctx, _ino: u64, fh: u64) -> Result<()> {
-        self.dir_ends.lock().unwrap().remove(&fh);
-        Ok(())
+    fn opendir(&self, _ctx: &Ctx, _ino: u64, _flags: u32) -> Result<Opened> {
+        // ENOSYS: the kernel stops sending OPENDIR and RELEASEDIR, and opens
+        // every directory as if pavod had answered FOPEN_CACHE_DIR |
+        // FOPEN_KEEP_CACHE, which it would: it may keep listings, dropping
+        // one when the directory's i_version moves, which every entry change
+        // made through it does, and pavod changes no names on its own while
+        // mounted. git status opens every directory each time: that pair
+        // was 10,600 of its requests on Linux (0.25 s warm).
+        Err(Errno::ENOSYS)
     }
 
     fn readdir(&self, ctx: &Ctx, ino: u64, fh: u64, offset: u64, out: &mut DirBuf) -> Result<()> {
@@ -3487,29 +3495,26 @@ impl Pavo {
         set_attrs(dir.as_fd(), &name, node.kind, &st)
     }
 
-    fn readdir_common(&self, _ctx: &Ctx, ino: u64, fh: u64, offset: u64, out: &mut DirBuf) -> Result<()> {
+    fn readdir_common(&self, _ctx: &Ctx, ino: u64, _fh: u64, offset: u64, out: &mut DirBuf) -> Result<()> {
         self.prefetch_dir(ino)?;
         // Collect what to send under the namespace lock, then build entries.
         let (parent, items) = {
             let mut ns = self.ns.write().unwrap();
             self.load_dir(&mut ns, ino)?;
             let parent = ns.parent_of(ino);
-            let d = &ns.dirs[&ino];
+            let d = ns.dirs.get_mut(&ino).unwrap();
             // A stream stops at the entries that existed when it started (or
             // was rewound): a name renamed or created meanwhile gets a new
             // cookie past the reader, and without the stop a program renaming
             // each entry it reads would never finish (xfstests generic/736).
-            let end = {
-                let mut ends = self.dir_ends.lock().unwrap();
-                match ends.get_mut(&fh) {
-                    Some(e) if offset == 0 || *e == u64::MAX => {
-                        *e = d.next_cookie.max(3);
-                        *e
-                    }
-                    Some(e) => *e,
-                    None => u64::MAX,
-                }
-            };
+            // Streams share it: one starting later moves it on, to entries
+            // that are new to the others, which POSIX leaves to the
+            // filesystem.
+            if offset == 0 || d.stream_end.is_none() {
+                d.stream_end = Some(d.next_cookie.max(3));
+            }
+            let end = d.stream_end.unwrap();
+            let d = &*d;
             let start = offset.max(2) + 1;
             let items: Vec<(u64, OsString, u64)> = d
                 .order

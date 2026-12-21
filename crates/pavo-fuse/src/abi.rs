@@ -63,6 +63,64 @@ pub mod opcode {
     pub const TMPFILE: u32 = 51;
     pub const STATX: u32 = 52;
     pub const COPY_FILE_RANGE_64: u32 = 53;
+
+    /// The opcode's name, for logs.
+    pub fn name(op: u32) -> &'static str {
+        match op {
+            LOOKUP => "LOOKUP",
+            FORGET => "FORGET",
+            GETATTR => "GETATTR",
+            SETATTR => "SETATTR",
+            READLINK => "READLINK",
+            SYMLINK => "SYMLINK",
+            MKNOD => "MKNOD",
+            MKDIR => "MKDIR",
+            UNLINK => "UNLINK",
+            RMDIR => "RMDIR",
+            RENAME => "RENAME",
+            LINK => "LINK",
+            OPEN => "OPEN",
+            READ => "READ",
+            WRITE => "WRITE",
+            STATFS => "STATFS",
+            RELEASE => "RELEASE",
+            FSYNC => "FSYNC",
+            SETXATTR => "SETXATTR",
+            GETXATTR => "GETXATTR",
+            LISTXATTR => "LISTXATTR",
+            REMOVEXATTR => "REMOVEXATTR",
+            FLUSH => "FLUSH",
+            INIT => "INIT",
+            OPENDIR => "OPENDIR",
+            READDIR => "READDIR",
+            RELEASEDIR => "RELEASEDIR",
+            FSYNCDIR => "FSYNCDIR",
+            GETLK => "GETLK",
+            SETLK => "SETLK",
+            SETLKW => "SETLKW",
+            ACCESS => "ACCESS",
+            CREATE => "CREATE",
+            INTERRUPT => "INTERRUPT",
+            BMAP => "BMAP",
+            DESTROY => "DESTROY",
+            IOCTL => "IOCTL",
+            POLL => "POLL",
+            NOTIFY_REPLY => "NOTIFY_REPLY",
+            BATCH_FORGET => "BATCH_FORGET",
+            FALLOCATE => "FALLOCATE",
+            READDIRPLUS => "READDIRPLUS",
+            RENAME2 => "RENAME2",
+            LSEEK => "LSEEK",
+            COPY_FILE_RANGE => "COPY_FILE_RANGE",
+            SETUPMAPPING => "SETUPMAPPING",
+            REMOVEMAPPING => "REMOVEMAPPING",
+            SYNCFS => "SYNCFS",
+            TMPFILE => "TMPFILE",
+            STATX => "STATX",
+            COPY_FILE_RANGE_64 => "COPY_FILE_RANGE_64",
+            _ => "?",
+        }
+    }
 }
 
 /// fuse_init_in/out flags. Bits 32 and up travel in `flags2` when INIT_EXT is
@@ -511,3 +569,43 @@ const _: () = {
     assert!(size_of::<NotifyDeleteOut>() == 24);
     assert!(size_of::<BackingMap>() == 16);
 };
+
+/// FUSE over io_uring: the buffers of one ring entry and the SQE command.
+pub mod uring {
+    pub const IN_OUT_HEADER_SZ: usize = 128;
+    pub const OP_IN_OUT_SZ: usize = 128;
+    pub const CMD_REGISTER: u32 = 1;
+    pub const CMD_COMMIT_AND_FETCH: u32 = 2;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct EntInOut {
+        pub flags: u64,
+        /// The request's unique, to commit the reply with.
+        pub commit_id: u64,
+        /// Bytes of payload: the request's after its op header, or the
+        /// reply's after its out header.
+        pub payload_sz: u32,
+        pub padding: u32,
+        pub reserved: u64,
+    }
+
+    /// The header buffer: fuse_in_header (fuse_out_header in a reply), the
+    /// request's op header, and the entry's in/out.
+    #[repr(C)]
+    pub struct ReqHeader {
+        pub in_out: [u8; IN_OUT_HEADER_SZ],
+        pub op_in: [u8; OP_IN_OUT_SZ],
+        pub ent: EntInOut,
+    }
+
+    /// In the SQE's 80-byte command area.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct CmdReq {
+        pub flags: u64,
+        pub commit_id: u64,
+        pub qid: u16,
+        pub padding: [u8; 6],
+    }
+}

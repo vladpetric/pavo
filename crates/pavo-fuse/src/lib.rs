@@ -10,6 +10,7 @@ pub mod abi;
 mod dirbuf;
 pub mod request;
 mod session;
+mod uring;
 
 pub use dirbuf::DirBuf;
 pub use session::{Channel, MountOptions, Session, unmount};
@@ -224,6 +225,8 @@ pub struct InitConfig {
     pub time_gran: u32,
     /// For FUSE_PASSTHROUGH: 1 when backing files are on a non-stacked fs.
     pub max_stack_depth: u32,
+    /// With FUSE_OVER_IO_URING: ring entries (each a thread) per CPU queue.
+    pub uring_slots: usize,
     /// How long the kernel may cache a name `lookup` did not find (ENOENT
     /// goes out as an entry with node id 0). Zero: not at all. Only for a
     /// filesystem whose namespace changes through the mount alone; the
@@ -250,6 +253,7 @@ impl Default for InitConfig {
             congestion_threshold: 48,
             time_gran: 1,
             max_stack_depth: 0,
+            uring_slots: 2,
             negative_ttl: std::time::Duration::ZERO,
         }
     }

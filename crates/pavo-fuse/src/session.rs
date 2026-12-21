@@ -50,8 +50,16 @@ pub struct Channel {
     invalidating: AtomicUsize,
     /// FUSE_SETXATTR_EXT was granted: SETXATTR has the longer layout.
     setxattr_ext: AtomicBool,
+    /// FUSE_OVER_IO_URING was granted, and the largest payload a ring
+    /// entry must take.
+    uring: AtomicBool,
+    max_payload: AtomicUsize,
     /// `InitConfig::negative_ttl`, in nanoseconds.
     negative_ttl: AtomicU64,
+    /// Requests served, per opcode (the last slot: any opcode above).
+    ops: [AtomicU64; 64],
+    /// Per io_uring queue (CPU): its slots invalidating before a reply.
+    queue_inval: std::sync::OnceLock<Vec<AtomicUsize>>,
 }
 
 impl Channel {
@@ -156,7 +164,11 @@ impl Session {
                 workers: AtomicUsize::new(1),
                 invalidating: AtomicUsize::new(0),
                 setxattr_ext: AtomicBool::new(false),
+                uring: AtomicBool::new(false),
+                max_payload: AtomicUsize::new(0),
                 negative_ttl: AtomicU64::new(0),
+                ops: std::array::from_fn(|_| AtomicU64::new(0)),
+                queue_inval: std::sync::OnceLock::new(),
             }),
             mountpoint: mountpoint.to_path_buf(),
         })
@@ -176,7 +188,7 @@ impl Session {
     pub fn run<F: Filesystem>(self, fs: Arc<F>, threads: usize) -> io::Result<()> {
         let max_write = fs.init_config().max_write as usize;
         let bufsize = (max_write + 64 * 1024).max(abi::MIN_READ_BUFFER);
-        let main = Worker { fs: fs.clone(), ch: self.channel.clone(), fd: None, buf: vec![0u8; bufsize] };
+        let main = Worker::new(fs.clone(), self.channel.clone(), None, bufsize);
         let mut main = main;
         // Serve until INIT is done.
         loop {
@@ -190,10 +202,34 @@ impl Session {
         self.channel.workers.store(threads.max(1) + 1, Ordering::Relaxed);
         for i in 0..threads.max(1) {
             let fd = clone_dev(&self.channel.dev)?;
-            let mut w = Worker { fs: fs.clone(), ch: self.channel.clone(), fd: Some(fd), buf: vec![0u8; bufsize] };
+            let mut w = Worker::new(fs.clone(), self.channel.clone(), Some(fd), bufsize);
             handles.push(
                 std::thread::Builder::new().name(format!("fuse-{i}")).spawn(move || w.serve_loop())?,
             );
+        }
+        if self.channel.uring.load(Ordering::Relaxed) {
+            // Every queue needs an entry before the kernel switches over;
+            // until then (or if registering fails) /dev/fuse serves.
+            let queues = crate::uring::queues();
+            let slots = fs.init_config().uring_slots.max(1);
+            let _ = self.channel.queue_inval.set((0..queues).map(|_| AtomicUsize::new(0)).collect());
+            log::info!("FUSE over io_uring: {queues} queues, {slots} entries each");
+            for qid in 0..queues {
+                for slot in 0..slots {
+                    let mut w = Worker::new(fs.clone(), self.channel.clone(), None, 0);
+                    w.qid = Some(qid);
+                    *w.capture.get_mut() = Some(Vec::new());
+                    let max_payload = self.channel.max_payload.load(Ordering::Relaxed);
+                    let dev = self.channel.dev.as_raw_fd();
+                    handles.push(std::thread::Builder::new().name(format!("fuse-q{qid}.{slot}")).spawn(move || {
+                        let r = w.serve_ring(dev, qid as u16, max_payload);
+                        if let Err(e) = &r {
+                            log::warn!("io_uring queue {qid}: {e}");
+                        }
+                        r
+                    })?);
+                }
+            }
         }
         // The original descriptor keeps serving too.
         let r = main.serve_loop();
@@ -203,6 +239,11 @@ impl Session {
             }
         }
         self.channel.dead.store(true, Ordering::Relaxed);
+        let mut ops: Vec<(u64, usize)> =
+            self.channel.ops.iter().enumerate().map(|(i, n)| (n.load(Ordering::Relaxed), i)).filter(|o| o.0 > 0).collect();
+        ops.sort_unstable_by(|a, b| b.cmp(a));
+        let ops: Vec<String> = ops.iter().map(|(n, i)| format!("{} {n}", abi::opcode::name(*i as u32))).collect();
+        log::info!("requests: {}", ops.join(", "));
         fs.destroy();
         r
     }
@@ -231,9 +272,69 @@ struct Worker<F> {
     /// A cloned descriptor; None means the channel's own.
     fd: Option<OwnedFd>,
     buf: Vec<u8>,
+    /// Serving an io_uring entry: replies are kept here for the commit, not
+    /// written to /dev/fuse.
+    capture: std::cell::RefCell<Option<Vec<u8>>>,
+    /// The io_uring queue served, if any.
+    qid: Option<usize>,
+    /// An invalidation to run once the reply is out (`Op::Write`).
+    after_reply: std::cell::Cell<Option<(u64, i64, i64)>>,
 }
 
 impl<F: Filesystem> Worker<F> {
+    fn new(fs: Arc<F>, ch: Arc<Channel>, fd: Option<OwnedFd>, bufsize: usize) -> Self {
+        Worker {
+            fs,
+            ch,
+            fd,
+            buf: vec![0u8; bufsize],
+            capture: Default::default(),
+            qid: None,
+            after_reply: Default::default(),
+        }
+    }
+
+    fn run_after_reply(&self) {
+        if let Some((ino, off, len)) = self.after_reply.take() {
+            let _ = self.ch.inval_inode(ino, off, len);
+        }
+    }
+
+    /// Serves one io_uring entry of queue `qid` until the connection goes.
+    fn serve_ring(&mut self, dev: i32, qid: u16, max_payload: usize) -> io::Result<()> {
+        // On the queue's CPU: the kernel hands this queue the requests made
+        // there, so the wakeup stays local and the request's data warm.
+        // SAFETY: a zeroed cpu_set_t is valid; plain syscalls.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_SET(qid as usize, &mut set);
+            if libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set) != 0 {
+                log::debug!("io_uring queue {qid}: no affinity: {}", io::Error::last_os_error());
+            }
+        }
+        let mut entry = crate::uring::Entry::new(dev, qid, max_payload)?;
+        let mut msg = Vec::new();
+        loop {
+            let unique = match entry.next(&mut msg)? {
+                crate::uring::Next::Closed => return Ok(()),
+                crate::uring::Next::Request(m) => {
+                    let h: abi::InHeader = abi::read_pod(m);
+                    self.dispatch(m);
+                    h.unique
+                }
+            };
+            let reply = self.capture.borrow_mut().as_mut().map(std::mem::take).unwrap_or_default();
+            if reply.is_empty() {
+                // Every request that comes this way wants a reply.
+                let hdr = abi::OutHeader { len: size_of::<abi::OutHeader>() as u32, error: -libc::ENOSYS, unique };
+                entry.commit(unique, as_bytes(&hdr))?;
+            } else {
+                entry.commit(unique, &reply)?;
+            }
+            self.run_after_reply();
+        }
+    }
+
     fn raw_fd(&self) -> i32 {
         self.fd.as_ref().map(|f| f.as_raw_fd()).unwrap_or(self.ch.dev.as_raw_fd())
     }
@@ -270,6 +371,14 @@ impl<F: Filesystem> Worker<F> {
         };
         let len = size_of::<abi::OutHeader>() + parts.iter().map(|p| p.len()).sum::<usize>();
         let hdr = abi::OutHeader { len: len as u32, error, unique };
+        if let Some(buf) = self.capture.borrow_mut().as_mut() {
+            buf.clear();
+            buf.extend_from_slice(as_bytes(&hdr));
+            for p in parts {
+                buf.extend_from_slice(p);
+            }
+            return;
+        }
         let mut iov = vec![libc::iovec { iov_base: as_bytes(&hdr).as_ptr() as *mut _, iov_len: size_of::<abi::OutHeader>() }];
         iov.extend(parts.iter().map(|p| libc::iovec { iov_base: p.as_ptr() as *mut _, iov_len: p.len() }));
         // SAFETY: iov points at live slices for the duration of the call.
@@ -320,6 +429,7 @@ impl<F: Filesystem> Worker<F> {
             }
         };
         let h = req.header;
+        self.ch.ops[(h.opcode as usize).min(63)].fetch_add(1, Ordering::Relaxed);
         let u = h.unique;
         let ctx = Ctx { uid: h.uid, gid: h.gid, pid: h.pid };
         let fs = &*self.fs;
@@ -413,15 +523,25 @@ impl<F: Filesystem> Worker<F> {
                         let inval = || {
                             let _ = ch.inval_inode(ino, arg.offset as i64, n as i64);
                         };
-                        let busy = ch.invalidating.fetch_add(1, Ordering::AcqRel);
-                        let first = busy + 1 < ch.workers.load(Ordering::Relaxed);
+                        // On io_uring the reads may wait in this CPU's queue:
+                        // one slot of it invalidates, another stays free.
+                        let counter = match (self.qid, ch.queue_inval.get()) {
+                            (Some(q), Some(v)) => &v[q],
+                            _ => &ch.invalidating,
+                        };
+                        let busy = counter.fetch_add(1, Ordering::AcqRel);
+                        let first = if self.qid.is_some() { busy == 0 } else { busy + 1 < ch.workers.load(Ordering::Relaxed) };
                         if first {
                             inval();
                         }
-                        ch.invalidating.fetch_sub(1, Ordering::AcqRel);
+                        counter.fetch_sub(1, Ordering::AcqRel);
                         self.reply_pod(u, Ok(abi::WriteOut { size: n, padding: 0 }));
                         if !first {
-                            inval();
+                            if self.qid.is_some() {
+                                self.after_reply.set(Some((ino, arg.offset as i64, n as i64)));
+                            } else {
+                                inval();
+                            }
                         }
                     }
                     r => self.reply_pod(u, r.map(|n| abi::WriteOut { size: n, padding: 0 })),
@@ -524,7 +644,11 @@ impl<F: Filesystem> Worker<F> {
         }
         let granted = cfg.want & offered;
         self.ch.setxattr_ext.store(granted & abi::init_flags::SETXATTR_EXT != 0, Ordering::Relaxed);
+        self.ch.uring.store(granted & abi::init_flags::OVER_IO_URING != 0, Ordering::Relaxed);
         self.ch.negative_ttl.store(cfg.negative_ttl.as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+        // As the kernel sizes a ring entry's payload (fuse_uring_create).
+        let max_pages = (cfg.max_write / 4096) as usize;
+        self.ch.max_payload.store((cfg.max_write as usize).max(max_pages * 4096).max(abi::MIN_READ_BUFFER), Ordering::Relaxed);
         let out = abi::InitOut {
             major: abi::KERNEL_VERSION,
             minor: arg.minor.min(abi::KERNEL_MINOR_VERSION),

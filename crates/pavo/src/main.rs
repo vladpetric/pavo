@@ -62,7 +62,9 @@ enum Cmd {
         /// evict_idle=SECONDS, how long a file must be unused before it is
         /// evicted for the budget (default 2; 0 with ram=1 tests eviction);
         /// passthrough=on|off, for ignored files (default on; never at full);
-        /// test_ignore_all, tests only: every file counts as ignored.
+        /// test_ignore_all, tests only: every file counts as ignored;
+        /// uring=on|off, FUSE over io_uring where the kernel offers it
+        /// (fuse.enable_uring; default on).
         /// Others are ignored, so fstab-style lists pass through.
         #[arg(short = 'o', long = "options", default_value = "")]
         options: String,
@@ -216,6 +218,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     "nosuid" => opts.suid = false,
                     "passthrough=on" => fs.set_passthrough(true),
                     "passthrough=off" => fs.set_passthrough(false),
+                    "uring=on" => fs.set_uring(true),
+                    "uring=off" => fs.set_uring(false),
                     "test_ignore_all" => {
                         log::warn!("test_ignore_all: every file is taken for ignored; a crash loses them all");
                         fs.set_test_ignore_all();

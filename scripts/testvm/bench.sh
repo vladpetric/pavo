@@ -64,6 +64,7 @@ case ${1:-} in
                     native) dir=$L ;;
                     pavo-serve) "$C" mount -o integrity=serve; dir=$M ;;
                     pavo-serve-nopt) "$C" mount -o integrity=serve,passthrough=off; dir=$M ;;
+                    pavo-serve-classic) "$C" mount -o integrity=serve,uring=off; dir=$M ;;
                     pavo-full) "$C" mount -o integrity=full; dir=$M ;;
                 esac
                 drop

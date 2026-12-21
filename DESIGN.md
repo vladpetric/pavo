@@ -588,9 +588,27 @@ so they can go upstream. PAVO runs without any of them, just more slowly.
 - **Protocol code.** `/dev/fuse` is spoken directly, as `pavo-probe` already
   does. libfuse is LGPL and adds nothing we need. `pavod` runs as root, so it
   calls mount(2) itself and never needs `fusermount3`.
-- **Queues.** One cloned fd per core (`FUSE_DEV_IOC_CLONE`). FUSE-over-io_uring
-  comes later: it is compiled into the development host's kernel but switched off
-  (`fuse.enable_uring=N`), so the kernel does not offer it (§14).
+- **Queues.** Cloned `/dev/fuse` descriptors (`FUSE_DEV_IOC_CLONE`), four
+  workers by default; and, when the kernel offers it
+  (`fuse.enable_uring=Y`; `-o uring=off` declines), FUSE over io_uring as
+  built (`uring.rs`): the kernel keeps a request queue per possible CPU and
+  hands a request to an entry of the queue of the CPU it was made on, so
+  submitters stop meeting on one lock. Each queue gets two entries, each a
+  ring of its own and a thread pinned to that CPU, so the wakeup stays
+  local; the rings use `SINGLE_ISSUER | DEFER_TASKRUN`, so completions run
+  in the waiting thread instead of through a signal. (Unpinned, io_uring
+  was slower than /dev/fuse: checkout 18.6 s against 15.3 s.) A reply
+  that does not fit an entry goes out as EIO, so no entry ever leaves its
+  queue. FORGET, INTERRUPT and notifications stay on /dev/fuse.
+- **Requests the kernel need not send.** Directory opens: `OPENDIR` answers
+  ENOSYS (with `FUSE_NO_OPENDIR_SUPPORT`), after which the kernel neither
+  sends `OPENDIR` nor `RELEASEDIR` and opens directories with
+  `FOPEN_CACHE_DIR | FOPEN_KEEP_CACHE`, as pavod would. The listing's stop
+  (`readdir`: a stream ends at the entries that existed when it started)
+  is then per directory, not per stream. Closes: `FOPEN_NOFLUSH` on every
+  open except a writable passthrough one, whose FLUSH re-verifies the
+  memfd. Misses: negative entries (§13, Benchmarks). Per-opcode request
+  counts go to the log at unmount.
 - **Passthrough.** Backing files are registered with
   `FUSE_DEV_IOC_BACKING_OPEN` and released at the last close. The kernel
   allows an inode to be open either through its page cache or by
@@ -797,20 +815,33 @@ found real bugs; their messages in the git log name them.
     of pavod's cycles). Build: 149 s with 16 workers, 130 s with 2-4; the
     default is 4, and warm status is then 0.27 s.
   - Readers' closes skip FLUSH: build 132.8 s to 126.6 s.
-  Left: the build at +34% over native. Most of pavod's remaining time is
-  that same queue lock, which every request and every submitter takes;
-  FUSE over io_uring (per-CPU queues, §12) is the way past it. Not yet
-  measured: ZFS, tmpfs and overlayfs as controls, bigger repositories,
-  other builds.
+  Later, on a second copy of the setup (loop devices; means of 2,
+  interleaved):
+  - Negative entries (below): build 125.9 s to 117.9 s.
+  - FUSE over io_uring (§12), pinned; and `OPENDIR`/`RELEASEDIR`, which
+    every status sent for each of the 5,320 directories, no longer sent
+    (§12). Over /dev/fuse and over io_uring:
+
+    | | native | /dev/fuse | io_uring |
+    |---|---|---|---|
+    | git status, cold | 0.47 s | 1.26 s | 1.09 s |
+    | git status, warm | 0.15 s | 0.15 s | 0.15 s |
+    | build | 95.8 s | 118.5 s | 111.6 s |
+    | git status after | 0.17 s | 0.29 s | 0.32 s |
+
+    The build is at +16% over native; warm status matches it (the kernel
+    keeps PAVO's entries and attributes for a day).
+  Not yet measured: ZFS, tmpfs and overlayfs as controls, bigger
+  repositories, other builds.
 
   Checkouts (`bench.sh checkout`): the tree also committed as Linux
   6.12.6 on a branch, then `git checkout` to it and back (39,557 paths
   differ; 802 MiB of new content one way, 686 MiB the other), means of 2:
 
-  | | native | `serve`, first | after the fix |
-  |---|---|---|---|
-  | checkout, 1 worker | 4.2 s | 31.4 s | 15.6 s |
-  | checkout, `checkout.workers=8` | 1.8 s | | 6.6 s |
+  | | native | `serve`, first | after the fix | io_uring, pinned |
+  |---|---|---|---|---|
+  | checkout, 1 worker | 4.1 s | 31.4 s | 15.4 s | 13.6 s |
+  | checkout, `checkout.workers=8` | 2.2 s | | 6.7 s | 6.3 s |
 
   - Each changed `.gitignore` (77 of them, unlinked and then written)
     reclassified every loaded node, about 80k, holding the namespace lock.
@@ -875,8 +906,9 @@ Conclusions:
   requests. Each figure comes from one run, and the direct-read control itself
   varied between 5.8 and 11.6 GiB/s across runs, so treat these as indicative.
   P0 measures this properly.
-- **FUSE-over-io_uring is not offered** while `fuse.enable_uring=N`. Testing it
-  needs `/sys/module/fuse/parameters/enable_uring` set to `Y`.
+- **FUSE-over-io_uring is not offered** while `fuse.enable_uring=N` (the
+  default). The test VM sets `/sys/module/fuse/parameters/enable_uring` to
+  `Y`.
 
 ## 15. Phases
 

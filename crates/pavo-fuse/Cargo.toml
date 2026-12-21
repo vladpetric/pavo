@@ -8,5 +8,6 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+io-uring = "0.7.17"
 libc.workspace = true
 log.workspace = true
