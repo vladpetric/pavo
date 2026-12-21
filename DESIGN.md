@@ -207,7 +207,12 @@ count in `st_blocks` until written.
   makes other names kept, they are linked from the name records used
   before, which the lower filesystem has, even if that name is now ignored.
   Before a name of such a file is removed, its content moves into RAM: the
-  name may be the last one the lower filesystem has.
+  name may be the last one the lower filesystem has. A file loaded from the
+  lower filesystem may have names in directories not loaded yet (its link
+  count says how many): until they are all seen, it counts as persistent,
+  since one of them may be kept. When the last one loads, the next use of
+  the file recomputes its class (not the load itself, which may run inside
+  the classifier).
 - **Invalidation needs no polling.** `pavod` is the filesystem, so it sees
   every write to a `.gitignore`, to `info/exclude`, and to the index (git
   renames `index.lock` over it). Each such change drops the cached rules and

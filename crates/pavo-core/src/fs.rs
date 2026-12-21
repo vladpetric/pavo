@@ -87,6 +87,14 @@ struct NodeState {
     /// of this object at its path: it was loaded from there, or created or
     /// adopted while persistent. Moving an ephemeral node ends it (`moved`).
     lower_copy: bool,
+    /// Lower names of this file not loaded yet (their directories are not):
+    /// while any remain, its names are not all known, so it may have a kept
+    /// one and counts as persistent.
+    lower_unseen: u32,
+    /// The last unseen name has loaded: a persistent class may have been
+    /// only for it, so `class_of` recomputes it (not the load itself, which
+    /// may run inside the classifier).
+    recheck_class: bool,
 }
 
 pub struct Node {
@@ -298,6 +306,8 @@ impl Pavo {
             eph_dirty: false,
             moved: false,
             lower_copy: true,
+            lower_unseen: 0,
+            recheck_class: false,
         }
     }
 
@@ -479,8 +489,16 @@ impl Pavo {
             if kind != Kind::Dir && st.st_nlink > 1 {
                 let key = (st.st_dev, st.st_ino);
                 if let Some(&ino) = ns.hardlinks.get(&key) {
-                    if let Some(existing) = self.nodes.read().unwrap().get(&ino) {
+                    // Not under the nodes lock: classifying below may load nodes.
+                    let existing = self.nodes.read().unwrap().get(&ino).cloned();
+                    if let Some(existing) = existing {
                         if existing.handle.as_ref() == Some(&handle) {
+                            let mut est = existing.st.lock().unwrap();
+                            est.lower_unseen = est.lower_unseen.saturating_sub(1);
+                            if est.lower_unseen == 0 && est.class == Some(Class::Persistent) {
+                                est.recheck_class = true;
+                            }
+                            drop(est);
                             ns.links.entry(ino).or_default().push((dir, osname.clone()));
                             loaded.push((osname, ino));
                             continue;
@@ -503,6 +521,8 @@ impl Pavo {
                 // Recomputed from entries when it loads; trust the lower fs
                 // until then, but never report less than 2.
                 nst.nlink = nst.nlink.max(2);
+            } else {
+                nst.lower_unseen = (st.st_nlink as u32).saturating_sub(1);
             }
             let node = Node { ino, kind, handle: Some(handle), st: Mutex::new(nst) };
             self.nodes.write().unwrap().insert(ino, Arc::new(node));
@@ -644,6 +664,8 @@ impl Pavo {
             eph_dirty: class == Class::Ephemeral,
             moved: false,
             lower_copy: class == Class::Persistent,
+            lower_unseen: 0,
+            recheck_class: false,
         };
         if class == Class::Persistent {
             let mut recs = vec![Record::Create {
@@ -730,8 +752,29 @@ impl Pavo {
     /// a name (unlinked) is never logged again, so its class does not matter.
     fn class_of(&self, ns: &mut Ns, ino: u64) -> Result<Class> {
         let node = self.node(ino)?;
-        if let Some(c) = node.st.lock().unwrap().class {
-            return Ok(c);
+        let recheck = {
+            let mut st = node.st.lock().unwrap();
+            match st.class {
+                Some(_) if st.recheck_class => {
+                    st.recheck_class = false;
+                    true
+                }
+                Some(c) => return Ok(c),
+                None => false,
+            }
+        };
+        if recheck {
+            if self.classify_node(ns, ino, false, None) == Class::Ephemeral {
+                // Persistent only for names unseen until now, all ignored:
+                // as a rule change would leave it (see reclassify).
+                let multi = ns.links.get(&ino).is_some_and(|l| l.len() > 1);
+                let mut st = node.st.lock().unwrap();
+                st.class = Some(Class::Ephemeral);
+                st.eph_dirty = multi;
+                st.moved = multi;
+                return Ok(Class::Ephemeral);
+            }
+            return Ok(Class::Persistent);
         }
         let c = self.classify_node(ns, ino, node.kind == Kind::Dir, None);
         node.st.lock().unwrap().class = Some(c);
@@ -769,8 +812,10 @@ impl Pavo {
                 ignored.push((p, n));
             }
         }
-        let any_kept = !kept.is_empty();
-        if extra.is_none() && any_kept && !ignored.is_empty() {
+        // Names in directories not loaded yet may be kept ones.
+        let unseen = !is_dir && self.node(ino).is_ok_and(|n| n.st.lock().unwrap().lower_unseen > 0);
+        let any_kept = !kept.is_empty() || unseen;
+        if extra.is_none() && !kept.is_empty() && !ignored.is_empty() {
             kept.extend(ignored);
             ns.links.insert(ino, kept);
         }
@@ -787,8 +832,12 @@ impl Pavo {
     /// `class_of` for operations that hold only a read lock on `ns`: the
     /// class is cached first, under a write lock if need be.
     fn ensure_class(&self, ino: u64) -> Result<()> {
-        if self.node(ino)?.st.lock().unwrap().class.is_some() {
-            return Ok(());
+        {
+            let node = self.node(ino)?;
+            let st = node.st.lock().unwrap();
+            if st.class.is_some() && !st.recheck_class {
+                return Ok(());
+            }
         }
         let mut ns = self.ns.write().unwrap();
         self.class_of(&mut ns, ino).map(|_| ())
@@ -2065,7 +2114,12 @@ impl Pavo {
         let mut stack: Vec<(u64, Option<Class>)> = vec![(top, None)];
         while let Some((ino, inherited)) = stack.pop() {
             let Ok(node) = self.node(ino) else { continue };
-            let cached = node.st.lock().unwrap().class;
+            // Recomputed here anyway.
+            let cached = {
+                let mut st = node.st.lock().unwrap();
+                st.recheck_class = false;
+                st.class
+            };
             let old = cached.or(inherited);
             if ino != ROOT {
                 // The name records have used so far, so one the lower
