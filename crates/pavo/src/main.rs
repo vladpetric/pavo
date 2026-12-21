@@ -80,7 +80,7 @@ fn unmount_on_signal(mountpoint: PathBuf) {
         let mut sig = 0;
         // SAFETY: valid pointers.
         unsafe { libc::sigwait(&set, &mut sig) };
-        log::info!("signal {sig}: unmounting {}", mountpoint.display());
+        log::warn!("pid {}: signal {sig}: unmounting {}", std::process::id(), mountpoint.display());
         if let Err(e) = pavo_fuse::unmount(&mountpoint) {
             log::error!("unmount: {e}");
         }
@@ -156,7 +156,17 @@ fn run(cli: Cli) -> Result<(), String> {
             let opts = MountOptions { fsname, ..MountOptions::default() };
             let session = Session::mount(&mountpoint, &opts)
                 .map_err(|e| format!("mount {}: {e}", mountpoint.display()))?;
-            log::info!("mounted {} over {}", mountpoint.display(), lower.display());
+            let ppid = unsafe { libc::getppid() };
+            let parent = std::fs::read(format!("/proc/{ppid}/cmdline"))
+                .map(|b| String::from_utf8_lossy(&b).replace('\0', " "))
+                .unwrap_or_default();
+            log::info!(
+                "pid {}: mounted {} over {} (parent {ppid}: {})",
+                std::process::id(),
+                mountpoint.display(),
+                lower.display(),
+                parent.trim()
+            );
             let served = session.run(fs.clone(), threads);
             if let Some(wb) = wb {
                 wb.finish();
@@ -169,7 +179,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 lg.shutdown();
             }
             served.map_err(|e| format!("serving: {e}"))?;
-            log::info!("unmounted cleanly");
+            log::info!("pid {}: unmounted cleanly", std::process::id());
             Ok(())
         }
     }
@@ -197,6 +207,11 @@ fn raise_nofile() {
 
 fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log::error!("pid {}: panic: {info}", std::process::id());
+        default_hook(info);
+    }));
     raise_nofile();
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,

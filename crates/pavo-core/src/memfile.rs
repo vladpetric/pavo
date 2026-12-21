@@ -312,6 +312,40 @@ impl MemFile {
         if data { None } else { Some(self.size) }
     }
 
+    /// The stored CRC of a block; None for a hole.
+    pub fn block_crc(&self, block: u64) -> Option<u32> {
+        self.crcs.get(block)
+    }
+
+    /// A block as stored, without verification (for repair).
+    pub fn raw_block(&self, block: u64) -> io::Result<[u8; BLOCK_USIZE]> {
+        let mut buf = [0u8; BLOCK_USIZE];
+        if let Some(fd) = &self.fd {
+            let n = sys::pread(fd.as_fd(), &mut buf, block * BLOCK)?;
+            buf[n..].fill(0);
+        }
+        Ok(buf)
+    }
+
+    /// Replaces a block's bytes (and CRC) with known-good ones.
+    pub fn put_block(&mut self, block: u64, data: &[u8; BLOCK_USIZE]) -> io::Result<()> {
+        self.write_block(block, data)
+    }
+
+    /// Replaces a block's CRC, when the bytes are known good and the CRC was
+    /// the corrupt part.
+    pub fn set_block_crc(&mut self, block: u64, data: &[u8; BLOCK_USIZE]) {
+        self.crcs.set(block, Some(crc(data)));
+    }
+
+    /// Test hook: changes a block's stored CRC, behind the data's back.
+    #[doc(hidden)]
+    pub fn corrupt_crc(&mut self, block: u64) {
+        if let Some(c) = self.crcs.get(block) {
+            self.crcs.set(block, Some(c ^ 1));
+        }
+    }
+
     /// Verifies every block. Returns the corrupt ones.
     pub fn scrub(&self) -> io::Result<Vec<Corrupt>> {
         let mut bad = Vec::new();

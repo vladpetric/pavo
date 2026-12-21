@@ -472,6 +472,22 @@ impl Log {
         self.state.lock().unwrap().pending_space
     }
 
+    /// Waits until writeback has applied every record before `lsn`.
+    pub fn wait_applied(&self, lsn: Lsn) -> io::Result<()> {
+        let mut st = self.state.lock().unwrap();
+        loop {
+            if let Some(e) = st.failed {
+                return Err(io::Error::from_raw_os_error(e));
+            }
+            let applied = st.queue.front().map(|q| q.lsn).unwrap_or(st.next);
+            if applied >= lsn {
+                return Ok(());
+            }
+            self.work.notify_one();
+            st = self.progress.wait(st).unwrap();
+        }
+    }
+
     /// The LSN up to which writeback has applied everything: the start of the
     /// oldest unapplied record, or the durable end when none is queued.
     pub fn applied_lsn(&self) -> Lsn {

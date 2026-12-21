@@ -194,7 +194,13 @@ impl Ns {
 
 #[derive(Default)]
 pub struct Counters {
-    pub corrupt_reads: AtomicU64,
+    /// RAM-tier blocks found not to match their CRC (DESIGN.md §10).
+    pub corrupt: AtomicU64,
+    /// ... of which repaired from the lower copy (data or CRC).
+    pub repaired: AtomicU64,
+    /// ... of which could not be repaired (ignored files have no second copy).
+    pub unrepairable: AtomicU64,
+    pub scrubbed_blocks: AtomicU64,
 }
 
 pub struct Pavo {
@@ -211,6 +217,9 @@ pub struct Pavo {
     /// Serializes changes to ignore files and the index: their own records
     /// are logged after the transitions they cause (`rules_changed`).
     rule_lock: Mutex<()>,
+    /// Accept `trusted.pavo.debug.*` xattrs (tests only): flip bits, corrupt
+    /// CRCs, run the scrubber, read the counters.
+    debug_hooks: std::sync::atomic::AtomicBool,
     pub counters: Counters,
 }
 
@@ -252,6 +261,7 @@ impl Pavo {
             limits,
             classifier: Mutex::new(Classifier::new(git_repo)),
             rule_lock: Mutex::new(()),
+            debug_hooks: std::sync::atomic::AtomicBool::new(false),
             counters: Counters::default(),
         };
         let mut rst = Self::state_from_stat(&st, Kind::Dir, Obj { id: 0, base: true });
@@ -802,15 +812,140 @@ impl Pavo {
         Ok(fd)
     }
 
+    /// For RAM-tier errors on paths that do not repair: a corrupt block is
+    /// counted and reported as EIO.
     fn mem_err(&self, ino: u64, e: memfile::Error) -> Errno {
         match e {
             memfile::Error::Io(e) => e.into(),
             memfile::Error::Corrupt(c) => {
-                self.counters.corrupt_reads.fetch_add(1, Ordering::Relaxed);
+                self.counters.corrupt.fetch_add(1, Ordering::Relaxed);
+                self.counters.unrepairable.fetch_add(1, Ordering::Relaxed);
                 log::error!("inode {ino}: block {} failed its CRC check", c.block);
                 Errno::EIO
             }
         }
+    }
+
+    pub fn enable_debug_hooks(&self) {
+        self.debug_hooks.store(true, Ordering::Relaxed);
+    }
+
+    /// Repairs a RAM-tier block that failed its CRC (DESIGN.md §10.4), from
+    /// the lower copy of a persistent file once writeback has applied every
+    /// record for it. True when the block is good again. Takes no locks on
+    /// entry; the caller retries its operation.
+    fn repair_block(&self, ino: u64, block: u64) -> Result<bool> {
+        self.counters.corrupt.fetch_add(1, Ordering::Relaxed);
+        log::error!("inode {ino}: block {block} failed its CRC check; repairing");
+        let node = self.node(ino)?;
+        for _ in 0..3 {
+            let (path, class) = {
+                let ns = self.ns.read().unwrap();
+                let class = node.st.lock().unwrap().class;
+                (ns.path_of(ino), class)
+            };
+            if class == Some(Class::Ephemeral) {
+                break; // an ignored file has no second copy
+            }
+            let Some(path) = path.filter(|p| !p.is_empty()) else { break };
+            if let Some(log) = &self.log {
+                log.wait_applied(log.head()).map_err(|_| Errno::EIO)?;
+            }
+            let mut lower = [0u8; memfile::BLOCK as usize];
+            match self.lower.open_path(&path, libc::O_RDONLY | libc::O_NOFOLLOW) {
+                Ok(fd) => {
+                    let n = sys::pread(fd.as_fd(), &mut lower, block * memfile::BLOCK)?;
+                    lower[n..].fill(0);
+                }
+                Err(_) => break,
+            }
+            let mut st = node.st.lock().unwrap();
+            let Content::Mem(m) = &mut st.content else { return Ok(true) };
+            let Some(expect) = m.block_crc(block) else { return Ok(true) };
+            let ram = m.raw_block(block)?;
+            if memfile::crc(&ram) == expect {
+                return Ok(true); // rewritten meanwhile
+            }
+            if memfile::crc(&lower) == expect {
+                m.put_block(block, &lower)?;
+                self.counters.repaired.fetch_add(1, Ordering::Relaxed);
+                log::warn!("inode {ino}: block {block} repaired from the lower copy");
+                return Ok(true);
+            }
+            if ram == lower {
+                m.set_block_crc(block, &ram);
+                self.counters.repaired.fetch_add(1, Ordering::Relaxed);
+                log::warn!("inode {ino}: block {block}: its CRC was the corrupt part; fixed");
+                return Ok(true);
+            }
+            // The file changed after we waited; try again.
+        }
+        self.counters.unrepairable.fetch_add(1, Ordering::Relaxed);
+        log::error!("inode {ino}: block {block} cannot be repaired");
+        Ok(false)
+    }
+
+    /// Verifies every RAM-tier block, repairing what it can, at no more than
+    /// `rate` bytes per second. Returns the number of blocks checked.
+    pub fn scrub(&self, rate: u64) -> u64 {
+        let nodes: Vec<Arc<Node>> = self.nodes.read().unwrap().values().cloned().collect();
+        let start = std::time::Instant::now();
+        let mut checked = 0u64;
+        for node in nodes {
+            let bad = {
+                let st = node.st.lock().unwrap();
+                let Content::Mem(m) = &st.content else { continue };
+                checked += m.allocated() / memfile::BLOCK;
+                m.scrub().unwrap_or_default()
+            };
+            for c in bad {
+                let _ = self.repair_block(node.ino, c.block);
+            }
+            if rate > 0 {
+                let due = std::time::Duration::from_secs_f64((checked * memfile::BLOCK) as f64 / rate as f64);
+                if let Some(wait) = due.checked_sub(start.elapsed()) {
+                    std::thread::sleep(wait);
+                }
+            }
+        }
+        self.counters.scrubbed_blocks.fetch_add(checked, Ordering::Relaxed);
+        checked
+    }
+
+    /// `trusted.pavo.debug.*` (with debug hooks on).
+    fn debug_xattr(&self, ino: u64, name: &[u8], value: &[u8]) -> Result<()> {
+        let arg = String::from_utf8_lossy(value);
+        let nums: Vec<u64> = arg.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+        let node = self.node(ino)?;
+        match name {
+            b"trusted.pavo.debug.flip" => {
+                let st = node.st.lock().unwrap();
+                let Content::Mem(m) = &st.content else { return Err(err(libc::EINVAL)) };
+                m.flip_bit(*nums.first().ok_or(err(libc::EINVAL))?, *nums.get(1).unwrap_or(&0) as u8)?;
+            }
+            b"trusted.pavo.debug.crc" => {
+                let mut st = node.st.lock().unwrap();
+                let Content::Mem(m) = &mut st.content else { return Err(err(libc::EINVAL)) };
+                m.corrupt_crc(*nums.first().ok_or(err(libc::EINVAL))?);
+            }
+            b"trusted.pavo.debug.scrub" => {
+                self.scrub(0);
+            }
+            _ => return Err(err(libc::EINVAL)),
+        }
+        Ok(())
+    }
+
+    fn debug_stats(&self) -> Vec<u8> {
+        let c = &self.counters;
+        format!(
+            "corrupt={} repaired={} unrepairable={} scrubbed_blocks={}",
+            c.corrupt.load(Ordering::Relaxed),
+            c.repaired.load(Ordering::Relaxed),
+            c.unrepairable.load(Ordering::Relaxed),
+            c.scrubbed_blocks.load(Ordering::Relaxed)
+        )
+        .into_bytes()
     }
 
     fn load_xattrs<'a>(&self, node: &Node, st: &'a mut NodeState) -> Result<&'a mut BTreeMap<Vec<u8>, Vec<u8>>> {
@@ -1423,11 +1558,22 @@ impl Filesystem for Pavo {
         Ok(opened)
     }
 
-    fn read(&self, _ctx: &Ctx, ino: u64, _fh: u64, offset: u64, size: u32, out: &mut Vec<u8>) -> Result<()> {
+    fn read(&self, ctx: &Ctx, ino: u64, fh: u64, offset: u64, size: u32, out: &mut Vec<u8>) -> Result<()> {
         let node = self.node(ino)?;
         let mut st = node.st.lock().unwrap();
         match &st.content {
-            Content::Mem(m) => m.read(offset, size, out).map_err(|e| self.mem_err(ino, e)),
+            Content::Mem(m) => match m.read(offset, size, out) {
+                Ok(()) => Ok(()),
+                Err(memfile::Error::Io(e)) => Err(e.into()),
+                Err(memfile::Error::Corrupt(c)) => {
+                    drop(st);
+                    out.clear();
+                    if !self.repair_block(ino, c.block)? {
+                        return Err(Errno::EIO);
+                    }
+                    self.read(ctx, ino, fh, offset, size, out)
+                }
+            },
             Content::Lower => {
                 let fd = self.lower_fd(&node, &mut st)?;
                 if offset >= st.size {
@@ -1469,7 +1615,21 @@ impl Filesystem for Pavo {
             }
             self.copy_up(&node, &mut st, u64::MAX)?;
             let Content::Mem(m) = &mut st.content else { unreachable!() };
-            m.write(offset, data).map_err(|e| self.mem_err(ino, e))?;
+            match m.write(offset, data) {
+                Ok(()) => {}
+                Err(memfile::Error::Io(e)) => return Err(e.into()),
+                Err(memfile::Error::Corrupt(c)) => {
+                    // A partial block to merge into is corrupt: repair it, then
+                    // write again (rewriting the same bytes is harmless).
+                    drop(st);
+                    drop(ns);
+                    drop(_rule_guard);
+                    if !self.repair_block(ino, c.block)? {
+                        return Err(Errno::EIO);
+                    }
+                    return self.write(_ctx, ino, _fh, offset, data, _wflags, flags);
+                }
+            }
             let size = m.size();
             let t = now();
             st.size = size;
@@ -1541,6 +1701,9 @@ impl Filesystem for Pavo {
 
     fn setxattr(&self, _ctx: &Ctx, ino: u64, name: &OsStr, value: &[u8], flags: u32) -> Result<()> {
         let n = name.as_bytes();
+        if n.starts_with(b"trusted.pavo.debug.") && self.debug_hooks.load(Ordering::Relaxed) {
+            return self.debug_xattr(ino, n, value);
+        }
         if n.starts_with(lower::RESERVED_PREFIX) {
             return Err(err(libc::EPERM));
         }
@@ -1615,6 +1778,10 @@ impl Filesystem for Pavo {
 
     fn getxattr(&self, _ctx: &Ctx, ino: u64, name: &OsStr, size: u32) -> Result<Xattr> {
         let n = name.as_bytes();
+        if n == b"trusted.pavo.debug.stats" && self.debug_hooks.load(Ordering::Relaxed) {
+            let v = self.debug_stats();
+            return Ok(if size == 0 { Xattr::Size(v.len() as u32) } else { Xattr::Data(v) });
+        }
         if n.starts_with(lower::RESERVED_PREFIX) {
             return Err(err(libc::ENODATA));
         }
@@ -1889,8 +2056,13 @@ impl Pavo {
             others.push(p);
         }
         let parent_mtime = self.node(ns.parent_of(ino)).map(|p| p.st.lock().unwrap().mtime).unwrap_or(now());
+        let single = ns.links.get(&ino).is_none_or(|l| l.len() <= 1);
         let mut st = node.st.lock().unwrap();
-        if st.lower_copy && !st.eph_dirty && !st.moved {
+        // Unchanged and in place, the lower filesystem already has it. Only
+        // for a single name, though: with several, some names may be ones the
+        // lower filesystem never had (a link made while ignored), and records
+        // must name one it has.
+        if single && st.lower_copy && !st.eph_dirty && !st.moved {
             st.class = Some(Class::Persistent);
             return Ok(Vec::new());
         }
@@ -2143,21 +2315,27 @@ impl Pavo {
         sys::fdatasync(mfd.as_fd())?;
         drop(mfd);
         self.lower.syncfs()?;
+        let ctx = |what: &str, p: &[u8], e: io::Error| io::Error::new(e.kind(), format!("{what} {}: {e}", String::from_utf8_lossy(p)));
         for p in &deletes {
-            remove_lower(&self.lower, p)?;
+            remove_lower(&self.lower, p).map_err(|e| ctx("deleting", p, e))?;
         }
         let mut written: HashMap<u64, Vec<u8>> = HashMap::new();
         // Persistent files are in the lower filesystem under their kept
         // names; ignored names (here and inside rewritten subtrees) link there.
+        let mut later_links = Vec::new();
         for (ino, path) in &links_to_make {
             if let Some(kept) = self.persistent_name(&mut ns, *ino) {
                 written.insert(*ino, kept);
-                self.spill_link(*ino, path, &written)?;
+                later_links.push((*ino, path.clone()));
             }
         }
         written.extend(persistent_in_subtrees);
         for (ino, path) in &subtrees {
-            self.spill_subtree(&ns, *ino, path, &mut written)?;
+            self.spill_subtree(&ns, *ino, path, &mut written).map_err(|e| ctx("writing", path, e))?;
+        }
+        // Links to kept copies, once every directory they go into exists.
+        for (ino, path) in &later_links {
+            self.spill_link(*ino, path, &written).map_err(|e| ctx("linking", path, e))?;
         }
         for ino in touch {
             if let Some(path) = ns.path_of(ino) {
