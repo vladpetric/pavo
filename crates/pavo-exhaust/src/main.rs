@@ -17,8 +17,9 @@
 //!   ignored names included, must be the reference's final state.
 //!
 //! With `EXHAUST_DIRS=1`, the names are `a`, `d/b` and `d/c` in a directory
-//! `d`, and a rule `/d/` can ignore the whole directory (git then lets no
-//! negation re-include a name in it).
+//! that can also be renamed to `e`; rules `/d/` and `/e/` can ignore it whole
+//! (git then lets no negation re-include a name in it). Rules for the names
+//! in it are unanchored (`b`), so they follow it.
 //!
 //! With `EXHAUST_RULES=two`, `.git/info/exclude` is a second rule source
 //! (operations toggle a name in it) and `.gitignore` lines may also negate
@@ -47,9 +48,18 @@ fn dirs() -> bool {
     std::env::var("EXHAUST_DIRS").is_ok_and(|v| v == "1")
 }
 
-/// The three names, as paths from the root.
-fn name(i: usize) -> &'static str {
-    if dirs() { ["a", "d/b", "d/c"][i] } else { ["a", "b", "c"][i] }
+/// Name i's path from the root, with the directory at `d` (dloc 0) or `e`.
+fn path(i: usize, dloc: u8) -> String {
+    match (dirs(), i) {
+        (false, _) => ["a", "b", "c"][i].to_string(),
+        (true, 0) => "a".to_string(),
+        (true, _) => format!("{}/{}", ["d", "e"][dloc as usize], ["b", "c"][i - 1]),
+    }
+}
+
+/// The rule pattern for name i.
+fn pattern(i: usize) -> String {
+    if dirs() && i > 0 { ["b", "c"][i - 1].to_string() } else { format!("/{}", path(i, 0)) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,8 +75,11 @@ enum Op {
     Exclude(usize),
     /// Toggles xattr `user.x` on the file.
     Xattr(usize),
-    /// Toggles the `/d/` rule (directories only).
+    /// Toggles the `/d/` rule, the `/e/` rule (directories only).
     ToggleDir,
+    ToggleDirE,
+    /// Renames the directory between `d` and `e` (directories only).
+    RenameDir,
 }
 
 fn two_sources() -> bool {
@@ -81,7 +94,7 @@ fn all_ops() -> Vec<Op> {
             v.push(Op::Exclude(i));
         }
         if dirs() && i == 0 {
-            v.push(Op::ToggleDir);
+            v.extend([Op::ToggleDir, Op::ToggleDirE, Op::RenameDir]);
         }
         for j in 0..3 {
             if i != j {
@@ -103,8 +116,10 @@ struct Model {
     gi: [u8; 3],
     /// Names in `.git/info/exclude`.
     excl: u8,
-    /// `/d/` in `.gitignore`.
+    /// `/d/` and `/e/` in `.gitignore`; where the directory is (0 `d`, 1 `e`).
     dir_rule: bool,
+    dir_rule_e: bool,
+    dloc: u8,
     next: u32,
     writes: u32,
 }
@@ -152,6 +167,8 @@ impl Model {
             Op::Toggle(i) => self.gi[i] = (self.gi[i] + 1) % if two_sources() { 3 } else { 2 },
             Op::Exclude(i) => self.excl ^= 1 << i,
             Op::ToggleDir => self.dir_rule = !self.dir_rule,
+            Op::ToggleDirE => self.dir_rule_e = !self.dir_rule_e,
+            Op::RenameDir => self.dloc ^= 1,
             Op::Xattr(i) => {
                 let Some(f) = self.names[i] else { return false };
                 if !self.xattr.remove(&f) {
@@ -164,7 +181,7 @@ impl Model {
 
     /// `.gitignore` overrides `info/exclude`.
     fn ignored(&self, i: usize) -> bool {
-        if i > 0 && self.dir_rule {
+        if i > 0 && (if self.dloc == 0 { self.dir_rule } else { self.dir_rule_e }) {
             return true;
         }
         match self.gi[i] {
@@ -175,19 +192,19 @@ impl Model {
     }
 
     fn rules(&self) -> String {
-        let dir = if self.dir_rule { "/d/\n" } else { "" };
-        dir.to_string()
+        let dir = format!("{}{}", if self.dir_rule { "/d/\n" } else { "" }, if self.dir_rule_e { "/e/\n" } else { "" });
+        dir
             + &(0..3)
             .filter_map(|i| match self.gi[i] {
-                1 => Some(format!("/{}\n", name(i))),
-                2 => Some(format!("!/{}\n", name(i))),
+                1 => Some(format!("{}\n", pattern(i))),
+                2 => Some(format!("!{}\n", pattern(i))),
                 _ => None,
             })
             .collect::<String>()
     }
 
     fn exclude(&self) -> String {
-        (0..3).filter(|i| self.excl & (1 << i) != 0).map(|i| format!("/{}\n", name(i))).collect()
+        (0..3).filter(|i| self.excl & (1 << i) != 0).map(|i| format!("{}\n", pattern(i))).collect()
     }
 }
 
@@ -234,6 +251,8 @@ impl Start {
             gi,
             excl: self.excl,
             dir_rule: self.dir_rule,
+            dir_rule_e: false,
+            dloc: 0,
             next: 3,
             writes: 0,
         };
@@ -263,7 +282,7 @@ impl Start {
             if ino == 0 {
                 continue;
             }
-            let p = dir.join(name(i));
+            let p = dir.join(path(i, 0));
             match first.get(&ino) {
                 Some(src) => fs::hard_link(src, &p).unwrap(),
                 None => {
@@ -298,8 +317,11 @@ fn overwrite(fs: &Pavo, name: &str, data: &str) -> Result<(), String> {
 /// Runs `op` on PAVO; `m` is the reference after it.
 fn run(fs: &Pavo, op: Op, m: &Model) -> Result<(), String> {
     let c = ctx();
-    // Parent directory and last component of each name.
-    let n = |i: usize| OsStr::new(name(i).rsplit('/').next().unwrap());
+    // Parent directory and last component of each name (where the
+    // directory is: only RenameDir moves it, below).
+    let name = |i: usize| path(i, m.dloc);
+    let base = |i: usize| name(i).rsplit('/').next().unwrap().to_string();
+    let n = |i: usize| std::ffi::OsString::from(base(i));
     let dir = |i: usize| match name(i).rsplit_once('/') {
         Some((d, _)) => ino(fs, d),
         None => ROOT,
@@ -307,19 +329,23 @@ fn run(fs: &Pavo, op: Op, m: &Model) -> Result<(), String> {
     match op {
         Op::Create(i) => {
             let (e, o) = fs
-                .create(&c, dir(i), n(i), 0o644, 0, (libc::O_RDWR | libc::O_CREAT | libc::O_EXCL) as u32)
+                .create(&c, dir(i), &n(i), 0o644, 0, (libc::O_RDWR | libc::O_CREAT | libc::O_EXCL) as u32)
                 .map_err(|e| format!("{e:?}"))?;
             let _ = fs.release(&c, e.attr.ino, o.fh, 0);
             Ok(())
         }
-        Op::Write(i) => overwrite(fs, name(i), &m.data[&m.names[i].unwrap()]),
-        Op::Unlink(i) => fs.unlink(&c, dir(i), n(i)).map_err(|e| format!("{e:?}")),
-        Op::Rename(i, j) => fs.rename(&c, dir(i), n(i), dir(j), n(j), 0).map_err(|e| format!("{e:?}")),
-        Op::Link(i, j) => fs.link(&c, ino(fs, name(i)), dir(j), n(j)).map(|_| ()).map_err(|e| format!("{e:?}")),
-        Op::Toggle(_) | Op::ToggleDir => overwrite(fs, ".gitignore", &m.rules()),
+        Op::Write(i) => overwrite(fs, &name(i), &m.data[&m.names[i].unwrap()]),
+        Op::Unlink(i) => fs.unlink(&c, dir(i), &n(i)).map_err(|e| format!("{e:?}")),
+        Op::Rename(i, j) => fs.rename(&c, dir(i), &n(i), dir(j), &n(j), 0).map_err(|e| format!("{e:?}")),
+        Op::Link(i, j) => fs.link(&c, ino(fs, &name(i)), dir(j), &n(j)).map(|_| ()).map_err(|e| format!("{e:?}")),
+        Op::Toggle(_) | Op::ToggleDir | Op::ToggleDirE => overwrite(fs, ".gitignore", &m.rules()),
+        Op::RenameDir => {
+            let (from, to) = if m.dloc == 1 { ("d", "e") } else { ("e", "d") };
+            fs.rename(&c, ROOT, OsStr::new(from), ROOT, OsStr::new(to), 0).map_err(|e| format!("{e:?}"))
+        }
         Op::Exclude(_) => overwrite(fs, ".git/info/exclude", &m.exclude()),
         Op::Xattr(i) => {
-            let f = ino(fs, name(i));
+            let f = ino(fs, &name(i));
             if m.xattr.contains(&m.names[i].unwrap()) {
                 fs.setxattr(&c, f, OsStr::new("user.x"), b"1", 0, 0).map_err(|e| format!("{e:?}"))
             } else {
@@ -337,11 +363,11 @@ fn has_xattr(p: &Path) -> bool {
     unsafe { libc::lgetxattr(c.as_ptr(), c"user.x".as_ptr(), b.as_mut_ptr().cast(), b.len()) >= 0 }
 }
 
-fn observe(dir: &Path) -> (String, String, [Option<(u64, String, bool)>; 3]) {
+fn observe(dir: &Path, m: &Model) -> (String, String, [Option<(u64, String, bool)>; 3]) {
     let rules = fs::read_to_string(dir.join(".gitignore")).unwrap_or_else(|_| "<missing>".into());
     let exclude = fs::read_to_string(dir.join(".git/info/exclude")).unwrap_or_else(|_| "<missing>".into());
     let names = std::array::from_fn(|i| {
-        let p = dir.join(name(i));
+        let p = dir.join(path(i, m.dloc));
         let md = fs::symlink_metadata(&p).ok()?;
         Some((md.ino(), fs::read_to_string(&p).unwrap_or_else(|_| "<unreadable>".into()), has_xattr(&p)))
     });
@@ -350,7 +376,7 @@ fn observe(dir: &Path) -> (String, String, [Option<(u64, String, bool)>; 3]) {
 
 /// Compares the lower filesystem with `m`: the names `m` keeps, or all.
 fn compare(dir: &Path, m: &Model, all: bool) -> Result<(), String> {
-    let (rules, exclude, got) = observe(dir);
+    let (rules, exclude, got) = observe(dir, m);
     if rules != m.rules() {
         return Err(format!(".gitignore is {rules:?}, want {:?}", m.rules()));
     }
@@ -363,7 +389,7 @@ fn compare(dir: &Path, m: &Model, all: bool) -> Result<(), String> {
             (None, None) => {}
             (Some((_, data, x)), Some(f)) if *data == m.data[&f] && *x == m.xattr.contains(&f) => {}
             (g, f) => {
-                return Err(format!("{}: got {g:?}, want {:?}", name(i), f.map(|f| (&m.data[&f], m.xattr.contains(&f)))));
+                return Err(format!("{}: got {g:?}, want {:?}", path(i, m.dloc), f.map(|f| (&m.data[&f], m.xattr.contains(&f)))));
             }
         }
     }
@@ -371,7 +397,7 @@ fn compare(dir: &Path, m: &Model, all: bool) -> Result<(), String> {
         for &j in &checked {
             if let (Some((x, ..)), Some((y, ..)), Some(p), Some(q)) = (&got[i], &got[j], m.names[i], m.names[j]) {
                 if i < j && (x == y) != (p == q) {
-                    return Err(format!("{} and {}: same inode {}, same file {}", name(i), name(j), x == y, p == q));
+                    return Err(format!("{} and {}: same inode {}, same file {}", path(i, m.dloc), path(j, m.dloc), x == y, p == q));
                 }
             }
         }

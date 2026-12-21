@@ -2393,10 +2393,30 @@ impl Pavo {
     /// An ephemeral subtree moves: its lower copies stay behind (and go at
     /// the next spill), so its content moves into RAM.
     fn mark_moved(&self, ns: &mut Ns, top: u64) -> Result<()> {
+        let path = ns.path_of(top).ok_or(Errno::ENOENT)?;
+        let under = |p: &[u8]| p == &path[..] || (p.starts_with(&path) && p.get(path.len()) == Some(&b'/'));
         for ino in self.load_subtree(ns, top)? {
             let node = self.node(ino)?;
+            // A file still taken for persistent (for names unseen until the
+            // load above, or a hard link from outside) is persistent only if
+            // a kept name outside the moving subtree remains; otherwise it
+            // moves as ephemeral, and is adopted if it lands somewhere kept.
+            let cached_p = node.kind != Kind::Dir && node.st.lock().unwrap().class == Some(Class::Persistent);
+            let stays = cached_p && {
+                let outside: Vec<Vec<u8>> = ns
+                    .links
+                    .get(&ino)
+                    .map(|l| l.iter().filter_map(|(p, n)| ns.child_path(*p, n)).filter(|p| !under(p)).collect())
+                    .unwrap_or_default();
+                outside.iter().any(|p| self.classify_path(ns, p, false) == Class::Persistent)
+            };
             let mut st = node.st.lock().unwrap();
             self.detach(&node, &mut st)?;
+            if cached_p && !stays {
+                st.class = Some(Class::Ephemeral);
+                st.eph_dirty = true;
+                st.recheck_class = false;
+            }
             st.moved = true;
         }
         Ok(())
