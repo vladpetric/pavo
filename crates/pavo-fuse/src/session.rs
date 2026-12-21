@@ -9,7 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[derive(Clone, Debug)]
 pub struct MountOptions {
@@ -33,6 +33,10 @@ impl Default for MountOptions {
 pub struct Channel {
     dev: File,
     dead: AtomicBool,
+    /// Workers serving requests, and how many of them are invalidating the
+    /// page cache before replying to a direct write (see `Op::Write`).
+    workers: AtomicUsize,
+    invalidating: AtomicUsize,
 }
 
 impl Channel {
@@ -130,7 +134,12 @@ impl Session {
             return Err(io::Error::last_os_error());
         }
         Ok(Session {
-            channel: Arc::new(Channel { dev, dead: AtomicBool::new(false) }),
+            channel: Arc::new(Channel {
+                dev,
+                dead: AtomicBool::new(false),
+                workers: AtomicUsize::new(1),
+                invalidating: AtomicUsize::new(0),
+            }),
             mountpoint: mountpoint.to_path_buf(),
         })
     }
@@ -160,6 +169,7 @@ impl Session {
             }
         }
         let mut handles = Vec::new();
+        self.channel.workers.store(threads.max(1) + 1, Ordering::Relaxed);
         for i in 0..threads.max(1) {
             let fd = clone_dev(&self.channel.dev)?;
             let mut w = Worker { fs: fs.clone(), ch: self.channel.clone(), fd: Some(fd), buf: vec![0u8; bufsize] };
@@ -354,11 +364,36 @@ impl<F: Filesystem> Worker<F> {
                     Err(e) => self.reply_err(u, e),
                 }
             }
-            Op::Write { arg, data } => self.reply_pod(
-                u,
-                fs.write(&ctx, ino, arg.fh, arg.offset, data, arg.write_flags, arg.flags)
-                    .map(|n| abi::WriteOut { size: n, padding: 0 }),
-            ),
+            Op::Write { arg, data } => {
+                let r = fs.write(&ctx, ino, arg.fh, arg.offset, data, arg.write_flags, arg.flags);
+                // A direct write bypasses the page cache, and for AIO the
+                // kernel does not invalidate it afterwards: a page a buffered
+                // reader filled during the write would stay stale for as long
+                // as the cache is kept (xfstests generic/451). So invalidate
+                // the range before the reply, while at least one other worker
+                // stays free to serve the reads that invalidation waits for;
+                // past that, just after it.
+                let direct = arg.flags as i32 & libc::O_DIRECT != 0 && arg.write_flags & abi::WRITE_CACHE == 0;
+                match r {
+                    Ok(n) if direct && n > 0 => {
+                        let ch = &self.ch;
+                        let inval = || {
+                            let _ = ch.inval_inode(ino, arg.offset as i64, n as i64);
+                        };
+                        let busy = ch.invalidating.fetch_add(1, Ordering::AcqRel);
+                        let first = busy + 1 < ch.workers.load(Ordering::Relaxed);
+                        if first {
+                            inval();
+                        }
+                        ch.invalidating.fetch_sub(1, Ordering::AcqRel);
+                        self.reply_pod(u, Ok(abi::WriteOut { size: n, padding: 0 }));
+                        if !first {
+                            inval();
+                        }
+                    }
+                    r => self.reply_pod(u, r.map(|n| abi::WriteOut { size: n, padding: 0 })),
+                }
+            }
             Op::Statfs => self.reply_pod(
                 u,
                 fs.statfs(&ctx, ino).map(|s| abi::Kstatfs {

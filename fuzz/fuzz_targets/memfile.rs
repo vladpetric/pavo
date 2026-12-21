@@ -17,11 +17,14 @@ fuzz_target!(|data: &[u8]| {
             0 => {
                 let buf = vec![byte; len as usize];
                 m.write(off, &buf).unwrap();
-                let end = (off + len) as usize;
-                if len > 0 && model.len() < end {
-                    model.resize(end, 0);
+                // A zero-length write changes nothing, even past the end.
+                if len > 0 {
+                    let end = (off + len) as usize;
+                    if model.len() < end {
+                        model.resize(end, 0);
+                    }
+                    model[off as usize..end].copy_from_slice(&buf);
                 }
-                model[off as usize..end.max(off as usize)].copy_from_slice(&buf);
             }
             1 => {
                 m.truncate(off).unwrap();

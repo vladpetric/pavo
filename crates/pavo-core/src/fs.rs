@@ -1978,12 +1978,17 @@ impl Pavo {
         Ok(())
     }
 
-    /// An ephemeral node whose lower copy (from an earlier spill, or from
-    /// before PAVO) sits at the node's path. Deleting or moving such a node
-    /// logs the removal of that copy, so that a stale ignored file can never
-    /// come back after a crash under a name that is no longer ignored.
+    /// An ephemeral node that may have a lower copy (from an earlier spill,
+    /// or from before PAVO) at the node's path. Deleting or moving such a
+    /// node logs the removal of that copy, so that a stale ignored file can
+    /// never come back after a crash under a name that is no longer ignored.
+    ///
+    /// `moved` does not exempt a node: it says the lower copy's content is
+    /// not to be trusted, not that there is none (a rule change marks a file
+    /// with several ignored names moved even when they are all in place). The
+    /// removal matches by identity, so it is a no-op where nothing is there.
     fn eph_in_place(_node: &Node, st: &NodeState) -> bool {
-        st.class == Some(Class::Ephemeral) && st.lower_copy && !st.moved
+        st.class == Some(Class::Ephemeral) && st.lower_copy
     }
 
     /// Whether a change to this node is logged; an ephemeral node is marked
