@@ -705,9 +705,11 @@ found real bugs; their messages in the git log name them.
   fsynced, and after the last close everything, across a crash. A build
   that does not log adopted files again fails it. `-o test_ignore_all`
   (tests only) takes every file for ignored, so suites written for plain
-  filesystems run through passthrough and the spill. pjdfstest passes
-  8798/8798 that way (300 passthrough sessions), the crash test 300
-  rounds at `serve`.
+  filesystems run through passthrough and the spill. That way, at
+  `serve`: pjdfstest 8798/8798 (300 passthrough sessions), xfstests quick
+  642/652 (the expected failures above; it found generic/080, 213, 215 and
+  610). The crash test passes 300 rounds and power cuts 25 runs at `serve`
+  with passthrough and eviction.
 - **Benchmarks (to do).** Against native ext4 and ZFS, tmpfs and overlayfs,
   with a control arm: `git status` and `git checkout` on Linux-sized and
   Chromium-sized repos, a large C build, a cargo build.
