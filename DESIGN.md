@@ -320,7 +320,10 @@ data blocks but keeps its CRCs (0.1% of the data) and its metadata.
 - **Spill.** At a clean unmount, after writeback drains, the lower filesystem
   is brought to exactly the mount's state: lower entries the overlay lacks are
   leftover ignored objects and are deleted; new, changed or moved ignored
-  objects are written whole. Their paths go to `.pavo/spilling` first.
+  objects are written whole. Their paths go to `.pavo/spilling` first. An
+  ignored directory whose attributes changed stays in place, and gets the
+  mount's owner, mode, times and xattrs, including the removal of xattrs
+  the mount no longer has (the crash test found one kept).
 - **Ignored files after a crash** revert to their state at the last completed
   spill. A spill interrupted by the crash is deleted by recovery
   (`.pavo/spilling`) rather than trusted. This replaces the logged

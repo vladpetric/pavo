@@ -3620,6 +3620,18 @@ fn set_attrs(dir: std::os::fd::BorrowedFd, name: &std::ffi::CStr, kind: Kind, st
         sys::cvt(unsafe { libc::fchmodat(dfd, name.as_ptr(), st.mode & 0o7777, 0) })?;
     }
     if let Some(x) = &st.xattrs {
+        // An object left in place has the lower copy's xattrs: those the node
+        // no longer has go (an ignored directory's removexattr, which is not
+        // logged, reached nothing else; the crash test found it). PAVO's own
+        // stay.
+        for k in sys::listxattrat(dir, name)? {
+            if !k.starts_with(lower::RESERVED_PREFIX) && !x.contains_key(&k) {
+                match sys::removexattrat(dir, name, &cstr(&k)?) {
+                    Err(e) if e.raw_os_error() == Some(libc::ENODATA) => {}
+                    r => r?,
+                }
+            }
+        }
         for (k, v) in x {
             sys::setxattrat(dir, name, &cstr(k)?, v, 0)?;
         }
