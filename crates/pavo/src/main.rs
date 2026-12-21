@@ -39,7 +39,9 @@ enum Cmd {
         /// Keep changes in RAM only; nothing reaches the lower filesystem.
         #[arg(long)]
         no_log: bool,
-        #[arg(long, default_value_t = 16)]
+        /// FUSE workers. More than a few contend on the kernel's request
+        /// queue lock: a Linux build took 130 s with 2-4, 149 s with 16.
+        #[arg(long, default_value_t = 4)]
         threads: usize,
         /// Mount source shown in /proc/mounts.
         #[arg(long, default_value = "pavo")]

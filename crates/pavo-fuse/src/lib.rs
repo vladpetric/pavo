@@ -68,7 +68,10 @@ impl Timespec {
 /// Inode attributes as the kernel sees them. `mode` includes the file type.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FileAttr {
+    /// The node id the kernel names the inode by.
     pub ino: u64,
+    /// The inode number stat(2) shows, when not the node id (0).
+    pub stat_ino: u64,
     pub size: u64,
     pub blocks: u64,
     pub atime: Timespec,
@@ -85,7 +88,7 @@ pub struct FileAttr {
 impl FileAttr {
     pub fn to_abi(&self) -> abi::Attr {
         abi::Attr {
-            ino: self.ino,
+            ino: if self.stat_ino != 0 { self.stat_ino } else { self.ino },
             size: self.size,
             blocks: self.blocks,
             atime: self.atime.sec as u64,

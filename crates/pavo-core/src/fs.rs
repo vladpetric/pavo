@@ -100,6 +100,10 @@ struct NodeState {
     size: u64,
     /// st_blocks of the lower object, for content still there.
     lower_blocks: u64,
+    /// The lower object's inode number when loaded (0 for objects made in
+    /// this mount): what stat(2) shows, so it stays the same across mounts
+    /// (git's index records it, and rehashes every file whose number moved).
+    lower_ino: u64,
     rdev: u32,
     atime: Timespec,
     mtime: Timespec,
@@ -178,6 +182,16 @@ impl Dir {
     fn get(&self, name: &OsStr) -> Option<u64> {
         self.entries.get(name).map(|e| e.0)
     }
+}
+
+/// One lower directory entry, read before `ns` is taken (`scan_dir`).
+struct Scanned {
+    name: Vec<u8>,
+    st: libc::stat,
+    kind: Kind,
+    handle: Handle,
+    obj: Obj,
+    xattrs: Option<BTreeMap<Vec<u8>, Vec<u8>>>,
 }
 
 #[derive(Default)]
@@ -384,6 +398,7 @@ impl Pavo {
             nlink: st.st_nlink as u32,
             size: st.st_size as u64,
             lower_blocks: st.st_blocks as u64,
+            lower_ino: st.st_ino,
             rdev: st.st_rdev as u32,
             atime: stat_time(st.st_atime, st.st_atime_nsec),
             mtime: stat_time(st.st_mtime, st.st_mtime_nsec),
@@ -544,6 +559,7 @@ impl Pavo {
         }
         FileAttr {
             ino: node.ino,
+            stat_ino: Self::stat_ino(node.ino, st),
             size,
             blocks,
             atime: st.atime,
@@ -556,6 +572,17 @@ impl Pavo {
             rdev: st.rdev,
             blksize: 4096,
         }
+    }
+
+    /// The inode number stat(2) and readdir show. Made in this mount: one no
+    /// lower inode has (ext4's are 32-bit), until a later mount loads the
+    /// written-back object.
+    fn stat_ino(ino: u64, st: &NodeState) -> u64 {
+        if st.lower_ino != 0 { st.lower_ino } else { (1 << 62) | ino }
+    }
+
+    fn shown_ino(&self, ino: u64) -> u64 {
+        self.node(ino).map_or(ino, |n| Self::stat_ino(ino, &n.st.lock().unwrap()))
     }
 
     /// While open by passthrough: size and times as the memfd has them.
@@ -628,19 +655,36 @@ impl Pavo {
         if ns.dirs.get(&dir).is_some_and(|d| d.loaded) {
             return Ok(());
         }
+        let scanned = self.scan_dir(dir)?;
+        self.install_dir(ns, dir, scanned)
+    }
+
+    /// Loads `dir` if it is not yet, doing the lower filesystem's I/O
+    /// before taking `ns`, so that loads of different directories run in
+    /// parallel (git status looks up every file from many threads). Nothing
+    /// changes an unloaded directory in the lower filesystem meanwhile:
+    /// writeback only touches what the overlay has loaded. Caller holds no
+    /// locks.
+    fn prefetch_dir(&self, dir: u64) -> Result<()> {
+        if self.ns.read().unwrap().dirs.get(&dir).is_none_or(|d| d.loaded) {
+            return Ok(());
+        }
+        let scanned = self.scan_dir(dir)?;
+        let mut ns = self.ns.write().unwrap();
+        self.install_dir(&mut ns, dir, scanned)
+    }
+
+    /// Reads a directory's entries from the lower filesystem; None when it
+    /// has no lower copy. Takes no locks but the node's.
+    fn scan_dir(&self, dir: u64) -> Result<Option<Vec<Scanned>>> {
         let node = self.node(dir)?;
         if node.kind != Kind::Dir {
             return Err(err(libc::ENOTDIR));
         }
-        let Some(handle) = &node.handle else {
-            ns.dirs.entry(dir).or_default().loaded = true;
-            return Ok(());
-        };
+        let Some(handle) = &node.handle else { return Ok(None) };
         let fd = self.lower.open_handle(handle, libc::O_RDONLY | libc::O_DIRECTORY)?;
-        let entries = sys::read_dir(fd.as_fd())?;
-        let mut subdirs = 0u32;
-        let mut loaded: Vec<(OsString, u64)> = Vec::new();
-        for e in entries {
+        let mut out = Vec::new();
+        for e in sys::read_dir(fd.as_fd())? {
             if dir == ROOT && e.name == lower::META_DIR {
                 continue;
             }
@@ -651,11 +695,36 @@ impl Pavo {
                 Err(e) => return Err(e.into()),
             };
             let Some(kind) = Kind::from_mode(st.st_mode) else { continue };
+            let handle = sys::name_to_handle(fd.as_fd(), &name, 0)?;
+            let obj = match Lower::get_id(fd.as_fd(), &name) {
+                Ok(Some(id)) => Obj { id, base: false },
+                Ok(None) => Obj { base: true, ..self.new_obj() },
+                Err(e) => return Err(e.into()),
+            };
+            // These cannot be opened later, so read their xattrs now.
+            let xattrs = if matches!(kind, Kind::File | Kind::Dir) { None } else { Some(read_xattrs(fd.as_fd(), &name)?) };
+            out.push(Scanned { name: e.name, st, kind, handle, obj, xattrs });
+        }
+        Ok(Some(out))
+    }
+
+    /// Makes `dir`'s scanned entries nodes, unless another load came first.
+    fn install_dir(&self, ns: &mut Ns, dir: u64, scanned: Option<Vec<Scanned>>) -> Result<()> {
+        if ns.dirs.get(&dir).is_some_and(|d| d.loaded) {
+            return Ok(());
+        }
+        let node = self.node(dir)?;
+        let Some(scanned) = scanned else {
+            ns.dirs.entry(dir).or_default().loaded = true;
+            return Ok(());
+        };
+        let mut subdirs = 0u32;
+        let mut loaded: Vec<(OsString, u64)> = Vec::new();
+        for Scanned { name, st, kind, handle, obj, xattrs } in scanned {
             if kind == Kind::Dir {
                 subdirs += 1;
             }
-            let handle = sys::name_to_handle(fd.as_fd(), &name, 0)?;
-            let osname = OsString::from_vec(e.name);
+            let osname = OsString::from_vec(name);
             if kind != Kind::Dir && st.st_nlink > 1 {
                 let key = (st.st_dev, st.st_ino);
                 if let Some(&ino) = ns.hardlinks.get(&key) {
@@ -676,17 +745,9 @@ impl Pavo {
                     }
                 }
             }
-            let obj = match Lower::get_id(fd.as_fd(), &name) {
-                Ok(Some(id)) => Obj { id, base: false },
-                Ok(None) => Obj { base: true, ..self.new_obj() },
-                Err(e) => return Err(e.into()),
-            };
             let ino = self.next_ino.fetch_add(1, Ordering::Relaxed);
             let mut nst = Self::state_from_stat(&st, kind, obj);
-            if !matches!(kind, Kind::File | Kind::Dir) {
-                // These cannot be opened later, so read their xattrs now.
-                nst.xattrs = Some(read_xattrs(fd.as_fd(), &name)?);
-            }
+            nst.xattrs = xattrs;
             if kind == Kind::Dir {
                 // Recomputed from entries when it loads; trust the lower fs
                 // until then, but never report less than 2.
@@ -819,6 +880,7 @@ impl Pavo {
             nlink: if kind == Kind::Dir { 2 } else { 1 },
             size,
             lower_blocks: 0,
+            lower_ino: 0,
             rdev,
             atime: t,
             mtime: t,
@@ -1628,6 +1690,7 @@ impl Filesystem for Pavo {
         let ino = match ino {
             Some(i) => i,
             None => {
+                self.prefetch_dir(parent)?;
                 let mut ns = self.ns.write().unwrap();
                 self.loaded_dir(&mut ns, parent)?.get(name)
             }
@@ -2395,7 +2458,12 @@ impl Filesystem for Pavo {
         }
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
         self.dir_ends.lock().unwrap().insert(fh, u64::MAX);
-        Ok(Opened { fh, flags: 0, backing_id: 0 })
+        // The kernel may keep listings: it drops one when the directory's
+        // i_version moves, which every entry change made through it does, and
+        // pavod changes no names on its own while mounted (git status scans
+        // every directory for untracked files: 1.0 s to 0.1 s on Linux).
+        use pavo_fuse::abi::fopen::{CACHE_DIR, KEEP_CACHE};
+        Ok(Opened { fh, flags: CACHE_DIR | KEEP_CACHE, backing_id: 0 })
     }
 
     fn releasedir(&self, _ctx: &Ctx, _ino: u64, fh: u64) -> Result<()> {
@@ -3372,6 +3440,7 @@ impl Pavo {
     }
 
     fn readdir_common(&self, _ctx: &Ctx, ino: u64, fh: u64, offset: u64, out: &mut DirBuf) -> Result<()> {
+        self.prefetch_dir(ino)?;
         // Collect what to send under the namespace lock, then build entries.
         let (parent, items) = {
             let mut ns = self.ns.write().unwrap();
@@ -3402,22 +3471,23 @@ impl Pavo {
             (parent, items)
         };
         let plus = out.is_plus();
-        if offset < 1 && !add_dot(out, plus, ino, 1, ".") {
+        if offset < 1 && !add_dot(out, plus, self.shown_ino(ino), 1, ".") {
             return Ok(());
         }
-        if offset < 2 && !add_dot(out, plus, parent, 2, "..") {
+        if offset < 2 && !add_dot(out, plus, self.shown_ino(parent), 2, "..") {
             return Ok(());
         }
         for (cookie, name, child) in items {
             let Ok(node) = self.node(child) else { continue };
+            let mut st = node.st.lock().unwrap();
+            let shown = Self::stat_ino(child, &st);
             if plus {
-                let mut st = node.st.lock().unwrap();
                 let entry = Entry { attr: self.attr_of(&node, &st), generation: 0, entry_ttl: TTL, attr_ttl: attr_ttl(&st) };
-                if !out.add_plus(Some(&entry), child, cookie, dtype(node.kind), &name) {
+                if !out.add_plus(Some(&entry), shown, cookie, dtype(node.kind), &name) {
                     break;
                 }
                 st.nlookup += 1;
-            } else if !out.add(child, cookie, dtype(node.kind), &name) {
+            } else if !out.add(shown, cookie, dtype(node.kind), &name) {
                 break;
             }
         }
