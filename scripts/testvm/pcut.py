@@ -146,10 +146,16 @@ def check_point(img, op_done, durable, history, ops, debug=False, fulls=None):
             return f"recover failed: {r.stderr.strip()}"
         got = ct.kept_manifest(mnt, ct.SUB, ct.manifest(os.path.join(mnt, ct.SUB)))
         ok = [k for k in range(durable, min(op_done + 1, len(history) - 1) + 1) if history[k] == got]
-        if not ok and op_done < len(ops):
-            full = fulls[op_done] + "\n" + fulls[op_done + 1] if fulls else ""
-            if ct.partial_write_ok(got, history[op_done], history[op_done + 1], ops[op_done], full):
-                ok = [op_done]
+        # Any op after the last durable one may be cut part way, not only
+        # the one in flight: an op's records reach the disk in log order, but
+        # a completed op's last ones may still have been in a group commit
+        # (an append that creates its file: the create kept, the write not).
+        for k in range(durable, min(op_done, len(ops) - 1) + 1):
+            if ok:
+                break
+            full = fulls[k] + "\n" + fulls[k + 1] if fulls else ""
+            if ct.partial_write_ok(got, history[k], history[k + 1], ops[k], full):
+                ok = [k]
         if not ok:
             with open("/var/tmp/pcut-got.txt", "w") as f:
                 f.write(got)

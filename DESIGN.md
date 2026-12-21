@@ -721,9 +721,13 @@ found real bugs; their messages in the git log name them.
   operation's outcome is a bug. Each cycle ends with SIGKILL (between
   operations or in the middle of one) and recovery, or with a clean unmount.
   After a crash, the paths git does not ignore must equal a state the
-  workload passed through, no older than the last fsync. After a clean
-  unmount, the lower tree must equal the mount's exactly, ignored files
-  included.
+  workload passed through, no older than the last fsync, or such a state
+  with one later write or append partly applied: one `write(2)` is
+  several requests and records, and the records of an op that has
+  returned may still be in a group commit (the power-cut test once kept
+  an append's create and not its write; the oracle had allowed that only
+  for the op in flight). After a clean unmount, the lower tree must equal
+  the mount's exactly, ignored files included.
 - **Power-cut test** (`pcut.py`). The log and the lower ext4 share one
   dm-log-writes device. For dozens of cut points per run, the disk is rebuilt
   as a power cut could leave it: everything up to the last flush, FUA writes,

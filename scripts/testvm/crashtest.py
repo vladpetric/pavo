@@ -489,7 +489,6 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
         ops = [wl.op() for _ in range(n_ops)]
         kill_at = rng.randrange(1, n_ops + 1)
         mode = rng.choices(["async", "sync", "clean"], weights=[4, 4, 2])[0]
-        inflight = None
         start = len(history) - 1
         for i, op in enumerate(ops):
             if mode == "async" and i == kill_at - 1:
@@ -506,7 +505,6 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
                 m, kp = record()
                 history.append(m)
                 kept.append(kp)
-                inflight = op
                 break
             if rm != rr:
                 import difflib
@@ -569,9 +567,19 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
         got_full = digest(os.path.join(LOWER, SUB))
         got = kept_manifest(LOWER, SUB, got_full)
         matches = [i for i in range(start, len(history)) if kept[i] == got]
-        if not matches and inflight is not None and partial_write_ok(got, kept[-2], kept[-1], inflight,
-                                                                     history[-2] + "\n" + history[-1]):
-            matches = [len(history) - 1]
+        # Any op after the last fsync may be cut part way, not only one the
+        # kill raced: SIGKILL loses the records still in a group commit,
+        # which can end inside a completed op (an append that creates its
+        # file: the create kept, the write not). ops[i] took history from
+        # start + i to start + i + 1.
+        for i in range(len(history) - 1 - start):
+            h = start + i
+            if matches:
+                break
+            if h < durable:
+                continue
+            if partial_write_ok(got, kept[h], kept[h + 1], ops[i], history[h] + "\n" + history[h + 1]):
+                matches = [h + 1]
         if not matches:
             # Keep the evidence: the closest expected state and the ops.
             import difflib
