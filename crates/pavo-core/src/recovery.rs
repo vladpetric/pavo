@@ -67,6 +67,7 @@ pub fn recover(lower: &Lower, log_path: &Path) -> io::Result<Report> {
             write_bound_uuid(lower, &r.sb.uuid)?;
         }
     }
+    lower.bind_log(r.sb.uuid);
     let (mut applied, mut skipped) = (0, 0);
     let mut sb = r.sb;
     // Namespace records up to the marker are in the lower filesystem for sure

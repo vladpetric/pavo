@@ -256,8 +256,8 @@ change was made, so applied in order each one finds the right object.
   the lower state matches what the overlay saw (create needs the name free;
   remove, link and rename need the source to be the record's object; a rename
   over another object needs the target to be that object).
-- **Exact replay: three rules** (proven necessary by the crash harnesses, see
-  §13):
+- **Exact replay: four rules** (each shown necessary by the crash harnesses or
+  the model checker, see §13):
   1. *Applied marker.* After each namespace record, writeback stores its
      LSN + 1 as `trusted.pavo.applied` on `.pavo`. PAVO assumes the lower
      filesystem makes metadata changes durable in order (ext4, XFS, btrfs and
@@ -271,6 +271,16 @@ change was made, so applied in order each one finds the right object.
   3. *Directory moves are checkpoints.* Before applying a rename that moves a
      directory, writeback syncs the lower filesystem and checkpoints, so no
      record from before it is ever replayed against the moved paths.
+  4. *Objects that move are marked.* Before a file moves, or loses a name
+     while keeping another, writeback makes its data durable and then sets
+     `trusted.pavo.lsn` (the log's uuid and the record's LSN; data first, so
+     the mark is never durable ahead of what it vouches for). Recovery skips
+     the object's data, attribute and xattr records below its mark. Without
+     this, a file written through hard link `a`, then through `b`, then with
+     `b` unlinked, got `a`'s old write back on replay: the newer write named a
+     path that no longer exists. The mark carries the uuid so a lower
+     filesystem rebound to a fresh log ignores marks from the old one. Found
+     by the model checker (`formal/`); the crash harness had not hit it.
 - **Checkpoint.** Every 4096 records or 500 ms: `syncfs(lower)`, then the
   superblock's checkpoint advances, freeing log space.
 - **Errors.** A transient lower error (a full disk) is retried forever; the log
@@ -475,7 +485,19 @@ found real bugs; their messages in the git log name them.
 - **Unit tests** (`cargo test`): record encoding (every single-bit flip is
   rejected), the log (wrap, torn tails, torn groups, a reformatted device, a
   full log), the RAM tier against a byte-array model, ACL arithmetic, and the
-  classifier against `git check-ignore` on random rules and paths.
+  classifier against `git check-ignore` on random rules and paths. As root
+  (in the VM), `tests/recovery_rules.rs` replays logs against a real lower
+  filesystem.
+- **Model checker** (`formal/`, Lean 4, `lake build && .lake/build/bin/check
+  N`). An executable model of writeback, crash and recovery over a flat
+  namespace with hard links and pre-PAVO objects. For every operation
+  sequence up to N operations, three checkpoint policies, a crash after every
+  writeback effect, every durable metadata prefix, every surviving data value
+  per inode and every durable log length, recovery must land on a state the
+  overlay passed through, no older than the last fsync. It also reruns with
+  each rule of §8 switched off and must then find a counterexample, so the
+  model is shown strong enough to catch what each rule prevents. N = 4 (34k
+  sequences) passes; it found rule 4.
 - **POSIX conformance.** pjdfstest: 8798 of 8798 pass.
 - **xfstests** through `/sbin/mount.fuse.pavo` (FSTYP=fuse), on an ext4 lower
   made with `ea_inode` (64 KiB xattr values, which xfstests expects of FUSE).

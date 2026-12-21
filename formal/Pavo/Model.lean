@@ -21,8 +21,10 @@ records below the applied marker. The property checked (`Check.lean`):
 recovery always ends in a state the overlay passed through, no older than the
 last fsync.
 
-Directories, ignored files and xattrs are not modelled; the namespace is
-flat, so rule 3 (directory moves are checkpoints) does not arise.
+Rules 1, 2 and 4 of DESIGN.md §8 are toggles (`Rules`); rule 4 was found by
+this checker. Directories, ignored files and xattrs are not modelled; the
+namespace is flat, so rule 3 (directory moves are checkpoints) does not
+arise.
 -/
 
 namespace Pavo
@@ -79,6 +81,9 @@ def Spec.apply (s : Spec) : Rec → Spec
 structure Inode where
   id : Option Oid
   data : Nat
+  /-- `trusted.pavo.lsn`: this object's records below it are applied and
+  durable (stamped before the object loses or moves a name). -/
+  lsn : Nat := 0
 deriving DecidableEq, Repr, Inhabited
 
 structure Lower where
@@ -93,8 +98,11 @@ deriving DecidableEq, Repr, Inhabited
 durable in order; data effects per inode, by sync. -/
 inductive Effect where
   | setName (n : Name) (i : Option Ino)
+  /-- `renameat2`: one atomic metadata change. -/
+  | move (a b : Name)
   | newInode (i : Ino) (id : Oid)
   | stamp (i : Ino) (id : Oid)
+  | markLsn (i : Ino) (lsn : Nat)
   | setMarker (m : Nat)
   | setData (i : Ino) (v : Nat)
   | fsync (i : Ino)
@@ -104,17 +112,19 @@ inductive Effect where
 deriving DecidableEq, Repr, Inhabited
 
 def Effect.isMeta : Effect → Bool
-  | .setName .. | .newInode .. | .stamp .. | .setMarker .. => true
+  | .setName .. | .move .. | .newInode .. | .stamp .. | .markLsn .. | .setMarker .. => true
   | _ => false
 
 def Lower.inode (l : Lower) (i : Ino) : Inode := (lookup l.inodes i).getD default
 
 def Lower.effect (l : Lower) : Effect → Lower
   | .setName n i => { l with names := assign l.names n i }
+  | .move a b => { l with names := assign (assign l.names b (lookup l.names a)) a none }
   | .newInode i id => { l with inodes := assign l.inodes i (some { id := some id, data := 0 }),
                                nextIno := max l.nextIno (i + 1) }
   | .stamp i id => { l with inodes := assign l.inodes i (some { l.inode i with id := some id }) }
   | .setMarker m => { l with marker := m }
+  | .markLsn i lsn => { l with inodes := assign l.inodes i (some { l.inode i with lsn := lsn }) }
   | .setData i v => { l with inodes := assign l.inodes i (some { l.inode i with data := v }) }
   | _ => l
 
@@ -139,6 +149,9 @@ structure Rules where
   stamp : Bool := true
   /-- A create replaces a stale object at its name. -/
   replace : Bool := true
+  /-- Rule 4: an object losing or moving a name gets `trusted.pavo.lsn`, and
+  recovery skips its older records. -/
+  objLsn : Bool := true
 deriving Repr, Inhabited
 
 /-- The effects of applying `r` (at LSN `lsn`) to `l`, the current
@@ -153,6 +166,17 @@ def applyRec (rules : Rules) (l : Lower) (dirty : List Ino) (lsn : Nat) (r : Rec
     match lookup l.names n with
     | some i => if rules.syncBeforeMove && dirty.contains i then [.fsync i] else []
     | none => []
+  -- Rule 4: the object's records so far are durable and below its lsn mark.
+  let markE (n : Name) : List Effect :=
+    match lookup l.names n with
+    | some i => if rules.objLsn then [.markLsn i lsn] else []
+    | none => []
+  -- `sync_file(.., only_if_linked)`: an object losing one name but keeping
+  -- another must have its data durable first.
+  let syncLinkedE (n : Name) : List Effect :=
+    match lookup l.names n with
+    | some i => if (l.names.filter (·.2 == i)).length > 1 then syncE n ++ markE n else []
+    | none => []
   let body : List Effect :=
     match r with
     | .create n o =>
@@ -163,7 +187,7 @@ def applyRec (rules : Rules) (l : Lower) (dirty : List Ino) (lsn : Nat) (r : Rec
       match lookup l.names n with
       | some i => if l.matches n o then [.setData i v] else []
       | none => []
-    | .remove n o => if l.matches n o then syncE n ++ [.setName n none] else []
+    | .remove n o => if l.matches n o then syncLinkedE n ++ [.setName n none] else []
     | .rename a b o rep =>
       if !l.matches a o then []
       else
@@ -172,7 +196,10 @@ def applyRec (rules : Rules) (l : Lower) (dirty : List Ino) (lsn : Nat) (r : Rec
           | none, some _ => false
           | some ro, some _ => l.matches b ro
           | _, none => true
-        if ok then stampE a o ++ syncE a ++ [.setName b (lookup l.names a), .setName a none] else []
+        let victim := match rep with
+          | some _ => syncLinkedE b
+          | none => []
+        if ok then stampE a o ++ syncE a ++ markE a ++ victim ++ [.move a b] else []
     | .link a b o =>
       if !l.matches a o || (lookup l.names b).isSome then []
       else stampE a o ++ [.setName b (lookup l.names a)]
@@ -244,6 +271,10 @@ def recover (rules : Rules) (l : Lower) (rs : List Rec) (ckpt durable : Nat) : L
     if idx < ckpt || idx >= durable then continue
     let r := rs[idx]
     if rules.marker && r.isNamespace && idx < marker then continue
+    if rules.objLsn then
+      if let .write n _ _ := r then
+        if let some i := lookup cur.names n then
+          if idx < (cur.inode i).lsn then continue
     let es := applyRec rules cur [] idx r
     cur := applyAll cur es
   return cur

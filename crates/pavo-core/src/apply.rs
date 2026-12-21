@@ -29,6 +29,13 @@
 //!    path of everything under it, so writeback syncs the lower filesystem and
 //!    checkpoints just before applying such a rename: no earlier record is
 //!    ever replayed.
+//! 4. **Objects that move are marked.** Replaying an object's older record by
+//!    a name it still has, while a newer one named a path it has since left,
+//!    would bring back old data or attributes (a file written through one
+//!    hard link, then the other, then that other unlinked). So before a
+//!    file moves or loses a name it keeps living without, writeback makes its
+//!    data durable and stamps `trusted.pavo.lsn` with the LSN; recovery skips
+//!    its records below that mark. (Found by the model checker, `formal/`.)
 //!
 //! Objects are identified by `trusted.pavo.id`. Objects PAVO creates carry it
 //! from birth (built in `.pavo/staging`, renamed into place). An object that
@@ -76,29 +83,42 @@ impl Dirty {
     }
 }
 
-/// fdatasyncs `dir/name` if it is a regular file with unsynced data from us,
-/// and (with `only_if_linked`) still reachable under another name.
-fn sync_file(dir: BorrowedFd, name: &CStr, obj: Obj, dirty: &Dirty, only_if_linked: bool) -> io::Result<()> {
-    if !dirty.contains(obj) {
+/// Rules 2 and 4: before the object at `dir/name` moves (or, with
+/// `only_if_linked`, loses a name while keeping another), make its data
+/// durable and mark it with `lsn`, so recovery never replays its older
+/// records by a name it still has.
+fn sync_file(lower: &Lower, dir: BorrowedFd, name: &CStr, obj: Obj, dirty: &Dirty, only_if_linked: bool, lsn: u64) -> io::Result<()> {
+    let st = match exists(dir, name)? {
+        Some(st) if !only_if_linked || st.st_nlink > 1 || st.st_mode & libc::S_IFMT == libc::S_IFDIR => st,
+        _ => return Ok(()),
+    };
+    let kind = st.st_mode & libc::S_IFMT;
+    if kind == libc::S_IFDIR {
         return Ok(());
     }
-    match exists(dir, name)? {
-        Some(st) if st.st_mode & libc::S_IFMT == libc::S_IFREG && (!only_if_linked || st.st_nlink > 1) => {}
-        _ => return Ok(()),
+    // The data first: the mark must never be durable ahead of what it vouches
+    // for, and the journal may commit the xattr before a later fdatasync.
+    if dirty.contains(obj) && kind == libc::S_IFREG {
+        // SAFETY: valid C string and descriptor.
+        let fd = sys::cvt(unsafe {
+            libc::openat(std::os::fd::AsRawFd::as_raw_fd(&dir), name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        })?;
+        // SAFETY: fresh descriptor we own.
+        let fd: OwnedFd = unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) };
+        sys::fdatasync(fd.as_fd())?;
     }
-    // SAFETY: valid C string and descriptor.
-    let fd = sys::cvt(unsafe {
-        libc::openat(std::os::fd::AsRawFd::as_raw_fd(&dir), name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-    })?;
-    // SAFETY: fresh descriptor we own.
-    let fd: OwnedFd = unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) };
-    sys::fdatasync(fd.as_fd())
+    match lower.set_obj_lsn(dir, name, lsn) {
+        // Some filesystems refuse xattrs on symlinks. There, a symlink's old
+        // attribute change can replay after a crash; ext4 and xfs allow it.
+        Err(e) if kind == libc::S_IFLNK && matches!(e.raw_os_error(), Some(libc::EPERM | libc::ENOTSUP)) => Ok(()),
+        r => r,
+    }
 }
 
 /// Applies one record and, for namespace records, advances the applied
 /// marker (rule 1). The caller handles rule 3 (`Record::moves_dir`).
 pub fn apply(lower: &Lower, lsn: u64, rec: &Record, dirty: &mut Dirty) -> io::Result<Outcome> {
-    let out = apply_one(lower, rec, dirty)?;
+    let out = apply_one(lower, lsn, rec, dirty)?;
     match rec {
         Record::Write { obj, .. } | Record::Fallocate { obj, .. } | Record::SetAttr { obj, size: Some(_), .. }
             if out == Outcome::Applied =>
@@ -210,8 +230,10 @@ fn remove_any(dir: BorrowedFd, name: &CStr) -> io::Result<()> {
     }
 }
 
-fn apply_one(lower: &Lower, rec: &Record, dirty: &Dirty) -> io::Result<Outcome> {
+fn apply_one(lower: &Lower, lsn: u64, rec: &Record, dirty: &Dirty) -> io::Result<Outcome> {
     use Outcome::*;
+    // Rule 4: an object record below the object's lsn mark is already durable.
+    let marked = |dir: BorrowedFd, name: &CStr| -> io::Result<bool> { Ok(lsn < lower.obj_lsn(dir, name)?) };
     match rec {
         Record::Pad { .. } => Ok(Skipped("pad")),
 
@@ -324,7 +346,7 @@ fn apply_one(lower: &Lower, rec: &Record, dirty: &Dirty) -> io::Result<Outcome> 
                 return Ok(Skipped("not the object"));
             }
             if !*is_dir {
-                sync_file(dir.as_fd(), &name, *obj, dirty, true)?;
+                sync_file(lower, dir.as_fd(), &name, *obj, dirty, true, lsn)?;
             }
             if *is_dir {
                 // The overlay saw it empty; what remains in the lower copy are
@@ -350,7 +372,7 @@ fn apply_one(lower: &Lower, rec: &Record, dirty: &Dirty) -> io::Result<Outcome> 
                     return Ok(Skipped("target is not the exchanged object"));
                 }
                 stamp(tdir.as_fd(), &tname, *rep)?;
-                sync_file(tdir.as_fd(), &tname, *rep, dirty, false)?;
+                sync_file(lower, tdir.as_fd(), &tname, *rep, dirty, false, lsn)?;
                 libc::RENAME_EXCHANGE
             } else {
                 match replaced {
@@ -358,14 +380,14 @@ fn apply_one(lower: &Lower, rec: &Record, dirty: &Dirty) -> io::Result<Outcome> 
                         if exists(tdir.as_fd(), &tname)?.is_some() && !Lower::matches(tdir.as_fd(), &tname, *rep)? {
                             return Ok(Skipped("target is another object"));
                         }
-                        sync_file(tdir.as_fd(), &tname, *rep, dirty, true)?;
+                        sync_file(lower, tdir.as_fd(), &tname, *rep, dirty, true, lsn)?;
                         0
                     }
                     None => libc::RENAME_NOREPLACE,
                 }
             };
             stamp(fdir.as_fd(), &fname, *obj)?;
-            sync_file(fdir.as_fd(), &fname, *obj, dirty, false)?;
+            sync_file(lower, fdir.as_fd(), &fname, *obj, dirty, false, lsn)?;
             // SAFETY: valid C strings and descriptors.
             let r = unsafe {
                 libc::renameat2(
@@ -392,6 +414,9 @@ fn apply_one(lower: &Lower, rec: &Record, dirty: &Dirty) -> io::Result<Outcome> 
             let Some((dir, name)) = parent(lower, path)? else { return Ok(Skipped("parent gone")) };
             if !Lower::matches(dir.as_fd(), &name, *obj)? {
                 return Ok(Skipped("not the object"));
+            }
+            if marked(dir.as_fd(), &name)? {
+                return Ok(Skipped("below the object's lsn mark"));
             }
             let dfd = std::os::fd::AsRawFd::as_raw_fd(&dir);
             if uid.is_some() || gid.is_some() {
@@ -423,6 +448,9 @@ fn apply_one(lower: &Lower, rec: &Record, dirty: &Dirty) -> io::Result<Outcome> 
             if !Lower::matches(dir.as_fd(), &name, *obj)? {
                 return Ok(Skipped("not the object"));
             }
+            if marked(dir.as_fd(), &name)? {
+                return Ok(Skipped("below the object's lsn mark"));
+            }
             let Some(fd) = open_regular(dir.as_fd(), &name)? else { return Ok(Skipped("not a regular file")) };
             sys::pwrite_all(fd.as_fd(), data, *offset)?;
             set_mtime_fd(fd.as_fd(), *mtime)?;
@@ -433,6 +461,9 @@ fn apply_one(lower: &Lower, rec: &Record, dirty: &Dirty) -> io::Result<Outcome> 
             let Some((dir, name)) = parent(lower, path)? else { return Ok(Skipped("parent gone")) };
             if !Lower::matches(dir.as_fd(), &name, *obj)? {
                 return Ok(Skipped("not the object"));
+            }
+            if marked(dir.as_fd(), &name)? {
+                return Ok(Skipped("below the object's lsn mark"));
             }
             let Some(fd) = open_regular(dir.as_fd(), &name)? else { return Ok(Skipped("not a regular file")) };
             match sys::fallocate(fd.as_fd(), *mode, *offset, *len) {
@@ -451,6 +482,9 @@ fn apply_one(lower: &Lower, rec: &Record, dirty: &Dirty) -> io::Result<Outcome> 
             if !Lower::matches(dir.as_fd(), &name, *obj)? {
                 return Ok(Skipped("not the object"));
             }
+            if marked(dir.as_fd(), &name)? {
+                return Ok(Skipped("below the object's lsn mark"));
+            }
             sys::setxattrat(dir.as_fd(), &name, &cstr(xname)?, value, 0)?;
             Ok(Applied)
         }
@@ -459,6 +493,9 @@ fn apply_one(lower: &Lower, rec: &Record, dirty: &Dirty) -> io::Result<Outcome> 
             let Some((dir, name)) = parent(lower, path)? else { return Ok(Skipped("parent gone")) };
             if !Lower::matches(dir.as_fd(), &name, *obj)? {
                 return Ok(Skipped("not the object"));
+            }
+            if marked(dir.as_fd(), &name)? {
+                return Ok(Skipped("below the object's lsn mark"));
             }
             match sys::removexattrat(dir.as_fd(), &name, &cstr(xname)?) {
                 Err(e) if e.raw_os_error() == Some(libc::ENODATA) => Ok(Skipped("no such xattr")),

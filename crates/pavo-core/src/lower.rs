@@ -13,6 +13,9 @@ use std::path::Path;
 pub const META_DIR: &[u8] = b".pavo";
 pub const STAGING: &[u8] = b".pavo/staging";
 pub const ID_XATTR: &CStr = c"trusted.pavo.id";
+/// On an object: its records below this LSN are applied and durable (rule 4
+/// in apply.rs).
+pub const LSN_XATTR: &CStr = c"trusted.pavo.lsn";
 /// On `.pavo`: one past the LSN of the last namespace record writeback
 /// applied; every namespace record below it is in the lower filesystem.
 pub const APPLIED_XATTR: &CStr = c"trusted.pavo.applied";
@@ -24,6 +27,9 @@ pub struct Lower {
     root: OwnedFd,
     /// O_RDONLY descriptor of the root, for open_by_handle_at and syncfs.
     root_rd: OwnedFd,
+    /// The uuid of the log this filesystem is bound to; set by recovery.
+    /// Object lsn marks belong to it.
+    log_uuid: std::sync::OnceLock<[u8; 16]>,
 }
 
 impl Lower {
@@ -36,7 +42,7 @@ impl Lower {
         // SAFETY: fresh descriptors we own.
         let lower = unsafe {
             use std::os::fd::FromRawFd;
-            Lower { root: OwnedFd::from_raw_fd(root), root_rd: OwnedFd::from_raw_fd(rd) }
+            Lower { root: OwnedFd::from_raw_fd(root), root_rd: OwnedFd::from_raw_fd(rd), log_uuid: Default::default() }
         };
         Ok(lower)
     }
@@ -118,6 +124,30 @@ impl Lower {
     pub fn set_applied(&self, lsn: u64) -> io::Result<()> {
         let meta = self.open_path(META_DIR, libc::O_RDONLY | libc::O_DIRECTORY)?;
         sys::setxattrat(meta.as_fd(), c"", APPLIED_XATTR, &lsn.to_le_bytes(), 0)
+    }
+
+    pub fn bind_log(&self, uuid: [u8; 16]) {
+        let _ = self.log_uuid.set(uuid);
+    }
+
+    /// The object's lsn mark (rule 4): the log's uuid, then the LSN. 0 when
+    /// it has none, or one from another log (the lower filesystem may have
+    /// been bound to a log before; its LSNs mean nothing to this one).
+    pub fn obj_lsn(&self, dir: BorrowedFd, name: &CStr) -> io::Result<u64> {
+        match (sys::getxattrat(dir, name, LSN_XATTR)?, self.log_uuid.get()) {
+            (Some(v), Some(uuid)) if v.len() == 24 && v[..16] == uuid[..] => {
+                Ok(u64::from_le_bytes(v[16..].try_into().unwrap()))
+            }
+            _ => Ok(0),
+        }
+    }
+
+    pub fn set_obj_lsn(&self, dir: BorrowedFd, name: &CStr, lsn: u64) -> io::Result<()> {
+        let uuid = self.log_uuid.get().ok_or_else(|| io::Error::other("lower filesystem not bound to a log"))?;
+        let mut v = [0u8; 24];
+        v[..16].copy_from_slice(uuid);
+        v[16..].copy_from_slice(&lsn.to_le_bytes());
+        sys::setxattrat(dir, name, LSN_XATTR, &v, 0)
     }
 
     /// Whether `dir/name` is the object `obj` (see apply.rs for the rule).
