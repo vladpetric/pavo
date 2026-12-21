@@ -296,6 +296,22 @@ impl Record {
 
     /// A rename that moves a directory: writeback syncs the lower filesystem
     /// and checkpoints before applying it.
+    /// The objects the record touches: its own, and one it replaces.
+    pub fn objs(&self) -> [Option<Obj>; 2] {
+        match self {
+            Record::Pad { .. } => [None, None],
+            Record::Rename { obj, replaced, .. } => [Some(*obj), *replaced],
+            Record::Create { obj, .. }
+            | Record::Link { obj, .. }
+            | Record::Remove { obj, .. }
+            | Record::SetAttr { obj, .. }
+            | Record::Write { obj, .. }
+            | Record::Fallocate { obj, .. }
+            | Record::SetXattr { obj, .. }
+            | Record::RemoveXattr { obj, .. } => [Some(*obj), None],
+        }
+    }
+
     pub fn moves_dir(&self) -> bool {
         matches!(self, Record::Rename { moves_dir: true, .. })
     }

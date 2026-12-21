@@ -52,6 +52,35 @@ enum Content {
     Mem(MemFile),
 }
 
+/// Where `Content::Lower` reads once the RAM copy was evicted (`evict`).
+struct Backing {
+    /// The lower object, or the staged copy of an ignored file.
+    handle: Handle,
+    /// The evicted bytes' CRCs: what is read back is checked against them.
+    sums: memfile::Sums,
+    /// An ignored file's copy in `.pavo/staging`; removed with the backing.
+    staged: Option<Staged>,
+}
+
+/// A file in `.pavo/staging` that only one node uses. Recovery removes
+/// any left behind, so ignored files still revert to the last spill.
+struct Staged {
+    lower: Arc<Lower>,
+    /// None once the spill has moved it into the tree.
+    name: Option<std::ffi::CString>,
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if let Some(name) = self.name.take() {
+            if let Ok(dir) = self.lower.open_path(lower::STAGING, libc::O_PATH | libc::O_DIRECTORY) {
+                // SAFETY: valid C string and descriptor.
+                unsafe { libc::unlinkat(std::os::fd::AsRawFd::as_raw_fd(&dir), name.as_ptr(), 0) };
+            }
+        }
+    }
+}
+
 struct NodeState {
     mode: u32,
     uid: u32,
@@ -95,6 +124,10 @@ struct NodeState {
     /// only for it, so `class_of` recomputes it (not the load itself, which
     /// may run inside the classifier).
     recheck_class: bool,
+    /// Set when the RAM copy was evicted: where the content is now.
+    backing: Option<Backing>,
+    /// `Pavo::clock` at the last read or write, for choosing what to evict.
+    used: u32,
 }
 
 pub struct Node {
@@ -209,6 +242,11 @@ pub struct Counters {
     /// ... of which could not be repaired (ignored files have no second copy).
     pub unrepairable: AtomicU64,
     pub scrubbed_blocks: AtomicU64,
+    /// Files whose RAM copy was evicted, and their bytes.
+    pub evicted: AtomicU64,
+    pub evicted_bytes: AtomicU64,
+    /// Candidates whose lower copy did not match: left in RAM.
+    pub evict_mismatch: AtomicU64,
 }
 
 pub struct Pavo {
@@ -235,6 +273,10 @@ pub struct Pavo {
     /// For telling the kernel what pavod changed on its own (set once the
     /// session is mounted; absent in tests without FUSE).
     channel: std::sync::OnceLock<Arc<pavo_fuse::Channel>>,
+    /// Per hash of an object id, the records logged for it (`logged_for`).
+    logged: Box<[AtomicU64]>,
+    /// Coarse seconds since mount, for `NodeState::used` (`tick`).
+    clock: std::sync::atomic::AtomicU32,
     pub counters: Counters,
 }
 
@@ -280,6 +322,8 @@ impl Pavo {
             debug_hooks: std::sync::atomic::AtomicBool::new(false),
             integrity: Mutex::new(crate::integrity::Integrity::Serve),
             channel: std::sync::OnceLock::new(),
+            logged: (0..4096).map(|_| AtomicU64::new(0)).collect(),
+            clock: std::sync::atomic::AtomicU32::new(0),
             counters: Counters::default(),
         };
         let mut rst = Self::state_from_stat(&st, Kind::Dir, Obj { id: 0, base: true });
@@ -315,6 +359,8 @@ impl Pavo {
             lower_copy: true,
             lower_unseen: 0,
             recheck_class: false,
+            backing: None,
+            used: 0,
         }
     }
 
@@ -393,12 +439,23 @@ impl Pavo {
     /// Logs records that recovery must keep all or none of.
     fn log_group(&self, recs: Vec<Record>) -> Result<()> {
         if let Some(log) = &self.log {
+            let objs: Vec<Obj> = recs.iter().flat_map(|r| r.objs()).flatten().collect();
             log.append_group(recs).map_err(|e| {
                 log::error!("log append: {e}");
                 Errno::EIO
             })?;
+            // After the append: a count eviction sees is in the log already.
+            for o in objs {
+                self.logged_for(o).fetch_add(1, Ordering::Relaxed);
+            }
         }
         Ok(())
+    }
+
+    /// Records logged for objects hashing like `o` (`evict`).
+    fn logged_for(&self, o: Obj) -> &AtomicU64 {
+        let h = (o.id as u64 ^ (o.id >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        &self.logged[(h >> 52) as usize % self.logged.len()]
     }
 
     /// Fails with ENOSPC unless the lower filesystem can take `bytes` more,
@@ -673,6 +730,8 @@ impl Pavo {
             lower_copy: class == Class::Persistent,
             lower_unseen: 0,
             recheck_class: false,
+            backing: None,
+            used: 0,
         };
         if class == Class::Persistent {
             let mut recs = vec![Record::Create {
@@ -857,12 +916,30 @@ impl Pavo {
             let keep = keep.min(st.size);
             let mem = if keep == 0 {
                 MemFile::new()?
+            } else if st.backing.is_some() {
+                // Whole blocks, to check them; then cut to `keep`.
+                let fd = self.lower_fd(node, st)?;
+                let sums = &st.backing.as_ref().unwrap().sums;
+                let mut m =
+                    MemFile::copy_checked(fd.as_fd(), sums.size(), Some(sums)).map_err(|e| self.mem_err(node.ino, e))?;
+                m.truncate(keep).map_err(|e| self.mem_err(node.ino, e))?;
+                m
             } else {
                 let fd = self.lower_fd(node, st)?;
                 MemFile::copy_from(fd.as_fd(), keep)?
             };
             st.content = Content::Mem(mem);
             st.lower_fd = None;
+            st.backing = None;
+        }
+        Ok(())
+    }
+
+    /// Keeps a descriptor to the lower content of an open file that is
+    /// losing a name: the lower object may go once writeback applies that.
+    fn pin_lower(&self, node: &Node, st: &mut NodeState) -> Result<()> {
+        if node.kind == Kind::File && st.opens > 0 && matches!(st.content, Content::Lower) {
+            self.lower_fd(node, st)?;
         }
         Ok(())
     }
@@ -871,7 +948,7 @@ impl Pavo {
         if let Some(fd) = &st.lower_fd {
             return Ok(fd.clone());
         }
-        let h = node.handle.as_ref().ok_or(Errno::EIO)?;
+        let h = st.backing.as_ref().map(|b| &b.handle).or(node.handle.as_ref()).ok_or(Errno::EIO)?;
         let fd = Arc::new(self.lower.open_handle(h, libc::O_RDONLY)?);
         if st.opens > 0 {
             st.lower_fd = Some(fd.clone());
@@ -992,6 +1069,195 @@ impl Pavo {
         checked
     }
 
+    /// Advances the coarse clock `NodeState::used` reads (about every second).
+    pub fn tick(&self) {
+        self.clock.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Frees RAM-tier bytes, coldest files first, until about `want` bytes
+    /// are gone (DESIGN.md §6.4). Files open, or used in the last `min_idle`
+    /// ticks, stay, and so do ignore files and the index. Waits up to `wait`
+    /// for writeback to catch up. Returns the bytes freed.
+    ///
+    /// - An ignored file is copied to `.pavo/staging`, which nothing else
+    ///   touches and recovery empties: after a crash ignored files still
+    ///   revert to the last spill.
+    /// - A persistent file is dropped once writeback has applied every
+    ///   record logged for it before a snapshot, nothing was logged for it
+    ///   since, and its lower copy matches its CRCs. Reads then go to that
+    ///   copy, checked against the CRCs kept in RAM.
+    pub fn evict(&self, want: u64, min_idle: u32, wait: Duration) -> u64 {
+        let now = self.clock.load(Ordering::Relaxed);
+        let nodes: Vec<Arc<Node>> = self.nodes.read().unwrap().values().filter(|n| n.kind == Kind::File).cloned().collect();
+        let mut cands: Vec<(u32, Arc<Node>)> = Vec::new();
+        for node in nodes {
+            let st = node.st.lock().unwrap();
+            if st.opens == 0 && now.saturating_sub(st.used) >= min_idle {
+                if let Content::Mem(m) = &st.content {
+                    if m.resident() > 0 {
+                        cands.push((st.used, node.clone()));
+                    }
+                }
+            }
+        }
+        cands.sort_by_key(|c| c.0);
+        struct Snap {
+            node: Arc<Node>,
+            path: Vec<u8>,
+            version: u64,
+            logged: u64,
+            head: u64,
+            bytes: u64,
+        }
+        let mut freed = 0u64;
+        let mut snaps: Vec<Snap> = Vec::new();
+        for (_, node) in cands {
+            if freed >= want {
+                break;
+            }
+            let ns = self.ns.read().unwrap();
+            let Some(path) = ns.path_of(node.ino) else { continue };
+            if Classifier::is_rule_file(&path) || Classifier::is_index(&path) {
+                continue;
+            }
+            let one_name = ns.links.get(&node.ino).is_some_and(|l| l.len() == 1);
+            let mut st = node.st.lock().unwrap();
+            drop(ns);
+            let Content::Mem(m) = &st.content else { continue };
+            let bytes = m.resident();
+            if st.opens > 0 || st.nlink == 0 || bytes == 0 {
+                continue;
+            }
+            match (st.class, &self.log) {
+                (Some(Class::Ephemeral), _) => match self.stage(&node, &mut st) {
+                    Ok(()) => freed += bytes,
+                    Err(e) => log::warn!("evict: staging {}: {e}", String::from_utf8_lossy(&path)),
+                },
+                // One name, and all of the lower ones known: the lower copy
+                // is at `path` once writeback catches up.
+                (Some(Class::Persistent), Some(log)) if one_name && st.lower_unseen == 0 && st.nlink == 1 => {
+                    let (version, logged) = (m.version(), self.logged_for(st.obj).load(Ordering::Relaxed));
+                    // Under `st`: everything logged for the state seen is
+                    // before the head (changes log before releasing it).
+                    snaps.push(Snap { node: node.clone(), path, version, logged, head: log.head(), bytes });
+                    freed += bytes;
+                }
+                _ => {}
+            }
+        }
+        let Some(log) = &self.log else { return freed };
+        if snaps.is_empty() {
+            return freed;
+        }
+        let head = snaps.iter().map(|s| s.head).max().unwrap();
+        let deadline = std::time::Instant::now() + wait;
+        while log.applied_lsn() < head && std::time::Instant::now() < deadline && !log.failed() {
+            log.kick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Check each lower copy against the RAM one.
+        let mut ready: Vec<(Snap, Handle, u64)> = Vec::new();
+        for snap in snaps {
+            let checked = if log.applied_lsn() < snap.head {
+                None
+            } else {
+                let mut st = snap.node.st.lock().unwrap();
+                match self.lower_matches(&snap.node, &snap.path, snap.version, &mut st) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        log::warn!("evict: {}: {e}", String::from_utf8_lossy(&snap.path));
+                        None
+                    }
+                }
+            };
+            match checked {
+                Some((h, blocks)) => ready.push((snap, h, blocks)),
+                None => freed -= snap.bytes,
+            }
+        }
+        // Drop the RAM copies with no operation in flight (all of them log
+        // under `ns` or the rule lock): nothing logged since the snapshot.
+        let _rules = self.rule_lock.lock().unwrap();
+        let _ns = self.ns.write().unwrap();
+        for (snap, handle, blocks) in ready {
+            let mut st = snap.node.st.lock().unwrap();
+            let same = matches!(&st.content, Content::Mem(m) if m.version() == snap.version);
+            if !same
+                || st.opens > 0
+                || st.nlink != 1
+                || st.class != Some(Class::Persistent)
+                || self.logged_for(st.obj).load(Ordering::Relaxed) != snap.logged
+            {
+                freed -= snap.bytes;
+                continue;
+            }
+            let Content::Mem(m) = std::mem::replace(&mut st.content, Content::Lower) else { unreachable!() };
+            st.backing = Some(Backing { handle, sums: m.into_sums(), staged: None });
+            st.lower_blocks = blocks;
+            self.counters.evicted.fetch_add(1, Ordering::Relaxed);
+            self.counters.evicted_bytes.fetch_add(snap.bytes, Ordering::Relaxed);
+        }
+        freed
+    }
+
+    /// Whether the lower object at `path` is `node` with the content of
+    /// RAM `version`: its handle and st_blocks if so. Loads the xattrs from
+    /// it if they never were (the node's own handle may be gone). Caller
+    /// holds `st`.
+    fn lower_matches(&self, node: &Node, path: &[u8], version: u64, st: &mut NodeState) -> io::Result<Option<(Handle, u64)>> {
+        let Content::Mem(m) = &st.content else { return Ok(None) };
+        if m.version() != version {
+            return Ok(None);
+        }
+        let fd = self.lower.open_path(path, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NOATIME)?;
+        let fst = sys::fstat(fd.as_fd())?;
+        let handle = sys::name_to_handle(fd.as_fd(), c"", libc::AT_EMPTY_PATH)?;
+        let ours = match Lower::get_id(fd.as_fd(), c"")? {
+            Some(id) => id == st.obj.id,
+            // Not stamped yet: the very object the node was loaded from.
+            None => st.obj.base && node.handle.as_ref() == Some(&handle),
+        };
+        if !ours || fst.st_mode & libc::S_IFMT != libc::S_IFREG || !m.same_as(fd.as_fd(), fst.st_size as u64)? {
+            self.counters.evict_mismatch.fetch_add(1, Ordering::Relaxed);
+            log::debug!("evict: lower copy of {} does not match; kept", String::from_utf8_lossy(path));
+            return Ok(None);
+        }
+        if st.xattrs.is_none() {
+            st.xattrs = Some(read_xattrs(fd.as_fd(), c"")?);
+        }
+        Ok(Some((handle, fst.st_blocks as u64)))
+    }
+
+    /// Moves an ignored file's RAM copy to `.pavo/staging`. Caller holds `st`.
+    fn stage(&self, node: &Node, st: &mut NodeState) -> io::Result<()> {
+        self.load_xattrs(node, st).map_err(errno_io)?;
+        let Content::Mem(m) = &st.content else { return Ok(()) };
+        let name = format!("evict.{:032x}.{}", st.obj.id, self.next_fh.fetch_add(1, Ordering::Relaxed));
+        let mut path = lower::STAGING.to_vec();
+        path.push(b'/');
+        path.extend_from_slice(name.as_bytes());
+        let staged = Staged { lower: self.lower.clone(), name: Some(cstr(name.as_bytes())?) };
+        let fd = sys::openat_beneath(self.lower.root(), &path, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o600)?;
+        match m.write_to(fd.as_fd()) {
+            Ok(()) => {}
+            Err(memfile::Error::Io(e)) => return Err(e),
+            Err(memfile::Error::Corrupt(c)) => {
+                self.counters.corrupt.fetch_add(1, Ordering::Relaxed);
+                return Err(io::Error::other(format!("block {} failed its CRC check; kept in RAM", c.block)));
+            }
+        }
+        let blocks = sys::fstat(fd.as_fd())?.st_blocks as u64;
+        let handle = sys::name_to_handle(fd.as_fd(), c"", libc::AT_EMPTY_PATH)?;
+        let bytes = m.resident();
+        let Content::Mem(m) = std::mem::replace(&mut st.content, Content::Lower) else { unreachable!() };
+        st.backing = Some(Backing { handle, sums: m.into_sums(), staged: Some(staged) });
+        st.lower_blocks = blocks;
+        st.lower_fd = None;
+        self.counters.evicted.fetch_add(1, Ordering::Relaxed);
+        self.counters.evicted_bytes.fetch_add(bytes, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// `trusted.pavo.debug.*` (with debug hooks on).
     fn debug_xattr(&self, ino: u64, name: &[u8], value: &[u8]) -> Result<()> {
         let arg = String::from_utf8_lossy(value);
@@ -1011,6 +1277,9 @@ impl Pavo {
             b"trusted.pavo.debug.scrub" => {
                 self.scrub(0);
             }
+            b"trusted.pavo.debug.evict" => {
+                self.evict(u64::MAX, 0, Duration::from_secs(10));
+            }
             _ => return Err(err(libc::EINVAL)),
         }
         Ok(())
@@ -1019,12 +1288,16 @@ impl Pavo {
     fn debug_stats(&self) -> Vec<u8> {
         let c = &self.counters;
         format!(
-            "integrity={} corrupt={} repaired={} unrepairable={} scrubbed_blocks={}",
+            "integrity={} corrupt={} repaired={} unrepairable={} scrubbed_blocks={} resident={} evicted={} evicted_bytes={} evict_mismatch={}",
             self.integrity(),
             c.corrupt.load(Ordering::Relaxed),
             c.repaired.load(Ordering::Relaxed),
             c.unrepairable.load(Ordering::Relaxed),
-            c.scrubbed_blocks.load(Ordering::Relaxed)
+            c.scrubbed_blocks.load(Ordering::Relaxed),
+            memfile::resident_bytes(),
+            c.evicted.load(Ordering::Relaxed),
+            c.evicted_bytes.load(Ordering::Relaxed),
+            c.evict_mismatch.load(Ordering::Relaxed)
         )
         .into_bytes()
     }
@@ -1341,6 +1614,10 @@ impl Filesystem for Pavo {
         };
         let sobj = snode.st.lock().unwrap().obj;
         let dobj = dnode.as_ref().map(|d| d.st.lock().unwrap().obj);
+        if let Some(dn) = dnode.as_ref().filter(|_| !exchange) {
+            // It loses this name, maybe its last.
+            self.pin_lower(dn, &mut dn.st.lock().unwrap())?;
+        }
         let moves_dir = snode.kind == Kind::Dir || (exchange && dnode.as_ref().is_some_and(|d| d.kind == Kind::Dir));
         let rename_rec = || Record::Rename {
             from: from.clone(),
@@ -1673,6 +1950,9 @@ impl Filesystem for Pavo {
     fn read(&self, ctx: &Ctx, ino: u64, fh: u64, offset: u64, size: u32, out: &mut Vec<u8>) -> Result<()> {
         let node = self.node(ino)?;
         let mut st = node.st.lock().unwrap();
+        if let Content::Mem(_) = st.content {
+            st.used = self.clock.load(Ordering::Relaxed);
+        }
         match &st.content {
             Content::Mem(m) => match m.read(offset, size, out) {
                 Ok(()) => Ok(()),
@@ -1688,10 +1968,31 @@ impl Filesystem for Pavo {
             },
             Content::Lower => {
                 let fd = self.lower_fd(&node, &mut st)?;
+                st.used = self.clock.load(Ordering::Relaxed);
                 if offset >= st.size {
                     return Ok(());
                 }
                 let n = (size as u64).min(st.size - offset) as usize;
+                if let Some(b) = &st.backing {
+                    // Evicted: read whole blocks and check them.
+                    let first = offset / memfile::BLOCK;
+                    let start = first * memfile::BLOCK;
+                    let end = (offset + n as u64).next_multiple_of(memfile::BLOCK);
+                    let mut buf = vec![0u8; (end - start) as usize];
+                    let want = (st.size.min(end) - start) as usize;
+                    let got = sys::pread(fd.as_fd(), &mut buf[..want], start)?;
+                    let checked = if got < want {
+                        Err(memfile::Corrupt { block: (start + got as u64) / memfile::BLOCK })
+                    } else {
+                        b.sums.check(first, &buf)
+                    };
+                    if let Err(c) = checked {
+                        return Err(self.mem_err(ino, memfile::Error::Corrupt(c)));
+                    }
+                    out.clear();
+                    out.extend_from_slice(&buf[(offset - start) as usize..][..n]);
+                    return Ok(());
+                }
                 out.resize(n, 0);
                 let got = sys::pread(fd.as_fd(), out, offset)?;
                 out.truncate(got);
@@ -1716,6 +2017,7 @@ impl Filesystem for Pavo {
             if node.kind != Kind::File {
                 return Err(err(libc::EINVAL));
             }
+            st.used = self.clock.load(Ordering::Relaxed);
             let offset = if flags as i32 & libc::O_APPEND != 0 { st.size } else { offset };
             // As generic_write_checks: refuse at the size limit, cut short before it.
             let max = self.limits.max_file_size;
@@ -2084,6 +2386,7 @@ impl Pavo {
                 // never had): bring the content into RAM before logging it.
                 self.detach(&node, &mut st)?;
             }
+            self.pin_lower(&node, &mut st)?;
             (st.obj, Self::eph_in_place(&node, &st))
         };
         let rec = (class == Class::Persistent || in_place)
@@ -2377,7 +2680,8 @@ impl Pavo {
     /// Brings everything a node needs into memory, so that it no longer
     /// depends on its lower copy.
     fn detach(&self, node: &Node, st: &mut NodeState) -> Result<()> {
-        if node.kind == Kind::File {
+        // A staged copy (`stage`) is at no path, so it can stay.
+        if node.kind == Kind::File && !st.backing.as_ref().is_some_and(|b| b.staged.is_some()) {
             self.copy_up(node, st, u64::MAX)?;
         }
         if node.kind == Kind::Symlink && st.target.is_none() {
@@ -2643,11 +2947,36 @@ impl Pavo {
             // Another name of a file already in the lower filesystem.
             return self.spill_link(ino, path, written);
         }
-        let st = node.st.lock().unwrap();
+        let mut st = node.st.lock().unwrap();
         // SAFETY (all calls below): valid C strings and descriptors.
         match node.kind {
             Kind::Dir => {
                 sys::cvt(unsafe { libc::mkdirat(dfd, name.as_ptr(), 0o700) })?;
+            }
+            Kind::File if st.backing.as_ref().is_some_and(|b| b.staged.as_ref().is_some_and(|s| s.name.is_some())) => {
+                // Evicted to staging: checked, then moved into place.
+                let fd = self.lower_fd(&node, &mut st).map_err(errno_io)?;
+                let size = st.size;
+                let b = st.backing.as_mut().unwrap();
+                if let Err(c) = b.sums.verify(fd.as_fd(), size)? {
+                    log::error!("spill: {} has a corrupt block ({}); not written", String::from_utf8_lossy(path), c.block);
+                    self.counters.corrupt.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                }
+                let staged = b.staged.as_mut().unwrap();
+                let sdir = self.lower.open_path(lower::STAGING, libc::O_PATH | libc::O_DIRECTORY)?;
+                let sname = staged.name.as_ref().unwrap();
+                sys::cvt(unsafe {
+                    libc::renameat2(
+                        std::os::fd::AsRawFd::as_raw_fd(&sdir),
+                        sname.as_ptr(),
+                        dfd,
+                        name.as_ptr(),
+                        libc::RENAME_NOREPLACE,
+                    )
+                })?;
+                staged.name = None;
+                written.insert(ino, path.to_vec());
             }
             Kind::File => {
                 let fd = sys::cvt(unsafe {

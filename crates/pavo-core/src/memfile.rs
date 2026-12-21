@@ -14,10 +14,21 @@ use crate::sys;
 use std::collections::BTreeMap;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const BLOCK: u64 = 4096;
 const BLOCK_USIZE: usize = BLOCK as usize;
 const CHUNK_BLOCKS: u64 = 256;
+
+/// Data blocks held by every MemFile in the process: the RAM tier's size.
+static RESIDENT: AtomicU64 = AtomicU64::new(0);
+/// Source of `MemFile::version`s, unique in the process.
+static VERSIONS: AtomicU64 = AtomicU64::new(1);
+
+/// Bytes of file data in the RAM tier (holes and preallocation excluded).
+pub fn resident_bytes() -> u64 {
+    RESIDENT.load(Ordering::Relaxed) * BLOCK
+}
 
 pub fn crc(data: &[u8]) -> u32 {
     crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32Iscsi, data) as u32
@@ -45,6 +56,14 @@ impl From<io::Error> for Error {
 #[derive(Default)]
 struct Crcs {
     chunks: BTreeMap<u64, Box<[Option<u32>; CHUNK_BLOCKS as usize]>>,
+    /// Entries, counted in `RESIDENT` too.
+    n: u64,
+}
+
+impl Drop for Crcs {
+    fn drop(&mut self) {
+        RESIDENT.fetch_sub(self.n, Ordering::Relaxed);
+    }
 }
 
 impl Crcs {
@@ -56,10 +75,19 @@ impl Crcs {
         let key = block / CHUNK_BLOCKS;
         let idx = (block % CHUNK_BLOCKS) as usize;
         match v {
-            Some(c) => self.chunks.entry(key).or_insert_with(|| Box::new([None; CHUNK_BLOCKS as usize]))[idx] = Some(c),
+            Some(c) => {
+                let e = &mut self.chunks.entry(key).or_insert_with(|| Box::new([None; CHUNK_BLOCKS as usize]))[idx];
+                if e.replace(c).is_none() {
+                    self.n += 1;
+                    RESIDENT.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             None => {
                 if let Some(chunk) = self.chunks.get_mut(&key) {
-                    chunk[idx] = None;
+                    if chunk[idx].take().is_some() {
+                        self.n -= 1;
+                        RESIDENT.fetch_sub(1, Ordering::Relaxed);
+                    }
                     if chunk.iter().all(Option::is_none) {
                         self.chunks.remove(&key);
                     }
@@ -73,7 +101,9 @@ impl Crcs {
         let key = from / CHUNK_BLOCKS;
         let tail: Vec<u64> = self.chunks.range(key + 1..).map(|(k, _)| *k).collect();
         for k in tail {
-            self.chunks.remove(&k);
+            let gone = self.chunks.remove(&k).map_or(0, |c| c.iter().flatten().count() as u64);
+            self.n -= gone;
+            RESIDENT.fetch_sub(gone, Ordering::Relaxed);
         }
         for b in from..(key + 1) * CHUNK_BLOCKS {
             self.set(b, None);
@@ -84,6 +114,58 @@ impl Crcs {
         self.chunks.iter().flat_map(|(k, c)| {
             c.iter().enumerate().filter_map(move |(i, v)| v.map(|crc| (k * CHUNK_BLOCKS + i as u64, crc)))
         })
+    }
+}
+
+/// The CRCs of a file whose bytes left RAM (`MemFile::into_sums`): its copy
+/// elsewhere is checked against them as it is read back.
+pub struct Sums {
+    crcs: Crcs,
+    size: u64,
+}
+
+impl Sums {
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Checks a whole copy, `size` bytes long.
+    pub fn verify(&self, src: BorrowedFd, size: u64) -> io::Result<Result<(), Corrupt>> {
+        if size != self.size {
+            return Ok(Err(Corrupt { block: size.min(self.size) / BLOCK }));
+        }
+        let mut buf = vec![0u8; CHUNK_BLOCKS as usize * BLOCK_USIZE];
+        let mut off = 0u64;
+        while off < size {
+            let want = ((size - off) as usize).min(buf.len());
+            let n = sys::pread(src, &mut buf[..want], off)?;
+            if n < want {
+                return Ok(Err(Corrupt { block: (off + n as u64) / BLOCK }));
+            }
+            let chunk = &mut buf[..want.next_multiple_of(BLOCK_USIZE)];
+            chunk[want..].fill(0);
+            if let Err(c) = self.check(off / BLOCK, chunk) {
+                return Ok(Err(c));
+            }
+            off += want as u64;
+        }
+        Ok(Ok(()))
+    }
+
+    /// Checks whole blocks read back: `data` starts at block `first` and
+    /// holds whole blocks, the last one zero-filled past EOF.
+    pub fn check(&self, first: u64, data: &[u8]) -> Result<(), Corrupt> {
+        for (i, blk) in data.chunks(BLOCK_USIZE).enumerate() {
+            let block = first + i as u64;
+            let ok = match self.crcs.get(block) {
+                None => blk.iter().all(|&b| b == 0),
+                Some(c) => crc(blk) == c,
+            };
+            if !ok {
+                return Err(Corrupt { block });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -145,15 +227,33 @@ pub struct MemFile {
     /// no RAM (the lower filesystem's space is reserved instead); they count
     /// in `allocated`, so writing into them does not grow st_blocks.
     prealloc: Ranges,
+    /// Changes with every change of content or size, and differs between
+    /// MemFiles: equal versions mean the same unchanged bytes.
+    version: u64,
 }
 
 impl MemFile {
     pub fn new() -> io::Result<MemFile> {
-        Ok(MemFile { fd: None, size: 0, crcs: Crcs::default(), prealloc: Ranges::default() })
+        Ok(MemFile {
+            fd: None,
+            size: 0,
+            crcs: Crcs::default(),
+            prealloc: Ranges::default(),
+            version: VERSIONS.fetch_add(1, Ordering::Relaxed),
+        })
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    fn changed(&mut self) {
+        self.version = VERSIONS.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Records [off, off+len) as allocated (fallocate without punching).
     pub fn preallocate(&mut self, off: u64, len: u64) {
+        self.changed();
         self.prealloc.insert(off / BLOCK, off.saturating_add(len).div_ceil(BLOCK));
     }
 
@@ -169,6 +269,15 @@ impl MemFile {
     /// Copies the first `size` bytes of `src` in, checksumming as it goes.
     /// Blocks of zeros stay holes.
     pub fn copy_from(src: BorrowedFd, size: u64) -> io::Result<MemFile> {
+        match Self::copy_checked(src, size, None) {
+            Ok(m) => Ok(m),
+            Err(Error::Io(e)) => Err(e),
+            Err(Error::Corrupt(_)) => unreachable!("nothing to check against"),
+        }
+    }
+
+    /// As `copy_from`, checking each block against `sums` if given.
+    pub fn copy_checked(src: BorrowedFd, size: u64, sums: Option<&Sums>) -> Result<MemFile, Error> {
         let mut m = MemFile::new()?;
         m.size = size;
         let mut buf = vec![0u8; 256 * BLOCK_USIZE];
@@ -182,6 +291,9 @@ impl MemFile {
             }
             let chunk = &mut buf[..want.next_multiple_of(BLOCK_USIZE)];
             chunk[want..].fill(0);
+            if let Some(s) = sums {
+                s.check(off / BLOCK, chunk).map_err(Error::Corrupt)?;
+            }
             for (i, blk) in chunk.chunks(BLOCK_USIZE).enumerate() {
                 let block = off / BLOCK + i as u64;
                 if blk.iter().all(|&b| b == 0) {
@@ -202,6 +314,11 @@ impl MemFile {
 
     pub fn fd(&self) -> Option<BorrowedFd<'_>> {
         self.fd.as_ref().map(|f| f.as_fd())
+    }
+
+    /// Bytes of data held (what evicting the file would free).
+    pub fn resident(&self) -> u64 {
+        self.crcs.n * BLOCK
     }
 
     /// Allocated bytes, for st_blocks.
@@ -278,6 +395,7 @@ impl MemFile {
     /// Writes `data` at `off`, growing the file as needed. A partial block is
     /// verified before new bytes are merged into it.
     pub fn write(&mut self, off: u64, data: &[u8]) -> Result<(), Error> {
+        self.changed();
         if data.is_empty() {
             return Ok(());
         }
@@ -312,6 +430,7 @@ impl MemFile {
     /// Sets the size. Shrinking zeroes the tail of the new last block and
     /// frees everything beyond it.
     pub fn truncate(&mut self, size: u64) -> Result<(), Error> {
+        self.changed();
         if size < self.size {
             let last = size / BLOCK;
             if size % BLOCK != 0 {
@@ -338,6 +457,7 @@ impl MemFile {
     /// Zeroes [off, off+len) within the file, punching whole blocks out
     /// (preallocated ones too).
     pub fn zero_range(&mut self, off: u64, len: u64) -> Result<(), Error> {
+        self.changed();
         self.prealloc.remove(off.div_ceil(BLOCK), off.saturating_add(len) / BLOCK);
         let end = off.saturating_add(len).min(self.size);
         let mut pos = off;
@@ -393,21 +513,73 @@ impl MemFile {
 
     /// Replaces a block's bytes (and CRC) with known-good ones.
     pub fn put_block(&mut self, block: u64, data: &[u8; BLOCK_USIZE]) -> io::Result<()> {
+        self.changed();
         self.write_block(block, data)
     }
 
     /// Replaces a block's CRC, when the bytes are known good and the CRC was
     /// the corrupt part.
     pub fn set_block_crc(&mut self, block: u64, data: &[u8; BLOCK_USIZE]) {
+        self.changed();
         self.crcs.set(block, Some(crc(data)));
     }
 
     /// Test hook: changes a block's stored CRC, behind the data's back.
     #[doc(hidden)]
     pub fn corrupt_crc(&mut self, block: u64) {
+        self.changed();
         if let Some(c) = self.crcs.get(block) {
             self.crcs.set(block, Some(c ^ 1));
         }
+    }
+
+    /// Whether `src` (`size` bytes long) holds exactly this file's bytes:
+    /// every block's CRC matches, and every hole is zeros there.
+    pub fn same_as(&self, src: BorrowedFd, size: u64) -> io::Result<bool> {
+        if size != self.size {
+            return Ok(false);
+        }
+        let mut buf = vec![0u8; CHUNK_BLOCKS as usize * BLOCK_USIZE];
+        let mut off = 0u64;
+        while off < size {
+            let want = ((size - off) as usize).min(buf.len());
+            let n = sys::pread(src, &mut buf[..want], off)?;
+            if n < want {
+                return Ok(false);
+            }
+            let chunk = &mut buf[..want.next_multiple_of(BLOCK_USIZE)];
+            chunk[want..].fill(0);
+            for (i, blk) in chunk.chunks(BLOCK_USIZE).enumerate() {
+                let want_crc = self.crcs.get(off / BLOCK + i as u64);
+                let zeros = blk.iter().all(|&b| b == 0);
+                if (zeros && want_crc.is_some()) || (!zeros && want_crc != Some(crc(blk))) {
+                    return Ok(false);
+                }
+            }
+            off += want as u64;
+        }
+        Ok(true)
+    }
+
+    /// Gives up the bytes, keeping only the CRCs (they no longer count as
+    /// resident).
+    pub fn into_sums(mut self) -> Sums {
+        let mut crcs = std::mem::take(&mut self.crcs);
+        RESIDENT.fetch_sub(crcs.n, Ordering::Relaxed);
+        crcs.n = 0;
+        Sums { crcs, size: self.size }
+    }
+
+    /// Writes the file into `dst` (holes stay holes), verifying each block.
+    pub fn write_to(&self, dst: BorrowedFd) -> Result<(), Error> {
+        let mut blk = [0u8; BLOCK_USIZE];
+        for (block, _) in self.crcs.iter() {
+            self.read_block(block, &mut blk)?;
+            let len = ((self.size - block * BLOCK) as usize).min(BLOCK_USIZE);
+            sys::pwrite_all(dst, &blk[..len], block * BLOCK)?;
+        }
+        sys::ftruncate(dst, self.size)?;
+        Ok(())
     }
 
     /// Verifies every block. Returns the corrupt ones.
@@ -450,6 +622,7 @@ impl MemFile {
             }
         }
         assert!(self.crcs.iter().all(|(b, _)| b < blocks), "crc beyond EOF");
+        assert_eq!(self.crcs.iter().count() as u64, self.crcs.n, "entry count");
     }
 }
 
@@ -553,6 +726,52 @@ mod tests {
         out.clear();
         m.read(0, 4096, &mut out).unwrap();
         assert_eq!(out, vec![7u8; 4096]);
+    }
+
+    #[test]
+    fn same_as_and_write_to() {
+        let mut m = MemFile::new().unwrap();
+        m.write(5000, &[3u8; 9000]).unwrap();
+        m.truncate(20000).unwrap();
+        let dst = sys::memfd("t").unwrap();
+        m.write_to(dst.as_fd()).unwrap();
+        assert!(m.same_as(dst.as_fd(), 20000).unwrap());
+        assert!(!m.same_as(dst.as_fd(), 20001).unwrap(), "size differs");
+        // A hole that is not zeros there, and a changed data byte.
+        sys::pwrite_all(dst.as_fd(), b"x", 100).unwrap();
+        assert!(!m.same_as(dst.as_fd(), 20000).unwrap());
+        sys::pwrite_all(dst.as_fd(), b"\0", 100).unwrap();
+        sys::pwrite_all(dst.as_fd(), b"x", 6000).unwrap();
+        assert!(!m.same_as(dst.as_fd(), 20000).unwrap());
+        // Short source.
+        sys::ftruncate(dst.as_fd(), 10000).unwrap();
+        assert!(!m.same_as(dst.as_fd(), 20000).unwrap());
+    }
+
+    #[test]
+    fn sums_check_what_is_read_back() {
+        let mut m = MemFile::new().unwrap();
+        m.write(5000, &[3u8; 9000]).unwrap();
+        let dst = sys::memfd("t").unwrap();
+        m.write_to(dst.as_fd()).unwrap();
+        let sums = m.into_sums();
+        assert_eq!(sums.size(), 14000);
+        assert_eq!(sums.verify(dst.as_fd(), 14000).unwrap(), Ok(()));
+        assert!(sums.verify(dst.as_fd(), 14001).unwrap().is_err());
+        let back = MemFile::copy_checked(dst.as_fd(), 14000, Some(&sums)).unwrap();
+        back.check_invariants();
+        let mut out = Vec::new();
+        back.read(0, 14000, &mut out).unwrap();
+        assert_eq!(&out[5000..], &[3u8; 9000][..]);
+        // A flipped byte in the copy, in a data block and in a hole.
+        for at in [6000u64, 10] {
+            let mut b = [0u8; 1];
+            sys::pread(dst.as_fd(), &mut b, at).unwrap();
+            sys::pwrite_all(dst.as_fd(), &[b[0] ^ 4], at).unwrap();
+            let r = MemFile::copy_checked(dst.as_fd(), 14000, Some(&sums));
+            assert!(matches!(r, Err(Error::Corrupt(Corrupt { block })) if block == at / BLOCK));
+            sys::pwrite_all(dst.as_fd(), &b, at).unwrap();
+        }
     }
 
     #[test]

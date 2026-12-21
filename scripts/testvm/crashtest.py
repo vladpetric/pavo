@@ -46,6 +46,13 @@ AT_FDCWD = -100
 LOWER = "/mnt/lower"
 MNT = "/mnt/pavo"
 LOG_DEV = "/dev/disk/by-id/virtio-pavolog"
+# Extra mount options for the daemon (PAVO_OPTS=ram=1 evicts all the time).
+OPTS = ["-o", os.environ["PAVO_OPTS"]] if os.environ.get("PAVO_OPTS") else []
+# PAVO_CT_EVICT=P: after each op, with probability P, evict everything that
+# can be (a debug hook, so the daemon runs with them on).
+EVICT = float(os.environ.get("PAVO_CT_EVICT", "0"))
+if EVICT:
+    OPTS = ["--debug-hooks", *OPTS]
 # The test tree, one level below an empty directory: symlink targets in the
 # workload escape at most one level, and must find the same nothing there.
 SUB = "ct/w"
@@ -367,7 +374,7 @@ def wait_no_pavo():
 
 def mount_pavo():
     with open("/var/log/pavo-crashtest.log", "ab") as logf:
-        subprocess.Popen(["pavo", "mount", "--lower", LOWER, "--log", LOG_DEV, MNT],
+        subprocess.Popen(["pavo", "mount", "--lower", LOWER, "--log", LOG_DEV, *OPTS, MNT],
                          stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, start_new_session=True)
     for _ in range(400):
         with open("/proc/mounts") as f:
@@ -480,6 +487,8 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
             history.append(m)
             kept.append(kp)
             oplog.append((len(history) - 1, op[:4], rm))
+            if EVICT and rng.random() < EVICT:
+                os.setxattr(MNT, "trusted.pavo.debug.evict", b"")
             if op[0] in ("fsync", "syncfs") and rm == "ok":
                 durable = len(history) - 1
             if mode == "sync" and i == kill_at - 1:

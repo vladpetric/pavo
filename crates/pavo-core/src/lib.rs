@@ -9,6 +9,7 @@ pub mod limits;
 pub mod log;
 pub mod lower;
 pub mod memfile;
+pub mod pressure;
 pub mod record;
 pub mod recovery;
 pub mod sys;

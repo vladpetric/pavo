@@ -28,6 +28,10 @@
 //! (operations toggle a name in it) and `.gitignore` lines may also negate
 //! (`!/a`), overriding it, as git does.
 //!
+//! With `EXHAUST_EVICT=1`, every operation is followed by an eviction of
+//! everything (DESIGN.md §6.4). Writeback does not run here, so that stages
+//! the ignored files; after the clean unmount staging must be empty.
+//!
 //! Runs as root (trusted xattrs) on a filesystem with O_DIRECT, e.g. ext4.
 //! Usage: pavo-exhaust DIR MAXLEN [WORKER NWORKERS]
 
@@ -88,6 +92,10 @@ enum Op {
     /// Replaces the empty directory with a symlink, or the symlink with an
     /// empty directory (directories only).
     DirLink,
+}
+
+fn evicting() -> bool {
+    std::env::var("EXHAUST_EVICT").is_ok_and(|v| v == "1")
 }
 
 fn two_sources() -> bool {
@@ -498,6 +506,9 @@ fn check(work: &Path, case: &Case) -> Result<(), String> {
         let mut m = models.last().unwrap().clone();
         assert!(m.step(op));
         run(&fs, op, &m).map_err(|e| format!("op {k} {op:?}: {e}"))?;
+        if evicting() {
+            fs.evict(u64::MAX, 0, std::time::Duration::ZERO);
+        }
         models.push(m);
         heads.push(lg.head());
     }
@@ -546,6 +557,11 @@ fn check(work: &Path, case: &Case) -> Result<(), String> {
     lg.shutdown();
     fs.spill().map_err(|e| format!("spill: {e}"))?;
     compare(&lower_dir, models.last().unwrap(), true).map_err(|e| format!("clean unmount: {e}"))?;
+    drop(fs);
+    let left: Vec<_> = fs::read_dir(lower_dir.join(".pavo/staging")).unwrap().flatten().map(|e| e.file_name()).collect();
+    if !left.is_empty() {
+        return Err(format!("clean unmount: left in staging: {left:?}"));
+    }
     Ok(())
 }
 

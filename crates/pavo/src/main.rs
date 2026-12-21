@@ -5,6 +5,7 @@ use pavo_core::fs::Pavo;
 use pavo_core::integrity::Integrity;
 use pavo_core::log::{self as plog, Log};
 use pavo_core::lower::Lower;
+use pavo_core::pressure;
 use pavo_core::recovery;
 use pavo_core::writeback::Writeback;
 use pavo_fuse::{MountOptions, Session};
@@ -53,7 +54,10 @@ enum Cmd {
         #[arg(long)]
         debug_hooks: bool,
         /// Mount options: dev, nodev, suid, nosuid (default nodev,nosuid);
-        /// integrity=persist|serve|full (default: serve with ECC, else full).
+        /// integrity=persist|serve|full (default: serve with ECC, else full);
+        /// ram=SIZE, the RAM tier's budget (default: half the memory);
+        /// evict_idle=SECONDS, how long a file must be unused before it is
+        /// evicted for the budget (default 2; 0 with ram=1 tests eviction).
         /// Others are ignored, so fstab-style lists pass through.
         #[arg(short = 'o', long = "options", default_value = "")]
         options: String,
@@ -187,6 +191,8 @@ fn run(cli: Cli) -> Result<(), String> {
             unmount_on_signal(mountpoint.clone());
             let mut opts = MountOptions { fsname, ..MountOptions::default() };
             let mut integrity = None;
+            let mut ram = None;
+            let mut evict_idle = None;
             for o in options.split(',') {
                 match o {
                     "dev" => opts.dev = true,
@@ -196,6 +202,10 @@ fn run(cli: Cli) -> Result<(), String> {
                     _ => {
                         if let Some(v) = o.strip_prefix("integrity=") {
                             integrity = Some(v.parse::<Integrity>()?);
+                        } else if let Some(v) = o.strip_prefix("ram=") {
+                            ram = Some(parse_size(v)?);
+                        } else if let Some(v) = o.strip_prefix("evict_idle=") {
+                            evict_idle = Some(v.parse::<u32>().map_err(|e| format!("evict_idle={v}: {e}"))?);
                         }
                     }
                 }
@@ -210,6 +220,29 @@ fn run(cli: Cli) -> Result<(), String> {
             let integrity = integrity.unwrap_or(pavo_core::integrity::default_level(ecc));
             log::info!("integrity level {integrity} (ECC {})", if ecc { "present" } else { "absent" });
             fs.set_integrity(integrity);
+            let budget = ram.unwrap_or_else(|| pressure::default_budget(pressure::MemInfo::read()));
+            log::info!("RAM tier budget {} MiB", budget >> 20);
+            let stop_evict = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let evictor = {
+                let f = fs.clone();
+                let stop = stop_evict.clone();
+                std::thread::Builder::new()
+                    .name("evict".into())
+                    .spawn(move || {
+                        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            std::thread::sleep(std::time::Duration::from_secs(1));
+                            f.tick();
+                            let resident = pavo_core::memfile::resident_bytes();
+                            let (want, idle) = pressure::target(resident, budget, pressure::MemInfo::read());
+                            let idle = evict_idle.map_or(idle, |i: u32| i.min(idle));
+                            if want > 0 {
+                                let freed = f.evict(want, idle, std::time::Duration::from_secs(10));
+                                log::debug!("evict: {resident} resident, wanted {want}, freed {freed}");
+                            }
+                        }
+                    })
+                    .map_err(|e| format!("evict thread: {e}"))?
+            };
             let session = Session::mount(&mountpoint, &opts)
                 .map_err(|e| format!("mount {}: {e}", mountpoint.display()))?;
             fs.set_channel(session.channel());
@@ -225,6 +258,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 parent.trim()
             );
             let served = session.run(fs.clone(), threads);
+            // Nothing is evicted while writeback drains and the spill runs.
+            stop_evict.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = evictor.join();
             if let Some(wb) = wb {
                 wb.finish();
                 // Writeback has drained; now the ignored files go down too.

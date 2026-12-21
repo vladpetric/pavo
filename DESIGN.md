@@ -87,7 +87,7 @@ while it is mounted.
 | Class | Members | RAM | Log | Lower filesystem |
 |---|---|---|---|---|
 | Persistent | Tracked files, untracked files that are not ignored, and everything under `.git/` | Dirty data stays pinned until written back | Every change | Asynchronous writeback |
-| Ephemeral | Ignored files that are not in the index | memfd, with reads and writes by passthrough | Never, except a metadata-only "dirtied" marker (§7) | Spilled under memory pressure and at clean unmount, not journaled |
+| Ephemeral | Ignored files that are not in the index | memfd, with reads and writes by passthrough | Never, except a metadata-only "dirtied" marker (§7) | Spilled at clean unmount, not journaled; under memory pressure, staged in `.pavo/staging` (§6.4) |
 | Clean | Files no one has modified | No daemon copy, unless in the warm set | Nothing | Authoritative; reads by passthrough to the lower file |
 
 - **Clean data is cached once.** It lives only in the lower filesystem's page
@@ -188,6 +188,46 @@ writer filling exactly the reported space succeeds. (xfstests found the
 need: a 117 GB fallocate the RAM tier accepted could never be applied.)
 Fallocated blocks cost no RAM: the RAM tier records them as ranges that
 count in `st_blocks` until written.
+
+### 6.4 Eviction
+
+The RAM tier has a budget, `-o ram=SIZE` (default: half the memory). Once a
+second an evictor compares the bytes held with it, and with the host's
+`MemAvailable`. Over the budget, it evicts down to 90% of it. If the host
+falls below 5% available, it evicts until 10% is available, whatever the
+budget. It takes the files least recently read or written first, if they are
+idle for at least 2 s (`-o evict_idle=`); below 2.5% available, any file.
+Open files, ignore files and the index stay in RAM. Eviction frees a file's
+data blocks but keeps its CRCs (0.1% of the data) and its metadata.
+
+- **Ignored files** are copied to `.pavo/staging`. Nothing else touches
+  that directory, and recovery empties it, so after a crash ignored files
+  still revert to the last spill (§7). The spill renames a staged file into
+  place, so the copy is not made twice.
+- **Persistent files** are dropped from RAM; reads then go to the lower
+  copy. For that copy to be the file's current content:
+  1. Under the node's lock (every change is logged before that lock is
+     released): note the content's version, a count of records logged
+     for its object (bumped after each append), and the log head.
+  2. Wait until writeback has applied everything before that head.
+  3. Check the lower object at the file's path. Its `trusted.pavo.id`
+     must be the file's, or for an unstamped object, its file handle must
+     be the one the node was loaded from. Every block must match the CRCs.
+  4. Commit holding the rule lock and the namespace lock, so no operation
+     is half done. Nothing may have been logged for the object since step
+     1, and the content's version must be unchanged.
+  Files with several names, or with lower names not loaded yet, are not
+  evicted; they would need more than one path checked.
+- **Reads back** of an evicted file are checked against the kept CRCs, so
+  `serve` and `full` still verify every byte `pavod` serves (§10.2). A
+  mismatch returns EIO and counts as corruption. A write, a truncate or a
+  move that needs the content copies it back into RAM, again checked. A
+  staged copy is at no path, so moves do not need to copy it back.
+- **An open file losing its last name** keeps a descriptor to its lower
+  content before the removal is logged, since writeback then deletes the
+  lower object. This held for unchanged files before eviction existed. The
+  eviction test found it: a file that was open, never read, then unlinked
+  returned EIO.
 
 ## 7. Classifier
 
@@ -407,7 +447,8 @@ The guarantees:
   neighbouring bytes.
 - **Checked:**
   - on every read that `pavod` serves;
-  - before writeback, and before an ephemeral block is spilled;
+  - before writeback, and before an ephemeral block is spilled or staged;
+  - when an evicted file is read back or copied back into RAM (§6.4);
   - continuously by the scrubber.
 - **Scrubber.** A background thread walks every resident block under a rate
   limit, 1 GiB/s by default. At the speeds in §10.5 that is about 3% of one

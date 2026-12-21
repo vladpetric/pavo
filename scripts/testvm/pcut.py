@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import crashtest as ct  # noqa: E402
 
 WORK = "/var/lib/pavo-pcut"
+OPTS = ct.OPTS
 SIZE = 4 << 30
 LOG_SECTORS = (256 << 20) // 512
 MAGIC = 0x6A736677736872
@@ -215,7 +216,7 @@ def run(seed, n_ops, n_cuts, debug_cut=None):
     sh("dmsetup", "message", "pclw", "0", "mark", "start")
     sh("mount", lowerdev, lower)
     with open("/var/log/pavo-pcut.log", "ab") as logf:
-        subprocess.Popen(["pavo", "mount", "--lower", lower, "--log", logdev, mnt],
+        subprocess.Popen(["pavo", "mount", "--lower", lower, "--log", logdev, *OPTS, mnt],
                          stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, start_new_session=True)
     for _ in range(400):
         if os.path.ismount(mnt):
