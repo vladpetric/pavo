@@ -243,6 +243,8 @@ def run(seed, n_ops, n_cuts, debug_cut=None):
         if rm != rr:
             print(f"FAIL: op {i} {op}: mount {rm}, reference {rr}")
             return 1
+        if ct.EVICT and rng.random() < ct.EVICT:
+            os.setxattr(mnt, "trusted.pavo.debug.evict", b"")
         history.append(keep())
         durable_after.append(len(history) - 1 if op[0] in ("fsync", "syncfs") and rm == "ok" else durable_after[-1])
         sh("dmsetup", "message", "pclw", "0", "mark", f"op{i + 1}")

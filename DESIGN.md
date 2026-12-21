@@ -640,6 +640,21 @@ found real bugs; their messages in the git log name them.
   scrubber repairs a flip by itself; a partial write into a corrupt block
   repairs it first; after a clean unmount the lower copies are exact. (Not
   yet: flips in in-memory metadata.)
+- **Eviction** (§6.4). `tests/eviction.rs` (root): evicted files read back,
+  change, truncate and extend; a byte changed in a lower or staged copy is
+  caught on read and on copy back; nothing is evicted while writeback lags;
+  the spill moves staged files into place through renames and links; an
+  open file keeps its content after losing its last name. Every harness
+  also runs with eviction forced: `-o ram=1,evict_idle=0` evicts each idle
+  file every second, and `PAVO_CT_EVICT=P` (crashtest, pcut) evicts
+  everything after an operation with probability P. pavo-exhaust's
+  `EXHAUST_EVICT=1` evicts after every operation and checks that staging is
+  empty after the clean unmount; a build that staged no data fails it at
+  once. The memfile fuzzer evicts, damages the copy and reads it back.
+  Results with eviction forced: pjdfstest 8798/8798 (all files persistent,
+  and all ignored); xfstests quick 642/652 (the expected failures above);
+  crash test 300 rounds; power cuts 25 runs, 1399 cut points; exhaustive
+  length 2 (40k flat, 114k directory cases); fuzzer 20 min.
 - **Benchmarks (to do).** Against native ext4 and ZFS, tmpfs and overlayfs,
   with a control arm: `git status` and `git checkout` on Linux-sized and
   Chromium-sized repos, a large C build, a cargo build.

@@ -18,8 +18,10 @@ if [[ ,$opts, == *,remount,* ]]; then
     exec /usr/bin/mount -i -t fuse.pavo -o "$opts" "$name" "$mnt"
 fi
 base=${PAVO_XFS_BASE:-/mnt/xfsbase}
-# PAVO_BIN: the daemon to run (a build next to the installed one).
+# PAVO_BIN: the daemon to run (a build next to the installed one);
+# PAVO_EXTRA_OPTS: options added to every mount (ram=1,evict_idle=0, say).
 bin=${PAVO_BIN:-/usr/local/bin/pavo}
+opts=$opts${PAVO_EXTRA_OPTS:+,$PAVO_EXTRA_OPTS}
 lower=$base/$name
 log=$base/$name.log
 mkdir -p "$lower"
