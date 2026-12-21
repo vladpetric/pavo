@@ -108,8 +108,9 @@ def build_image(base, lw_path, entries, start, cut, rng, subset):
     return img
 
 
-def check_point(img, op_done, durable, history, ops, debug=False):
-    """history holds kept manifests (paths git does not ignore)."""
+def check_point(img, op_done, durable, history, ops, debug=False, fulls=None):
+    """history holds kept manifests (paths git does not ignore); fulls the
+    full ones, for link groups."""
     dev = losetup(img)
     logdev, lowerdev = linear_pair(dev, "pcr")
     mnt = "/mnt/pc-lower"
@@ -125,7 +126,8 @@ def check_point(img, op_done, durable, history, ops, debug=False):
             return f"recover failed: {r.stderr.strip()}"
         got = ct.kept_manifest(mnt, ct.SUB, ct.manifest(os.path.join(mnt, ct.SUB)))
         ok = [k for k in range(durable, min(op_done + 1, len(history) - 1) + 1) if history[k] == got]
-        if not ok and op_done < len(ops) and ct.partial_write_ok(got, history[op_done], history[op_done + 1], ops[op_done]):
+        full = fulls[op_done] + "\n" + fulls[op_done + 1] if fulls else ""
+        if not ok and op_done < len(ops) and ct.partial_write_ok(got, history[op_done], history[op_done + 1], ops[op_done], full):
             ok = [op_done]
         if not ok:
             with open("/var/tmp/pcut-got.txt", "w") as f:
@@ -196,7 +198,13 @@ def run(seed, n_ops, n_cuts, debug_cut=None):
     # Kept manifests: after a power cut only what git does not ignore counts.
     # The ref repo's subdirectory differs from the lower's (REFSUB vs SUB),
     # but manifests are relative to it, so they compare.
-    keep = lambda: ct.kept_manifest(ref, REFSUB, ct.manifest(os.path.join(ref, REFSUB)))
+    fulls = []
+
+    def keep():
+        m = ct.manifest(os.path.join(ref, REFSUB))
+        fulls.append(m)
+        return ct.kept_manifest(ref, REFSUB, m)
+
     history = [keep()]
     durable_after = [0]  # durable_after[i]: last fsync index once op i is done
     wl = ct.Workload(rng)
@@ -260,7 +268,7 @@ def run(seed, n_ops, n_cuts, debug_cut=None):
         durable = durable_after[op_done]
         for subset in (False, True):
             img = build_image(start_img, lw, entries, start, cut, random.Random(seed * 7919 + cut), subset)
-            err = check_point(img, op_done, durable, history, ops, debug_cut is not None and not subset)
+            err = check_point(img, op_done, durable, history, ops, debug_cut is not None and not subset, fulls)
             if err:
                 print(f"FAIL (seed {seed}) cut {cut} (ops done {op_done}, durable {durable}, subset {subset}): {err}")
                 # Keep the pre-recovery image and the workload for analysis.

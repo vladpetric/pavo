@@ -144,7 +144,7 @@ def _size(line):
     return int(parts[4]) if len(parts) > 5 and int(parts[1], 8) & 0o170000 == 0o100000 else None
 
 
-def partial_write_ok(got, before, after, op):
+def partial_write_ok(got, before, after, op, full=""):
     """Whether `got` is `before` with the write `op` partly applied: the
     kernel may split one write(2) into several FUSE writes, and neither POSIX
     nor ext4 makes a write atomic across a crash. Every other path must match
@@ -168,8 +168,10 @@ def partial_write_ok(got, before, after, op):
         target = os.path.normpath(os.path.join(os.path.dirname(target), dest)) if not dest.startswith("/") else dest
     if target.startswith("..") or target.startswith("/"):
         return False
+    # Link groups: kept manifests drop a group with one kept name, so the full
+    # manifests (`full`) say which names are one file.
     group = {target}
-    for l in before.splitlines() + after.splitlines():
+    for l in before.splitlines() + after.splitlines() + full.splitlines():
         if l.startswith("LINKS ") and target in l.split()[1:]:
             group.update(l.split()[1:])
     def rest(m):
@@ -177,6 +179,11 @@ def partial_write_ok(got, before, after, op):
             l.startswith("LINKS ") and group & set(l.split()[1:]))]
     if rest(got) != rest(before):
         return False
+    # The target may be ignored (absent from kept manifests): any kept name of
+    # its link group shows the same file.
+    shown = [n for n in sorted(group) if any(l.split(" ", 1)[0] == n for l in after.splitlines())]
+    if shown:
+        target = shown[0]
     line = lambda m: next((l for l in m.splitlines() if l.split(" ", 1)[0] == target), None)
     g, b, a = line(got), line(before), line(after)
     if g is None or a is None or _size(g) is None:
@@ -512,7 +519,8 @@ def one_round(rng, round_no, n_ops, cycles, verbose):
         got_full = digest(os.path.join(LOWER, SUB))
         got = kept_manifest(LOWER, SUB, got_full)
         matches = [i for i in range(start, len(history)) if kept[i] == got]
-        if not matches and inflight is not None and partial_write_ok(got, kept[-2], kept[-1], inflight):
+        if not matches and inflight is not None and partial_write_ok(got, kept[-2], kept[-1], inflight,
+                                                                     history[-2] + "\n" + history[-1]):
             matches = [len(history) - 1]
         if not matches:
             # Keep the evidence: the closest expected state and the ops.
