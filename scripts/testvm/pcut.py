@@ -38,6 +38,50 @@ FLUSH, FUA, DISCARD, MARK = 1, 2, 4, 8
 UNIT = 4096
 REFSUB = "pcut-ref/w"  # apart from the crash test's reference; see ct.SUB
 
+# Fixed workloads (--scenario), cut at every flush point.
+SCENARIOS = {
+    # On ZFS an fsync commits every namespace change in the intent log, but
+    # an xattr only with its own object: before a dirty file moves, writeback
+    # fdatasyncs it, which commits the earlier renames and unlinks, not the
+    # applied marker or a mark on another object, unless those are ordered
+    # with them (DESIGN.md §8, rules 1 and 4). A cut before the next txg
+    # sync then replayed the first file's create and write by its old name
+    # (the rename's source came back), and a hard link's older write over
+    # the newer one made through the name it then lost.
+    "rename-sync": [
+        # A hard link's marks, first, before writeback's first checkpoint
+        # syncs a txg (500 ms). A write is logged by the file's first name,
+        # so a mark matters once that name goes: the write through a/f1 is
+        # logged as a/f1 and the one through b/f2, after a/f1 is gone, as
+        # b/f2; a/f1 then comes back as a link and b/f2 goes. Without the
+        # marks, the first write replays by a/f1 over the second, which
+        # cannot replay (b/f2 is gone).
+        ("write", "a/f1", 0, 5000, 2),
+        ("unlink", "a/f1"),
+        ("write", "b/f2", 0, 5000, 3),
+        ("link", "b/f2", "a/f1"),
+        ("unlink", "b/f2"),
+        # The marks above turn out to be ordered anyway: before each one,
+        # writeback fdatasyncs the same file, which commits its earlier
+        # xattrs. An exchange is not: it stamps both pre-PAVO files, the
+        # clean one (b/y) gets no fdatasync, ZFS does not commit either with
+        # the exchange, and an unstamped file matches any pre-PAVO object's
+        # records, so f0's write would replay onto the file now at f0.
+        ("write", "f0", 0, 3000, 6),
+        ("rename2", "f0", "b/y", ct.RENAME_EXCHANGE),
+        # A rename whose fdatasync commits the unlink, then one whose
+        # fdatasync commits that rename.
+        ("create", "a/p", 0o644),
+        ("write", "a/p", 0, 20000, 1),
+        ("rename", "a/p", "a/c/p2"),
+        ("create", "b/q", 0o644),
+        ("write", "b/q", 0, 20000, 4),
+        ("rename", "b/q", "b/q2"),
+        ("write", "f0", 0, 3000, 5),
+        ("rename", "f0", "b/f0"),
+    ],
+}
+
 
 def sh(*a, check=True):
     return subprocess.run(a, check=check, capture_output=True, text=True)
@@ -200,7 +244,7 @@ def clear_leftovers():
             sh("losetup", "-d", line.split(":", 1)[0], check=False)
 
 
-def run(seed, n_ops, n_cuts, debug_cut=None):
+def run(seed, n_ops, n_cuts, debug_cut=None, scenario=None):
     rng = random.Random(seed)
     clear_leftovers()
     shutil.rmtree(WORK, ignore_errors=True)
@@ -269,8 +313,9 @@ def run(seed, n_ops, n_cuts, debug_cut=None):
     durable_after = [0]  # durable_after[i]: last fsync index once op i is done
     wl = ct.Workload(rng)
     ops = []
-    for i in range(n_ops):
-        op = wl.op()
+    script = SCENARIOS[scenario] if scenario else None
+    for i in range(len(script) if script else n_ops):
+        op = script[i] if script else wl.op()
         ops.append(op)
         rm, rr = ct.run_both(os.path.join(mnt, ct.SUB), os.path.join(ref, REFSUB), op)
         if rm != rr:
@@ -318,6 +363,8 @@ def run(seed, n_ops, n_cuts, debug_cut=None):
     flush_points = [i + 1 for i, e in enumerate(entries) if i >= start and e[0] & (FLUSH | FUA)]
     cuts = sorted(set(rng.sample(flush_points, min(len(flush_points), n_cuts // 2)) +
                       [rng.randrange(start, len(entries) + 1) for _ in range(n_cuts // 2)]))
+    if scenario:
+        cuts = flush_points
     if debug_cut is not None:
         cuts = [debug_cut]
         for i in range(start, min(debug_cut + 3, len(entries))):
@@ -351,10 +398,11 @@ def main():
     ap.add_argument("--cuts", type=int, default=60)
     ap.add_argument("--runs", type=int, default=1)
     ap.add_argument("--debug-cut", type=int, default=None)
+    ap.add_argument("--scenario", choices=sorted(SCENARIOS), default=None)
     a = ap.parse_args()
     seed0 = a.seed if a.seed is not None else random.randrange(1 << 30)
     for r in range(a.runs):
-        if run(seed0 + r, a.ops, a.cuts, a.debug_cut):
+        if run(seed0 + r, a.ops, a.cuts, a.debug_cut, a.scenario):
             return 1
     return 0
 

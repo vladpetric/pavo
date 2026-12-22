@@ -353,13 +353,19 @@ change was made, so applied in order each one finds the right object.
   over another object needs the target to be that object).
 - **Exact replay: four rules** (each shown necessary by the crash harnesses or
   the model checker, see §13):
-  1. *Applied marker.* After each namespace record, writeback stores its
-     LSN + 1 as `trusted.pavo.applied` on `.pavo`. PAVO assumes the lower
-     filesystem makes metadata changes durable in order (ext4, XFS, btrfs and
-     ZFS do). After a crash the lower namespace is then exactly at the marker,
-     or one namespace record past it, and recovery skips namespace records
-     below the marker. Without this, recovery re-created a file that
-     writeback had already applied and renamed away.
+  1. *Applied marker.* After each namespace record, writeback renames the
+     empty file `.pavo/applied.<LSN>` to that record's LSN + 1. PAVO assumes
+     the lower filesystem makes namespace changes durable in order (ext4,
+     XFS and ZFS do: ZFS's intent log commits every one of them, in order,
+     at any fsync on the dataset). After a crash the lower namespace is then
+     exactly at the marker, or one namespace record past it, and recovery
+     skips namespace records below the marker. Without this, recovery
+     re-created a file that writeback had already applied and renamed away.
+     The marker was first the xattr `trusted.pavo.applied` on `.pavo`
+     (still read; the larger wins): ZFS commits an xattr only with its own
+     object, when that object is renamed, or at the next txg, so the
+     power-cut test on ZFS found the namespace well past an xattr marker
+     (§13, Lower filesystems).
   2. *Data is durable before its file moves.* Data records are replayed by
      path from the checkpoint on, so before a file with unsynced data moves
      or loses a name, writeback fdatasyncs it.
@@ -376,6 +382,20 @@ change was made, so applied in order each one finds the right object.
      path that no longer exists. The mark carries the uuid so a lower
      filesystem rebound to a fresh log ignores marks from the old one. Found
      by the model checker (`formal/`); the crash harness had not hit it.
+     The mark (and an id stamp on a base object) has to be durable no later
+     than the namespace change it comes before. A rename commits its own
+     object's xattrs with it on ZFS (`zil_itx_assign`), and journaling
+     filesystems keep all metadata in order; before a remove, a link, an
+     exchange, or a rename over a marked object, writeback on ZFS also
+     calls syncfs, which commits the whole intent log. Only the exchange is
+     shown to need it: of the two base objects it stamps, a clean one gets
+     no fdatasync, and an unstamped lower object matches any base object's
+     records, so the other file's older write replayed onto it (§13, Lower
+     filesystems). For a remove or a link a stale record can only replay
+     after the same file changes names again, and by then writeback has
+     fdatasynced or renamed that file, which commits its earlier xattrs; the
+     syncfs stays there as defence, at the cost of one syncfs per such
+     operation on ZFS.
 - **Sizes.** Write and fallocate records carry the file's size after them,
   and applying one (in writeback or replay) puts the lower file at that
   size if it is not. It always is, unless the lower filesystem grew it
@@ -971,6 +991,29 @@ found real bugs; their messages in the git log name them.
   write records carry the file's size after them, which replay restores,
   and on ZFS a checkpoint waits until the pool has synced the txg that
   held the writes, so ZFS never replays anything older than PAVO does.
+  A later power-cut run on ZFS (24 of 25 runs clean) failed on PAVO's own
+  assumption that the lower filesystem keeps metadata in order: recovery
+  re-created the sources of two renames. ZFS's intent log commits every
+  namespace change at any fsync on the dataset, but an object's xattrs only
+  with that object (an fsync of it, a rename of it) or at the next txg, and
+  writeback's own fdatasyncs had made the renames durable while the
+  applied-marker xattr on `.pavo` was not (`zdb -ivv` of the image: 13
+  renames in the intent log, no xattr change for `.pavo`). The marker is now
+  a file name, renamed per namespace record (§8, rule 1), and on ZFS the
+  stamps and marks before a remove, link or exchange are committed first
+  (rule 4). `pcut.py --scenario rename-sync` runs a fixed workload and cuts
+  at every flush point: with the old marker it fails on ZFS (on 7.0 with
+  OpenZFS 2.4.1 and on 7.3.10 with 2.4.5), as it does with the stamps'
+  syncfs removed (an exchange of two pre-PAVO files, one of them clean,
+  replays the other's write onto it); with both it recovers all 52 cut
+  points, and all 16 on ext4, where the old marker passes too. Getting that
+  mutant to fail took two harness fixes: the scenario's hard-link part
+  removed a name its records did not use (writes are logged by a file's
+  first name), and the oracle for a write cut part way left the file's whole
+  link group out of the comparison, so a state with one of its names missing
+  passed. With the tighter oracle: the crash test 300 rounds, the power-cut
+  test 10 runs on ext4 and 25 of 25 on ZFS, pjdfstest 8798/8798, exhaust
+  length 2 with the index, flat and with directories, 1.68M cases.
 - **Test host.** A VM on the development host (`scripts/testvm/vm.sh`).
 
 ## 14. Kernel feature check (`pavo-probe`)

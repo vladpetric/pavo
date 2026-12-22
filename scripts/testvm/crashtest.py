@@ -232,15 +232,34 @@ def partial_write_ok(got, before, after, op, full=""):
             l.startswith("LINKS ") and group & set(l.split()[1:]))]
     if rest(got) != rest(before):
         return False
+    # The group itself keeps the names and link lines it had before the
+    # write (plus the target, when the write created it): a write that is cut
+    # part way changes only the file's size and contents, and an unprivileged
+    # writer's suid and sgid bits.
+    def names(m):
+        return {l.split(" ", 1)[0] for l in m.splitlines() if not l.startswith("LINKS ")} & group
+    def links(m):
+        return [l for l in m.splitlines() if l.startswith("LINKS ") and group & set(l.split()[1:])]
+    nb, ng = names(before), names(got)
+    if ng != nb and not (target not in nb and ng == nb | {target}):
+        return False
+    if links(got) != links(before):
+        return False
     # The target may be ignored (absent from kept manifests): any kept name of
     # its link group shows the same file.
     shown = [n for n in sorted(group) if any(l.split(" ", 1)[0] == n for l in after.splitlines())]
     if shown:
         target = shown[0]
-    line = lambda m: next((l for l in m.splitlines() if l.split(" ", 1)[0] == target), None)
+    line = lambda m, n=None: next((l for l in m.splitlines() if l.split(" ", 1)[0] == (n or target)), None)
     g, b, a = line(got), line(before), line(after)
     if g is None or a is None or _size(g) is None:
         return False
+    def same_file(gl, bl, al):
+        gp, bp, ap = gl.split(), (bl or al).split(), al.split()
+        return (len(gp) == len(bp) and gp[1] in (bp[1], ap[1]) and gp[2:4] == bp[2:4] and gp[6:] == bp[6:])
+    for n in names(got):
+        if not same_file(line(got, n), line(before, n), line(after, n) or a):
+            return False
     lo = _size(b) if b is not None and _size(b) is not None else 0
     return min(lo, _size(a)) <= _size(g) <= max(lo, _size(a))
 

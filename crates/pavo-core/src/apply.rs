@@ -8,14 +8,19 @@
 //! replay exact:
 //!
 //! 1. **Applied marker.** After each namespace record (create, link, remove,
-//!    rename) writeback stores the record's LSN plus one as
-//!    `trusted.pavo.applied` on `.pavo`: every namespace record below the
-//!    marker is applied (0, or no marker, means none is). PAVO assumes the lower filesystem makes metadata changes
-//!    durable in order (ext4, XFS, btrfs and ZFS do), so after a crash the
-//!    lower namespace is exactly the state after the marker's record, or at
-//!    most one namespace record later. Recovery skips namespace records up to
-//!    the marker; the one possibly applied record after it is decided by its
-//!    precondition, which is sound for a single operation:
+//!    rename) writeback renames the marker file `.pavo/applied.<LSN>` to the
+//!    record's LSN plus one: every namespace record below the marker is
+//!    applied (no marker means none is). PAVO assumes the lower filesystem
+//!    makes namespace changes durable in order (ext4, XFS and ZFS do; ZFS's
+//!    intent log commits them all, in order, at any fsync), so after a crash
+//!    the lower namespace is exactly the state after the marker's record, or
+//!    at most one namespace record later. The marker is a name, not an xattr,
+//!    because ZFS commits an xattr only with its own object: an xattr marker
+//!    stayed behind renames that a later fdatasync had made durable, and
+//!    recovery re-created their sources (`Lower::applied`). Recovery skips
+//!    namespace records up to the marker; the one possibly applied record
+//!    after it is decided by its precondition, which is sound for a single
+//!    operation:
 //!    create needs the name free, remove, link and rename need the source to
 //!    be the record's object, rename-over needs the target to be the object it
 //!    replaced.
@@ -36,6 +41,11 @@
 //!    file moves or loses a name it keeps living without, writeback makes its
 //!    data durable and stamps `trusted.pavo.lsn` with the LSN; recovery skips
 //!    its records below that mark. (Found by the model checker, `formal/`.)
+//!    The mark, like an id stamp, must be durable no later than the namespace
+//!    change it precedes: a plain rename takes its own object's xattrs along
+//!    on every filesystem PAVO supports, anything else (a remove, a link, an
+//!    exchange, the object a rename replaces) goes through
+//!    `Lower::order_xattrs` first.
 //!
 //! Objects are identified by `trusted.pavo.id`. Objects PAVO creates carry it
 //! from birth (built in `.pavo/staging`, renamed into place). An object that
@@ -86,15 +96,15 @@ impl Dirty {
 /// Rules 2 and 4: before the object at `dir/name` moves (or, with
 /// `only_if_linked`, loses a name while keeping another), make its data
 /// durable and mark it with `lsn`, so recovery never replays its older
-/// records by a name it still has.
-fn sync_file(lower: &Lower, dir: BorrowedFd, name: &CStr, obj: Obj, dirty: &Dirty, only_if_linked: bool, lsn: u64) -> io::Result<()> {
+/// records by a name it still has. True when it set a mark.
+fn sync_file(lower: &Lower, dir: BorrowedFd, name: &CStr, obj: Obj, dirty: &Dirty, only_if_linked: bool, lsn: u64) -> io::Result<bool> {
     let st = match exists(dir, name)? {
         Some(st) if !only_if_linked || st.st_nlink > 1 || st.st_mode & libc::S_IFMT == libc::S_IFDIR => st,
-        _ => return Ok(()),
+        _ => return Ok(false),
     };
     let kind = st.st_mode & libc::S_IFMT;
     if kind == libc::S_IFDIR {
-        return Ok(());
+        return Ok(false);
     }
     // The data first: the mark must never be durable ahead of what it vouches
     // for, and the journal may commit the xattr before a later fdatasync.
@@ -111,8 +121,8 @@ fn sync_file(lower: &Lower, dir: BorrowedFd, name: &CStr, obj: Obj, dirty: &Dirt
     match lower.set_obj_lsn(dir, name, lsn, size) {
         // Some filesystems refuse xattrs on symlinks. There, a symlink's old
         // attribute change can replay after a crash; ext4 and xfs allow it.
-        Err(e) if kind == libc::S_IFLNK && matches!(e.raw_os_error(), Some(libc::EPERM | libc::ENOTSUP)) => Ok(()),
-        r => r,
+        Err(e) if kind == libc::S_IFLNK && matches!(e.raw_os_error(), Some(libc::EPERM | libc::ENOTSUP)) => Ok(false),
+        r => r.map(|()| true),
     }
 }
 
@@ -183,11 +193,13 @@ fn exists(dir: BorrowedFd, name: &CStr) -> io::Result<Option<libc::stat>> {
 }
 
 /// Stamps a base object with its id before an operation that moves it.
-fn stamp(dir: BorrowedFd, name: &CStr, obj: Obj) -> io::Result<()> {
+/// True when it set one.
+fn stamp(dir: BorrowedFd, name: &CStr, obj: Obj) -> io::Result<bool> {
     if obj.base && Lower::get_id(dir, name)?.is_none() {
         Lower::set_id(dir, name, obj.id)?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 fn set_dir_mtime(lower: &Lower, path: &[u8], t: Time) -> io::Result<()> {
@@ -370,7 +382,9 @@ fn apply_one(lower: &Lower, lsn: u64, rec: &Record, dirty: &Dirty) -> io::Result
             if exists(ndir.as_fd(), &nname)?.is_some() {
                 return Ok(Skipped("name taken"));
             }
-            stamp(odir.as_fd(), &oname, *obj)?;
+            if stamp(odir.as_fd(), &oname, *obj)? {
+                lower.order_xattrs()?;
+            }
             // SAFETY: valid C strings and descriptors.
             sys::cvt(unsafe {
                 libc::linkat(
@@ -390,8 +404,8 @@ fn apply_one(lower: &Lower, lsn: u64, rec: &Record, dirty: &Dirty) -> io::Result
             if !Lower::matches(dir.as_fd(), &name, *obj)? {
                 return Ok(Skipped("not the object"));
             }
-            if !*is_dir {
-                sync_file(lower, dir.as_fd(), &name, *obj, dirty, true, lsn)?;
+            if !*is_dir && sync_file(lower, dir.as_fd(), &name, *obj, dirty, true, lsn)? {
+                lower.order_xattrs()?;
             }
             if *is_dir {
                 // The overlay saw it empty; what remains in the lower copy are
@@ -411,13 +425,16 @@ fn apply_one(lower: &Lower, lsn: u64, rec: &Record, dirty: &Dirty) -> io::Result
                 return Ok(Skipped("source is not the object"));
             }
             let Some((tdir, tname)) = parent(lower, to)? else { return Ok(Skipped("target parent gone")) };
+            // Xattrs set on the replaced or exchanged object, which ZFS does
+            // not commit with the rename (Lower::order_xattrs).
+            let mut order = false;
             let flags = if *exchange {
                 let Some(rep) = replaced else { return Ok(Skipped("exchange without target")) };
                 if !Lower::matches(tdir.as_fd(), &tname, *rep)? {
                     return Ok(Skipped("target is not the exchanged object"));
                 }
-                stamp(tdir.as_fd(), &tname, *rep)?;
-                sync_file(lower, tdir.as_fd(), &tname, *rep, dirty, false, lsn)?;
+                order |= stamp(tdir.as_fd(), &tname, *rep)?;
+                order |= sync_file(lower, tdir.as_fd(), &tname, *rep, dirty, false, lsn)?;
                 libc::RENAME_EXCHANGE
             } else {
                 match replaced {
@@ -425,14 +442,18 @@ fn apply_one(lower: &Lower, lsn: u64, rec: &Record, dirty: &Dirty) -> io::Result
                         if exists(tdir.as_fd(), &tname)?.is_some() && !Lower::matches(tdir.as_fd(), &tname, *rep)? {
                             return Ok(Skipped("target is another object"));
                         }
-                        sync_file(lower, tdir.as_fd(), &tname, *rep, dirty, true, lsn)?;
+                        order |= sync_file(lower, tdir.as_fd(), &tname, *rep, dirty, true, lsn)?;
                         0
                     }
                     None => libc::RENAME_NOREPLACE,
                 }
             };
-            stamp(fdir.as_fd(), &fname, *obj)?;
-            sync_file(lower, fdir.as_fd(), &fname, *obj, dirty, false, lsn)?;
+            let own = stamp(fdir.as_fd(), &fname, *obj)? | sync_file(lower, fdir.as_fd(), &fname, *obj, dirty, false, lsn)?;
+            // A plain rename commits its own object's xattrs on ZFS; an
+            // exchange does not (TX_RENAME_EXCHANGE).
+            if order || (own && *exchange) {
+                lower.order_xattrs()?;
+            }
             // SAFETY: valid C strings and descriptors.
             let r = unsafe {
                 libc::renameat2(

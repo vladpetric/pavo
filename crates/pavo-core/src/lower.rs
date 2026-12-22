@@ -18,7 +18,10 @@ pub const ID_XATTR: &CStr = c"trusted.pavo.id";
 pub const LSN_XATTR: &CStr = c"trusted.pavo.lsn";
 /// On `.pavo`: one past the LSN of the last namespace record writeback
 /// applied; every namespace record below it is in the lower filesystem.
+/// Where older lowers kept the applied marker; still read.
 pub const APPLIED_XATTR: &CStr = c"trusted.pavo.applied";
+/// The applied marker: an empty file `.pavo/applied.<LSN, 16 hex digits>`.
+pub const APPLIED_PREFIX: &[u8] = b"applied.";
 /// Every xattr name PAVO reserves; the overlay neither shows nor accepts them.
 pub const RESERVED_PREFIX: &[u8] = b"trusted.pavo.";
 
@@ -32,6 +35,8 @@ pub struct Lower {
     log_uuid: std::sync::OnceLock<[u8; 16]>,
     /// The ZFS pool the lower filesystem is in, if it is ZFS (`syncfs`).
     zfs_pool: Option<String>,
+    /// The LSN the applied marker file names, once known.
+    applied_file: std::sync::Mutex<Option<u64>>,
 }
 
 impl Lower {
@@ -44,7 +49,7 @@ impl Lower {
         // SAFETY: fresh descriptors we own.
         let lower = unsafe {
             use std::os::fd::FromRawFd;
-            Lower { root: OwnedFd::from_raw_fd(root), root_rd: OwnedFd::from_raw_fd(rd), log_uuid: Default::default(), zfs_pool: None }
+            Lower { root: OwnedFd::from_raw_fd(root), root_rd: OwnedFd::from_raw_fd(rd), log_uuid: Default::default(), zfs_pool: None, applied_file: Default::default() }
         };
         let mut lower = lower;
         lower.zfs_pool = zfs_pool_of(lower.root_rd.as_fd())?;
@@ -128,19 +133,80 @@ impl Lower {
         sys::setxattrat(dir, name, ID_XATTR, &id.to_le_bytes(), 0)
     }
 
-    /// The applied marker (see apply.rs); 0 when never set.
+    /// The applied marker (see apply.rs, rule 1); 0 when never set. It is
+    /// the name of a file, renamed to the next LSN after each namespace
+    /// record, because a rename is ordered with the other namespace changes
+    /// where an xattr is not: ZFS's intent log commits every namespace change
+    /// at any fsync on the dataset, an xattr only with its own object (or
+    /// when the txg syncs), so after a power cut the namespace could be far
+    /// ahead of an xattr marker. Older lowers kept the marker as the xattr
+    /// `trusted.pavo.applied` on `.pavo`; both are read and the larger wins
+    /// (each is a lower bound).
     pub fn applied(&self) -> io::Result<u64> {
         let meta = self.open_path(META_DIR, libc::O_RDONLY | libc::O_DIRECTORY)?;
-        match sys::getxattrat(meta.as_fd(), c"", APPLIED_XATTR)? {
-            Some(v) if v.len() == 8 => Ok(u64::from_le_bytes(v.try_into().unwrap())),
-            Some(_) => Err(io::Error::from_raw_os_error(libc::EIO)),
-            None => Ok(0),
-        }
+        let legacy = match sys::getxattrat(meta.as_fd(), c"", APPLIED_XATTR)? {
+            Some(v) if v.len() == 8 => u64::from_le_bytes(v.try_into().unwrap()),
+            Some(_) => return Err(io::Error::from_raw_os_error(libc::EIO)),
+            None => 0,
+        };
+        Ok(legacy.max(applied_files(meta.as_fd())?.into_iter().max().unwrap_or(0)))
     }
 
     pub fn set_applied(&self, lsn: u64) -> io::Result<()> {
         let meta = self.open_path(META_DIR, libc::O_RDONLY | libc::O_DIRECTORY)?;
-        sys::setxattrat(meta.as_fd(), c"", APPLIED_XATTR, &lsn.to_le_bytes(), 0)
+        let mut cur = self.applied_file.lock().unwrap();
+        let old = match *cur {
+            Some(l) => Some(l),
+            None => {
+                let mut files = applied_files(meta.as_fd())?;
+                files.sort_unstable();
+                let keep = files.pop();
+                // Only one is ever made; anything else lost to it anyway.
+                for f in files {
+                    unlink_marker(meta.as_fd(), f)?;
+                }
+                keep
+            }
+        };
+        let new = marker_name(lsn)?;
+        match old {
+            Some(o) if o == lsn => {}
+            Some(o) => {
+                let o = marker_name(o)?;
+                // SAFETY: valid C strings and descriptor.
+                sys::cvt(unsafe { libc::renameat(meta.as_raw_fd_(), o.as_ptr(), meta.as_raw_fd_(), new.as_ptr()) })?;
+            }
+            None => {
+                // SAFETY: valid C string and descriptor.
+                let fd = sys::cvt(unsafe {
+                    libc::openat(meta.as_raw_fd_(), new.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, 0o600)
+                })?;
+                // SAFETY: fresh descriptor we own.
+                drop(unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) });
+                // The file supersedes the xattr (after it: never without one).
+                match sys::removexattrat(meta.as_fd(), c"", APPLIED_XATTR) {
+                    Err(e) if e.raw_os_error() == Some(libc::ENODATA) => {}
+                    r => r?,
+                }
+            }
+        }
+        *cur = Some(lsn);
+        Ok(())
+    }
+
+    /// Makes the xattrs just set on lower objects (an id, a rule-4 mark)
+    /// durable no later than the namespace change that follows. Journaling
+    /// filesystems keep metadata changes in order. ZFS does not: its intent
+    /// log commits every namespace change at any fsync on the dataset, but an
+    /// object's attribute and xattr changes only with that object, when it is
+    /// itself renamed (`zil_itx_assign`), or when the txg syncs; syncfs
+    /// commits the whole intent log. A plain rename needs none of this for
+    /// the object it renames.
+    pub fn order_xattrs(&self) -> io::Result<()> {
+        if self.zfs_pool.is_some() {
+            sys::syncfs(self.root_rd.as_fd())?;
+        }
+        Ok(())
     }
 
     pub fn bind_log(&self, uuid: [u8; 16]) {
@@ -272,4 +338,29 @@ fn zfs_wait_txg(pool: &str) -> io::Result<()> {
             _ => std::thread::sleep(std::time::Duration::from_millis(20)),
         }
     }
+}
+
+fn marker_name(lsn: u64) -> io::Result<CString> {
+    let mut n = APPLIED_PREFIX.to_vec();
+    n.extend_from_slice(format!("{lsn:016x}").as_bytes());
+    cstr(&n)
+}
+
+/// The LSNs the applied marker files in `.pavo` name.
+fn applied_files(meta: BorrowedFd) -> io::Result<Vec<u64>> {
+    let mut out = Vec::new();
+    for e in sys::read_dir(meta)? {
+        if let Some(hex) = e.name.strip_prefix(APPLIED_PREFIX) {
+            let lsn = std::str::from_utf8(hex).ok().filter(|h| h.len() == 16).and_then(|h| u64::from_str_radix(h, 16).ok());
+            out.push(lsn.ok_or_else(|| io::Error::from_raw_os_error(libc::EIO))?);
+        }
+    }
+    Ok(out)
+}
+
+fn unlink_marker(meta: BorrowedFd, lsn: u64) -> io::Result<()> {
+    let n = marker_name(lsn)?;
+    // SAFETY: valid C string and descriptor.
+    sys::cvt(unsafe { libc::unlinkat(meta.as_raw_fd_(), n.as_ptr(), 0) })?;
+    Ok(())
 }

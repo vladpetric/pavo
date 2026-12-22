@@ -222,3 +222,63 @@ fn replay_below_the_mark_keeps_a_write_logged_in_pieces() {
     assert!(got[4096..].iter().all(|&b| b == b'z'), "the second piece survives the first one's skip");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Rule 1's marker is a file renamed per namespace record, read together
+/// with the xattr older lowers kept; the larger wins and the file replaces
+/// the xattr. (Why a file: DESIGN.md §8, rule 1.)
+#[test]
+fn applied_marker_is_a_file_that_supersedes_the_xattr() {
+    if !root() {
+        return;
+    }
+    let dir = scratch("marker");
+    let lower = Lower::open(&dir.join("lower")).unwrap();
+    lower.ensure_meta().unwrap();
+    let meta = dir.join("lower/.pavo");
+    let markers = || {
+        let mut v: Vec<String> = std::fs::read_dir(&meta)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.starts_with("applied."))
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(lower.applied().unwrap(), 0);
+    // A lower from before: only the xattr.
+    xattr_set(&meta, "trusted.pavo.applied", &700u64.to_le_bytes());
+    assert_eq!(lower.applied().unwrap(), 700);
+    lower.set_applied(900).unwrap();
+    assert_eq!(markers(), ["applied.0000000000000384"]);
+    assert!(xattr_get(&meta, "trusted.pavo.applied").is_none(), "the file replaces the xattr");
+    lower.set_applied(4096).unwrap();
+    assert_eq!(markers(), ["applied.0000000000001000"]);
+    assert_eq!(lower.applied().unwrap(), 4096);
+    // A fresh handle (after a crash) finds the file again and renames it.
+    let again = Lower::open(&dir.join("lower")).unwrap();
+    assert_eq!(again.applied().unwrap(), 4096);
+    again.set_applied(5000).unwrap();
+    assert_eq!(markers(), ["applied.0000000000001388"]);
+    // A stale xattr below the file does not win.
+    xattr_set(&meta, "trusted.pavo.applied", &10u64.to_le_bytes());
+    assert_eq!(again.applied().unwrap(), 5000);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn xattr_set(p: &std::path::Path, name: &str, v: &[u8]) {
+    let (p, n) = (cpath(p), std::ffi::CString::new(name).unwrap());
+    // SAFETY: valid C strings and buffer.
+    assert_eq!(unsafe { libc::setxattr(p.as_ptr(), n.as_ptr(), v.as_ptr().cast(), v.len(), 0) }, 0);
+}
+
+fn xattr_get(p: &std::path::Path, name: &str) -> Option<Vec<u8>> {
+    let (p, n) = (cpath(p), std::ffi::CString::new(name).unwrap());
+    let mut b = [0u8; 64];
+    // SAFETY: valid C strings and buffer.
+    let r = unsafe { libc::getxattr(p.as_ptr(), n.as_ptr(), b.as_mut_ptr().cast(), b.len()) };
+    (r >= 0).then(|| b[..r as usize].to_vec())
+}
+
+fn cpath(p: &std::path::Path) -> std::ffi::CString {
+    std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap()
+}
