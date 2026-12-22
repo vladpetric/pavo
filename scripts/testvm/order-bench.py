@@ -27,7 +27,7 @@ def sh(*a):
 def fresh():
     subprocess.run(["zpool", "destroy", "-f", POOL], capture_output=True)
     os.makedirs(LOWER, exist_ok=True)
-    sh("zpool", "create", "-f", "-o", "ashift=12", "-O", f"mountpoint={LOWER}", "-O", "xattr=sa",
+    sh("zpool", "create", "-f", "-o", "ashift=12", "-o", "cachefile=none", "-O", f"mountpoint={LOWER}", "-O", "xattr=sa",
        "-O", "acltype=posix", "-O", "atime=off", "-O", "compression=lz4", "-O", "dnodesize=auto",
        POOL, LOWER_DEV)
     sh("git", "init", "-q", LOWER)

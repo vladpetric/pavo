@@ -64,7 +64,7 @@ def make_lower(dev, mnt, pool=ZPOOL):
     """A fresh, empty lower filesystem on `dev`, mounted at `mnt`."""
     if LOWER_FS == "zfs":
         subprocess.run(["zpool", "destroy", "-f", pool], capture_output=True)
-        sh("zpool", "create", "-f", "-o", "ashift=12", "-O", f"mountpoint={mnt}", "-O", "xattr=sa",
+        sh("zpool", "create", "-f", "-o", "ashift=12", "-o", "cachefile=none", "-O", f"mountpoint={mnt}", "-O", "xattr=sa",
            "-O", "acltype=posix", "-O", "atime=off", "-O", "compression=lz4", "-O", "dnodesize=auto",
            pool, dev)
     else:

@@ -1074,6 +1074,17 @@ found real bugs; their messages in the git log name them.
   | unmount after the build | | 22.7 s | 18.9 s |
 
   The build never waits for the log, so it stays at +19% over native.
+  A mutant that records such a checkpoint at the LSN applied when the txg
+  has synced, instead of before the syncfs, fails the power-cut test on ext4
+  in its first run. On ZFS 18 default runs passed it: they last a second or
+  two, and no txg syncs in that time. With `--ops 800 --txg-timeout 1` it
+  failed in the fifth run (the lost change is the record just before the
+  checkpoint). The same long runs found two older bugs, both only on ZFS
+  and both now fixed (§8): the id of a directory taken over in place, and
+  the size of a file that moved. The build with all three: 32 of 32 long
+  power-cut runs on ZFS, 10 of 10 on ext4, the crash test 300 rounds on
+  each, exhaust length 2 with the index, 1.68M cases, and the scenarios
+  `rename-sync`, `retrack-dir` and `eof-moved`.
 - **Test host.** A VM on the development host (`scripts/testvm/vm.sh`).
 
 ## 14. Kernel feature check (`pavo-probe`)
