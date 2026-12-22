@@ -19,7 +19,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 daemon_pid() { pgrep -f "pavo mount --lower $LOWER " || true; }
 
 wait_exit() {
-    for _ in $(seq 1 600); do
+    # Writeback drains first: minutes, if its checkpoints wait for ZFS txgs.
+    for _ in $(seq 1 6000); do
         [[ -z $(daemon_pid) ]] && return 0
         sleep 0.1
     done

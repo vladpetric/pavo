@@ -2,8 +2,8 @@
 //! order, off the critical path, and checkpoints (DESIGN.md §8).
 
 use crate::apply::{Dirty, Outcome, apply};
-use crate::log::Log;
-use crate::lower::Lower;
+use crate::log::{Log, Lsn};
+use crate::lower::{Lower, PendingSync};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
@@ -48,20 +48,35 @@ impl Writeback {
     }
 }
 
+/// A checkpoint begun but not yet recorded: the lower filesystem is being
+/// synced (on ZFS, its transaction group), and once it is, everything before
+/// `lsn` is durable there.
+struct Pending {
+    lsn: Lsn,
+    sync: PendingSync,
+    epoch: u64,
+    started: Instant,
+}
+
 fn run(lower: &Lower, log: &Log, stop: &AtomicBool, stats: &Stats) {
-    let mut dirty = Dirty::Set(Default::default());
+    let mut dirty = Dirty::new();
     let mut since_checkpoint = 0u64;
     let mut last_checkpoint = Instant::now();
+    let mut pending: Option<Pending> = None;
+    let mut retry_at = Instant::now();
     loop {
-        let batch = log.next_durable(256, Duration::from_millis(100));
+        let wait = if pending.is_some() { Duration::from_millis(20) } else { Duration::from_millis(100) };
+        let batch = log.next_durable(256, wait);
         // Records applied in this batch but not yet reported to the log.
         let mut done = 0usize;
         for q in &batch {
             if q.record.moves_dir() {
                 // Rule 3 (apply.rs): checkpoint right before a directory
-                // move, so no record before it is ever replayed.
+                // move, so no record before it is ever replayed. This one
+                // waits: the move must not reach the lower filesystem first.
                 log.applied(done);
                 done = 0;
+                pending = None;
                 checkpoint(lower, log, stats, false);
                 dirty.clear();
                 since_checkpoint = 0;
@@ -99,13 +114,38 @@ fn run(lower: &Lower, log: &Log, stop: &AtomicBool, stats: &Stats) {
         }
         log.applied(done);
         since_checkpoint += done as u64;
+        if let Some(p) = &pending {
+            if lower.sync_done(&p.sync) {
+                match log.checkpoint(p.lsn, false) {
+                    Ok(()) => {
+                        stats.checkpoints.fetch_add(1, Ordering::Relaxed);
+                        dirty.synced(p.epoch);
+                        pending = None;
+                    }
+                    Err(e) => log::error!("checkpoint at {}: {e}; retrying", p.lsn),
+                }
+            } else if p.started.elapsed() > Duration::from_secs(120) {
+                log::error!("checkpoint at {}: {:?} not synced after 120 s; starting again", p.lsn, p.sync);
+                pending = None;
+            }
+        }
         let idle = batch.is_empty();
         let due = since_checkpoint >= CHECKPOINT_RECORDS || last_checkpoint.elapsed() >= CHECKPOINT_EVERY;
-        if since_checkpoint > 0 && (idle || due) {
-            checkpoint(lower, log, stats, false);
-            dirty.clear();
-            since_checkpoint = 0;
-            last_checkpoint = Instant::now();
+        if since_checkpoint > 0 && (idle || due) && pending.is_none() && Instant::now() >= retry_at {
+            // Only what was applied before the sync starts is covered.
+            let lsn = log.applied_lsn();
+            let epoch = dirty.sync_started();
+            match lower.sync_start() {
+                Ok(sync) => {
+                    pending = Some(Pending { lsn, sync, epoch, started: Instant::now() });
+                    since_checkpoint = 0;
+                    last_checkpoint = Instant::now();
+                }
+                Err(e) => {
+                    log::error!("checkpoint at {lsn}: {e}; retrying");
+                    retry_at = Instant::now() + Duration::from_secs(1);
+                }
+            }
         }
         if stop.load(Ordering::SeqCst) && log.is_drained() {
             checkpoint(lower, log, stats, true);
@@ -118,6 +158,7 @@ fn run(lower: &Lower, log: &Log, stop: &AtomicBool, stats: &Stats) {
     }
 }
 
+/// A checkpoint that waits until the lower filesystem has synced.
 fn checkpoint(lower: &Lower, log: &Log, stats: &Stats, clean: bool) {
     let lsn = log.applied_lsn();
     let mut delay = Duration::from_millis(10);

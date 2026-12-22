@@ -602,7 +602,7 @@ fn check(work: &Path, case: &Case) -> Result<(), String> {
                 let l = Lower::open(&crash_dir).unwrap();
                 l.ensure_meta().unwrap();
                 l.bind_log(r.sb.uuid);
-                let mut dirty = Dirty::Set(HashSet::new());
+                let mut dirty = Dirty::new();
                 // Writeback checkpoints just before a directory move (rule 3):
                 // recovery never replays what came before one it applied.
                 let mut floor = 0;
@@ -624,7 +624,7 @@ fn check(work: &Path, case: &Case) -> Result<(), String> {
     }
 
     // Clean unmount: writeback drains, then the spill.
-    let mut dirty = Dirty::Set(HashSet::new());
+    let mut dirty = Dirty::new();
     for (lsn, rec) in &recs {
         apply(&lower, *lsn, rec, &mut dirty).map_err(|e| format!("writeback lsn {lsn}: {e}"))?;
     }

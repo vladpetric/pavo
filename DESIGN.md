@@ -417,7 +417,11 @@ change was made, so applied in order each one finds the right object.
   kstat; `zpool sync` if there is none). Then no ZFS intent-log replay can
   touch writes from before the checkpoint, whose records recovery no
   longer has. The wait is up to `zfs_txg_timeout` (5 s) when the pool is
-  quiet, and short under load, when txgs close sooner.
+  quiet, and short under load, when txgs close sooner. Writeback does not
+  stop for it: the checkpoint is recorded once the txg has synced, at the
+  LSN applied before the syncfs, while later records are applied (only what
+  rule 2 calls dirty since that syncfs stays dirty). The checkpoints before
+  a directory move (rule 3) and at unmount do wait.
 - **Errors.** A transient lower error (a full disk) is retried forever; the log
   fills and writers wait. A permanent one (EFBIG, an oversized xattr) should
   not happen, because the overlay enforces the lower filesystem's limits
@@ -952,7 +956,8 @@ found real bugs; their messages in the git log name them.
 
     The build is at +16% over native; warm status matches it (the kernel
     keeps PAVO's entries and attributes for a day).
-  Not yet measured: ZFS, tmpfs and overlayfs as controls, bigger
+  ZFS: see Lower filesystems. Not yet measured: tmpfs and overlayfs as
+  controls, bigger
   repositories, other builds.
 
   Checkouts (`bench.sh checkout`): the tree also committed as Linux
@@ -1034,8 +1039,24 @@ found real bugs; their messages in the git log name them.
   for the open txg to sync, which on an idle pool takes up to
   `zfs_txg_timeout` (5 s) while writeback applies nothing: 26 s of 20 ms
   polls with the syncfs, 18 s without. Slower batches cross the 500 ms
-  checkpoint interval more often, so they wait more often. The wait, not
-  the syncfs, is what to fix (the checkpoint need not stall writeback).
+  checkpoint interval more often, so they wait more often.
+  Checkpoints no longer stall writeback for that wait (§8), and the same
+  test (2 interleaved rounds, means) went from 63.6 s to 7.3 s for the
+  links, 71.3 s to 9.9 s and 20.0 s to 4.7 s for the two removals, and
+  37.9 s to 4.7 s for the exchanges, all of it in the drain. It shows
+  outside such stress too, because a checkout logs more than the 1 GiB log
+  holds and then waits for checkpoints to free it. `bench-zfs.sh` (the
+  trees above, on a ZFS pool, 3 interleaved rounds, means; one worker):
+
+  | | native | waiting checkpoints | pipelined |
+  |---|---|---|---|
+  | checkout to 6.12.6 | 6.5 s | 53.4 s | 19.2 s |
+  | checkout back | 6.2 s | 153.5 s | 15.7 s |
+  | unmount after them | | 150.2 s | 4.9 s |
+  | build | 96.5 s | 113.6 s | 114.9 s |
+  | unmount after the build | | 22.7 s | 18.9 s |
+
+  The build never waits for the log, so it stays at +19% over native.
 - **Test host.** A VM on the development host (`scripts/testvm/vm.sh`).
 
 ## 14. Kernel feature check (`pavo-probe`)

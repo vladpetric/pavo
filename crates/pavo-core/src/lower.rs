@@ -106,11 +106,34 @@ impl Lower {
     /// so it also waits until the transaction group then open has synced,
     /// after which no intent-log replay touches those writes.
     pub fn syncfs(&self) -> io::Result<()> {
-        sys::syncfs(self.root_rd.as_fd())?;
-        if let Some(pool) = &self.zfs_pool {
-            zfs_wait_txg(pool)?;
+        let sync = self.sync_start()?;
+        let start = std::time::Instant::now();
+        while !self.sync_done(&sync) {
+            if start.elapsed() > std::time::Duration::from_secs(120) {
+                return Err(io::Error::other(format!("{sync:?} not synced after 120 s")));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
         Ok(())
+    }
+
+    /// `syncfs` in two halves, so that writeback can go on applying records
+    /// while ZFS syncs the transaction group (which on an idle pool takes up
+    /// to `zfs_txg_timeout`, 5 s by default). What was written before this
+    /// call is durable in the sense of `syncfs` once `sync_done` says so.
+    pub fn sync_start(&self) -> io::Result<PendingSync> {
+        sys::syncfs(self.root_rd.as_fd())?;
+        match &self.zfs_pool {
+            Some(pool) => Ok(PendingSync(zfs_open_txg(pool)?)),
+            None => Ok(PendingSync(None)),
+        }
+    }
+
+    pub fn sync_done(&self, sync: &PendingSync) -> bool {
+        match (sync.0, &self.zfs_pool) {
+            (Some(txg), Some(pool)) => zfs_txgs(pool).is_some_and(|(_, done)| done >= txg),
+            _ => true,
+        }
     }
 
     pub fn statfs(&self) -> io::Result<libc::statvfs> {
@@ -304,40 +327,36 @@ fn zfs_pool_of(fd: BorrowedFd) -> io::Result<Option<String>> {
     Err(io::Error::other(format!("ZFS lower filesystem (dev {dev}) not found in /proc/self/mountinfo")))
 }
 
-/// Waits until the pool's transaction group open now has synced, so that
-/// everything written before is in the pool's synced state.
-fn zfs_wait_txg(pool: &str) -> io::Result<()> {
-    let path = format!("/proc/spl/kstat/zfs/{pool}/txgs");
-    // (highest txg, highest committed txg) from the txg history.
-    let read = || -> Option<(u64, u64)> {
-        let text = std::fs::read_to_string(&path).ok()?;
-        let (mut top, mut done) = (0u64, 0u64);
-        for line in text.lines().skip(1) {
-            let mut f = line.split_whitespace();
-            let (Some(txg), Some(_birth), Some(state)) = (f.next(), f.next(), f.next()) else { continue };
-            let Ok(txg) = txg.parse::<u64>() else { continue };
-            top = top.max(txg);
-            if state == "C" {
-                done = done.max(txg);
-            }
-        }
-        (top > 0).then_some((top, done))
-    };
-    let Some((target, _)) = read() else {
-        // No txg history (zfs_txg_history=0): make the pool sync now.
-        let st = std::process::Command::new("zpool").args(["sync", pool]).status()?;
-        return if st.success() { Ok(()) } else { Err(io::Error::other(format!("zpool sync {pool}: {st}"))) };
-    };
-    let start = std::time::Instant::now();
-    loop {
-        match read() {
-            Some((_, done)) if done >= target => return Ok(()),
-            _ if start.elapsed() > std::time::Duration::from_secs(120) => {
-                return Err(io::Error::other(format!("pool {pool}: txg {target} not synced after 120 s")));
-            }
-            _ => std::thread::sleep(std::time::Duration::from_millis(20)),
+/// A sync begun by `Lower::sync_start`: on ZFS, the transaction group that
+/// was open then.
+#[derive(Debug)]
+pub struct PendingSync(Option<u64>);
+
+/// (highest txg, highest committed txg) from the pool's txg history.
+fn zfs_txgs(pool: &str) -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string(format!("/proc/spl/kstat/zfs/{pool}/txgs")).ok()?;
+    let (mut top, mut done) = (0u64, 0u64);
+    for line in text.lines().skip(1) {
+        let mut f = line.split_whitespace();
+        let (Some(txg), Some(_birth), Some(state)) = (f.next(), f.next(), f.next()) else { continue };
+        let Ok(txg) = txg.parse::<u64>() else { continue };
+        top = top.max(txg);
+        if state == "C" {
+            done = done.max(txg);
         }
     }
+    (top > 0).then_some((top, done))
+}
+
+/// The pool's transaction group open now: once it has synced, everything
+/// written before is in the pool's synced state. None when the pool has
+/// already been made to sync (no txg history: zfs_txg_history=0).
+fn zfs_open_txg(pool: &str) -> io::Result<Option<u64>> {
+    if let Some((top, _)) = zfs_txgs(pool) {
+        return Ok(Some(top));
+    }
+    let st = std::process::Command::new("zpool").args(["sync", pool]).status()?;
+    if st.success() { Ok(None) } else { Err(io::Error::other(format!("zpool sync {pool}: {st}"))) }
 }
 
 fn marker_name(lsn: u64) -> io::Result<CString> {

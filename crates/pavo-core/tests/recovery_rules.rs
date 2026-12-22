@@ -3,7 +3,6 @@
 //! trivially otherwise. PAVO_TEST_DIR picks the directory (default /var/tmp);
 //! it must be on a filesystem with xattrs, so not tmpfs without them.
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 
 use pavo_core::apply::{apply, Dirty};
@@ -39,7 +38,7 @@ fn writeback_then_replay(dir: &PathBuf, recs: Vec<Record>) -> Lower {
     }
     lg.wait_durable(last).unwrap();
     lg.shutdown();
-    let mut dirty = Dirty::Set(HashSet::new());
+    let mut dirty = Dirty::new();
     for (lsn, rec) in log::recover(&log_path).unwrap().records {
         apply(&lower, lsn, &rec, &mut dirty).unwrap();
     }
@@ -123,7 +122,7 @@ fn writeback_meddle_replay(dir: &PathBuf, recs: Vec<Record>, meddle: impl FnOnce
     }
     lg.wait_durable(last).unwrap();
     lg.shutdown();
-    let mut dirty = Dirty::Set(HashSet::new());
+    let mut dirty = Dirty::new();
     for (lsn, rec) in log::recover(&log_path).unwrap().records {
         apply(&lower, lsn, &rec, &mut dirty).unwrap();
     }

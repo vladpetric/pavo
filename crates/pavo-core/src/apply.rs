@@ -58,37 +58,63 @@
 use crate::lower::Lower;
 use crate::record::{Kind, Obj, Record, Time};
 use crate::sys::{self, cstr};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 /// Objects whose data writeback changed since the lower filesystem was last
 /// synced (rule 2). Recovery does not track this and syncs every file it
-/// moves.
+/// moves. Each object carries the epoch it was last changed in, so a sync
+/// that completes after more records were applied (a ZFS checkpoint,
+/// writeback.rs) clears only what was changed before it started.
 pub enum Dirty {
     All,
-    Set(HashSet<u128>),
+    Set(HashMap<u128, u64>, u64),
 }
 
 impl Dirty {
+    pub fn new() -> Dirty {
+        Dirty::Set(HashMap::new(), 0)
+    }
+
     fn mark(&mut self, obj: Obj) {
-        if let Dirty::Set(s) = self {
-            s.insert(obj.id);
+        if let Dirty::Set(s, epoch) = self {
+            s.insert(obj.id, *epoch);
         }
     }
 
     fn contains(&self, obj: Obj) -> bool {
         match self {
             Dirty::All => true,
-            Dirty::Set(s) => s.contains(&obj.id),
+            Dirty::Set(s, _) => s.contains_key(&obj.id),
         }
     }
 
     /// The lower filesystem was synced.
     pub fn clear(&mut self) {
-        if let Dirty::Set(s) = self {
+        if let Dirty::Set(s, _) = self {
             s.clear();
+        }
+    }
+
+    /// A sync of the lower filesystem starts: returns the epoch to pass to
+    /// `synced` once it has completed.
+    pub fn sync_started(&mut self) -> u64 {
+        match self {
+            Dirty::All => 0,
+            Dirty::Set(_, epoch) => {
+                *epoch += 1;
+                *epoch - 1
+            }
+        }
+    }
+
+    /// The sync that returned `epoch` completed: what was changed before it
+    /// started is durable.
+    pub fn synced(&mut self, epoch: u64) {
+        if let Dirty::Set(s, _) = self {
+            s.retain(|_, e| *e > epoch);
         }
     }
 }
