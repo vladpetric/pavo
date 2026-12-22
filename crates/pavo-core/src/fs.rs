@@ -532,12 +532,19 @@ impl Pavo {
     /// trigger: a crash that keeps the new rules then keeps the files they
     /// newly protect, and one that loses the trigger leaves those files
     /// ignored, so stale lower copies of them never count. Only the subtree
-    /// a `.gitignore` governs is walked; the index and `.git/info/exclude`
-    /// govern everything. (A checkout that rewrote 77 of the kernel's
-    /// `.gitignore` files walked all 80k loaded nodes for each: 31 s instead
-    /// of 4.)
+    /// a `.gitignore` governs is walked; `.git/info/exclude` governs
+    /// everything. (A checkout that rewrote 77 of the kernel's `.gitignore`
+    /// files walked all 80k loaded nodes for each: 31 s instead of 4.) For
+    /// the index, only the paths that entered or left it, or became or
+    /// stopped being directories above tracked files, are walked: git
+    /// rewrites the index on most commands, mostly with the same paths, and
+    /// walking everything cost 65 ms of each 9 MB index write on the Linux
+    /// tree.
     fn rules_changed(&self, ns: &mut Ns, paths: &[&[u8]], trigger: Vec<Record>) -> Result<()> {
+        // Subtrees whose rules changed: their tops keep their own class.
         let mut tops = Vec::new();
+        // Nodes whose tracked state changed: their own class may change too.
+        let mut moved = Vec::new();
         {
             let mut cl = self.classifier.lock().unwrap();
             for &path in paths {
@@ -546,17 +553,39 @@ impl Pavo {
                     cl.invalidate_rules_under(scope);
                     tops.push(ns.lookup(scope).unwrap_or(ROOT));
                 }
-                if Classifier::is_index(path) {
-                    cl.invalidate_index();
-                    tops.push(ROOT);
+                if Classifier::is_index(path) && cl.enabled() {
+                    match cl.reload_index(&mut |p| self.read_overlay(ns, p)) {
+                        // Paths not loaded have no node to change.
+                        Some(changed) => moved.extend(changed.iter().filter_map(|(p, _)| ns.lookup(p))),
+                        None => tops.push(ROOT),
+                    }
                 }
             }
         }
         if tops.contains(&ROOT) {
             tops = vec![ROOT];
+            moved.clear();
         }
         tops.sort_unstable();
         tops.dedup();
+        // A changed node inside another's subtree is walked with it.
+        moved.sort_unstable();
+        moved.dedup();
+        let covers: HashSet<u64> = tops.iter().chain(moved.iter()).copied().collect();
+        let walk: Vec<u64> = moved
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let mut a = i;
+                while a != ROOT {
+                    a = ns.parent_of(a);
+                    if covers.contains(&a) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
         let mut post = Vec::new();
         for top in tops {
             // The directory's own class does not depend on the rules below
@@ -564,6 +593,14 @@ impl Pavo {
             // children inherit.
             let inherited = if top == ROOT { None } else { Some(self.class_of(ns, top)?) };
             post.extend(self.reclassify_from(ns, top, inherited)?);
+        }
+        for ino in walk {
+            // Its parent's class did not change (else the parent would be
+            // walked instead), so that is the old class an unclassified
+            // node had.
+            let parent = ns.parent_of(ino);
+            let inherited = Some(self.class_of(ns, parent)?);
+            post.extend(self.reclassify_from(ns, ino, inherited)?);
         }
         self.log_records(post)?;
         if !trigger.is_empty() {

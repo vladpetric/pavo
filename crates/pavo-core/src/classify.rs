@@ -90,6 +90,20 @@ impl Classifier {
         self.tracked = None;
     }
 
+    /// The index changed: reloads it and returns the paths whose tracked
+    /// state changed, with whether each is a directory (files and the
+    /// directories above them count separately). Only these can change
+    /// class: a path's class depends on its own tracked state and on the
+    /// rules, and a directory's rules do not depend on the index. None when
+    /// no index was loaded before, so the old state is unknown.
+    pub fn reload_index(&mut self, read: &mut ReadFn) -> Option<Vec<(Vec<u8>, bool)>> {
+        let old = self.tracked.take()?;
+        let new = self.tracked(read);
+        let mut changed: Vec<(Vec<u8>, bool)> = old.files.symmetric_difference(&new.files).map(|p| (p.clone(), false)).collect();
+        changed.extend(old.dirs.symmetric_difference(&new.dirs).map(|p| (p.clone(), true)));
+        Some(changed)
+    }
+
     /// The ignore file governing `dir`'s subtree changed: drop the cached
     /// rule sets of `dir` and of every directory below it (each holds its
     /// ancestors' rules). The root's covers everything.

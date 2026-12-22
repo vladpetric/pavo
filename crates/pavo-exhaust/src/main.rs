@@ -28,6 +28,12 @@
 //! (operations toggle a name in it) and `.gitignore` lines may also negate
 //! (`!/a`), overriding it, as git does.
 //!
+//! With `EXHAUST_INDEX=1`, names can also be tracked: an operation toggles
+//! a name's path in `.git/index`, written as git does (`index.lock`, then a
+//! rename over the index), and start states have any set of the names
+//! tracked. A tracked path is never ignored; the recovered index must be
+//! the reference's.
+//!
 //! With `EXHAUST_EVICT=1`, every operation is followed by an eviction of
 //! everything (DESIGN.md §6.4). Writeback does not run here, so that stages
 //! the ignored files; after the clean unmount staging must be empty.
@@ -35,7 +41,7 @@
 //! Runs as root (trusted xattrs) on a filesystem with O_DIRECT, e.g. ext4.
 //! Usage: pavo-exhaust DIR MAXLEN [WORKER NWORKERS]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -92,10 +98,40 @@ enum Op {
     /// Replaces the empty directory with a symlink, or the symlink with an
     /// empty directory (directories only).
     DirLink,
+    /// Toggles the name's current path in `.git/index` (index mode only).
+    Track(usize),
 }
 
 fn evicting() -> bool {
     std::env::var("EXHAUST_EVICT").is_ok_and(|v| v == "1")
+}
+
+fn index_mode() -> bool {
+    std::env::var("EXHAUST_INDEX").is_ok_and(|v| v == "1")
+}
+
+/// A version 2 index listing `paths` (sorted), stat data and ids zero: the
+/// classifier reads only the paths.
+fn index_bytes(paths: &BTreeSet<String>) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(b"DIRC");
+    b.extend_from_slice(&2u32.to_be_bytes());
+    b.extend_from_slice(&(paths.len() as u32).to_be_bytes());
+    for p in paths {
+        let start = b.len();
+        b.extend_from_slice(&[0u8; 24]); // ctime, mtime, dev, ino
+        b.extend_from_slice(&0o100644u32.to_be_bytes());
+        b.extend_from_slice(&[0u8; 12]); // uid, gid, size
+        b.extend_from_slice(&[0u8; 20]); // object id
+        b.extend_from_slice(&(p.len().min(0xfff) as u16).to_be_bytes());
+        b.extend_from_slice(p.as_bytes());
+        let len = b.len() - start;
+        b.resize(start + (len + 8) / 8 * 8, 0);
+    }
+    let mut h = gix_hash::hasher(gix_hash::Kind::Sha1);
+    h.update(&b);
+    b.extend_from_slice(h.try_finalize().unwrap().as_slice());
+    b
 }
 
 fn two_sources() -> bool {
@@ -108,6 +144,9 @@ fn all_ops() -> Vec<Op> {
         v.extend([Op::Create(i), Op::Write(i), Op::Unlink(i), Op::Symlink(i), Op::Toggle(i), Op::Xattr(i)]);
         if two_sources() {
             v.push(Op::Exclude(i));
+        }
+        if index_mode() {
+            v.push(Op::Track(i));
         }
         if dirs() && i == 0 {
             v.extend([Op::ToggleDir, Op::ToggleDirE, Op::RenameDir, Op::DirLink]);
@@ -142,6 +181,8 @@ struct Model {
     dir_link: bool,
     next: u32,
     writes: u32,
+    /// Paths in `.git/index`.
+    tracked: BTreeSet<String>,
 }
 
 impl Model {
@@ -214,12 +255,25 @@ impl Model {
                     self.xattr.insert(f);
                 }
             }
+            Op::Track(i) => {
+                if blocked(i) {
+                    return false;
+                }
+                let p = path(i, self.dloc);
+                if !self.tracked.remove(&p) {
+                    self.tracked.insert(p);
+                }
+            }
         }
         true
     }
 
-    /// `.gitignore` overrides `info/exclude`.
+    /// `.gitignore` overrides `info/exclude`; a tracked path is never
+    /// ignored.
     fn ignored(&self, i: usize) -> bool {
+        if self.tracked.contains(&path(i, self.dloc)) {
+            return false;
+        }
         if i > 0 && (if self.dloc == 0 { self.dir_rule } else { self.dir_rule_e }) {
             return true;
         }
@@ -255,6 +309,8 @@ struct Start {
     ignored: u8,
     excl: u8,
     dir_rule: bool,
+    /// Names whose paths are in the index.
+    tracked: u8,
 }
 
 fn starts() -> Vec<Start> {
@@ -271,7 +327,9 @@ fn starts() -> Vec<Start> {
                     if dir_rule && !dirs() {
                         continue;
                     }
-                    v.push(Start { map, ignored, excl, dir_rule });
+                    for tracked in 0..if index_mode() { 8 } else { 1 } {
+                        v.push(Start { map, ignored, excl, dir_rule, tracked });
+                    }
                 }
             }
         }
@@ -296,6 +354,7 @@ impl Start {
             dir_link: false,
             next: 3,
             writes: 0,
+            tracked: (0..3).filter(|i| self.tracked & (1 << i) != 0).map(|i| path(i, 0)).collect(),
         };
         for i in 0..3 {
             if self.map[i] != 0 {
@@ -317,6 +376,9 @@ impl Start {
         let m = self.model();
         fs::write(dir.join(".gitignore"), m.rules()).unwrap();
         fs::write(dir.join(".git/info/exclude"), m.exclude()).unwrap();
+        if index_mode() {
+            fs::write(dir.join(".git/index"), index_bytes(&m.tracked)).unwrap();
+        }
         let mut first: HashMap<u8, PathBuf> = HashMap::new();
         for i in 0..3 {
             let ino = self.map[i];
@@ -399,6 +461,15 @@ fn run(fs: &Pavo, op: Op, m: &Model) -> Result<(), String> {
             }
         }
         Op::Exclude(_) => overwrite(fs, ".git/info/exclude", &m.exclude()),
+        Op::Track(_) => {
+            let git = ino(fs, ".git");
+            let (e, o) = fs
+                .create(&c, git, OsStr::new("index.lock"), 0o644, 0, (libc::O_RDWR | libc::O_CREAT | libc::O_EXCL) as u32)
+                .map_err(|e| format!("index.lock: {e:?}"))?;
+            fs.write(&c, e.attr.ino, o.fh, 0, &index_bytes(&m.tracked), 0, libc::O_RDWR as u32).map_err(|e| format!("write: {e:?}"))?;
+            let _ = fs.release(&c, e.attr.ino, o.fh, 0);
+            fs.rename(&c, git, OsStr::new("index.lock"), git, OsStr::new("index"), 0).map_err(|e| format!("rename: {e:?}"))
+        }
         Op::Xattr(i) => {
             let f = ino(fs, &name(i));
             if m.xattr.contains(&m.names[i].unwrap()) {
@@ -442,6 +513,9 @@ fn compare(dir: &Path, m: &Model, all: bool) -> Result<(), String> {
     }
     if exclude != m.exclude() {
         return Err(format!("info/exclude is {exclude:?}, want {:?}", m.exclude()));
+    }
+    if index_mode() && fs::read(dir.join(".git/index")).ok() != Some(index_bytes(&m.tracked)) {
+        return Err(format!("the index does not list {:?}", m.tracked));
     }
     if dirs() {
         // `/d/` does not match the symlink: it is always kept.

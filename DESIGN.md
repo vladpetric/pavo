@@ -288,9 +288,15 @@ data blocks but keeps its CRCs (0.1% of the data) and its metadata.
   the classifier).
 - **Invalidation needs no polling.** `pavod` is the filesystem, so it sees
   every write to a `.gitignore`, to `info/exclude`, and to the index (git
-  renames `index.lock` over it). Each such change drops the cached rules and
-  reclassifies every loaded node. (v0.1 reclassifies the whole loaded tree; a
-  diff of the tracked set would be cheaper.) The differential test in
+  renames `index.lock` over it). A rule file's change drops the cached
+  rules and reclassifies the subtree it governs (`info/exclude`: all of
+  it). An index change reloads the tracked set and reclassifies only the
+  loaded nodes at paths that entered or left it, and directories that
+  became or stopped being parents of tracked files (each with its subtree):
+  a path's class depends on its own tracked state and the rules, and no
+  directory's rules depend on the index. git rewrites the index on most
+  commands, usually with the same paths; walking the whole loaded tree
+  took 65 ms of every index write on the Linux tree. The differential test in
   `classify.rs` checks the classifier against `git check-ignore` on random
   rules and paths.
 - **Not yet:** `core.excludesFile`, linked worktrees, submodules.
@@ -754,6 +760,14 @@ found real bugs; their messages in the git log name them.
   a directory that can be renamed between `d` and `e`, each with a rule that
   can ignore it whole, and that, while empty, can be replaced by a symlink to
   `.` (which `/d/` does not match, and which no record may resolve through).
+  `EXHAUST_INDEX=1` adds the index: an operation toggles a name's path in
+  `.git/index`, written as git does (`index.lock`, then a rename over the
+  index), start states have any set of names tracked, a tracked name is
+  never ignored, and the recovered index must be exact. Clean at length 2
+  (1.68M cases, flat and with directories). With the index diff replaced by
+  an empty one, length 2 fails at once (an ignored file created, then
+  tracked, is lost in a crash); length 1 cannot see it, since tracking
+  alone changes no data.
   Clean as of the last run: length 3 with symlinks, single rule source
   (617k cases) and directories (2.1M); length 2, two rule sources (412k). With the ELOOP replay
   fix reverted, length 3 with symlinks fails at once. It found files reading their content through a lower

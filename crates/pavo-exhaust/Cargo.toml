@@ -9,5 +9,6 @@ publish = false
 
 [dependencies]
 libc.workspace = true
+gix-hash.workspace = true
 pavo-core = { path = "../pavo-core" }
 pavo-fuse = { path = "../pavo-fuse" }
