@@ -7,6 +7,9 @@
 # by serial: pavolog (log device), pavotest (xfstests TEST_DEV / lower fs),
 # pavoscratch (xfstests SCRATCH_DEV).
 #
+# PAVO_VM_JUMP=HOST reaches a VM that runs on another host, through ssh to it:
+# only ssh and scp-in then work here; the rest runs on that host.
+#
 # Usage: vm.sh create|start|stop|kill|status|ssh [cmd...]|scp-in SRC DEST
 set -euo pipefail
 
@@ -25,9 +28,15 @@ EMU_CPUS=${PAVO_VM_EMU_CPUS:-8}
 MEM=${PAVO_VM_MEM:-16G}
 MEM_MAX=${PAVO_VM_MEM_MAX:-20G}
 SMP=${PAVO_VM_SMP:-8,sockets=1,cores=4,threads=2}
+ROOT_SIZE=${PAVO_VM_ROOT_SIZE:-120G}
+LOG_SIZE=${PAVO_VM_LOG_SIZE:-16G}
+TEST_SIZE=${PAVO_VM_TEST_SIZE:-200G}
+SCRATCH_SIZE=${PAVO_VM_SCRATCH_SIZE:-200G}
+JUMP=${PAVO_VM_JUMP:-}
 
 ssh_opts=(-i "$SSH_KEY" -p "$SSH_PORT" -o BatchMode=yes -o StrictHostKeyChecking=accept-new
           -o UserKnownHostsFile="$VM_DIR/known_hosts" -o ConnectTimeout=5 -o ServerAliveInterval=15)
+[[ -n $JUMP ]] && ssh_opts+=(-J "$JUMP" -o HostKeyAlias="pavo-testvm-$JUMP")
 
 create() {
     mkdir -p "$VM_DIR"
@@ -36,10 +45,10 @@ create() {
         exit 1
     fi
     "$QEMU/qemu-img" convert -O qcow2 "$IMAGE" "$VM_DIR/root.qcow2"
-    "$QEMU/qemu-img" resize "$VM_DIR/root.qcow2" 120G
-    truncate -s 16G "$VM_DIR/log.raw"
-    truncate -s 200G "$VM_DIR/test.raw"
-    truncate -s 200G "$VM_DIR/scratch.raw"
+    "$QEMU/qemu-img" resize "$VM_DIR/root.qcow2" "$ROOT_SIZE"
+    truncate -s "$LOG_SIZE" "$VM_DIR/log.raw"
+    truncate -s "$TEST_SIZE" "$VM_DIR/test.raw"
+    truncate -s "$SCRATCH_SIZE" "$VM_DIR/scratch.raw"
     sed "s|@SSH_PUBKEY@|$(cat "$SSH_KEY.pub")|" "$here/user-data.in" > "$VM_DIR/user-data"
     printf 'instance-id: pavo-test-1\nlocal-hostname: pavo-test\n' > "$VM_DIR/meta-data"
     cloud-localds "$VM_DIR/seed.img" "$VM_DIR/user-data" "$VM_DIR/meta-data"
@@ -88,6 +97,11 @@ qmp() {
         sudo nc -U -q 2 "$VM_DIR/qmp.sock" > /dev/null
 }
 
+if [[ -n $JUMP && ${1:-} != ssh && ${1:-} != scp-in ]]; then
+    echo "vm.sh: run '${1:-}' on $JUMP itself" >&2
+    exit 2
+fi
+
 case ${1:-} in
     create) create ;;
     start) start ;;
@@ -107,7 +121,6 @@ case ${1:-} in
     reset) qmp system_reset ;;
     status) systemctl status "$UNIT" --no-pager | head -5 ;;
     ssh) shift; exec ssh "${ssh_opts[@]}" pavo@127.0.0.1 "$@" ;;
-    scp-in) shift; exec scp -i "$SSH_KEY" -P "$SSH_PORT" -o BatchMode=yes \
-                -o UserKnownHostsFile="$VM_DIR/known_hosts" "$1" "pavo@127.0.0.1:$2" ;;
+    scp-in) shift; exec scp "${ssh_opts[@]/#-p/-P}" "$1" "pavo@127.0.0.1:$2" ;;
     *) echo "usage: $0 create|start|stop|kill|reset|status|ssh [cmd...]|scp-in SRC DEST" >&2; exit 2 ;;
 esac
