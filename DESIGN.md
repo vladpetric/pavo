@@ -1020,15 +1020,22 @@ found real bugs; their messages in the git log name them.
   passed. With the tighter oracle: the crash test 300 rounds, the power-cut
   test 10 runs on ext4 and 25 of 25 on ZFS, pjdfstest 8798/8798, exhaust
   length 2 with the index, flat and with directories, 1.68M cases.
-  The syncfs costs about 5 ms each on the test VM's ZFS pool, all of it in
-  writeback: `order-bench.py`, 10,000 pre-PAVO files per phase, against
+  The syncfs itself is cheap, but on ZFS it slows writeback through the
+  checkpoints. `order-bench.py`, 10,000 pre-PAVO files per phase, against
   the build without it, 2 interleaved rounds, ops plus the draining
-  unmount. Hard-linking each file took 75.2 s against 19.0 s (10,015
+  unmount: hard-linking each file took 75.2 s against 19.0 s (10,015
   syncfs calls against 4), removing one name of each linked file 66.6 s
   against 17.9 s, 5,000 exchanges 42.5 s against 14.2 s, and removing
   plain files 19.2 s in both (no syncfs). The operations themselves ran as
-  fast in both builds (1.1 to 2.3 s); only the time for writeback to catch
-  up grew. git and the Linux build make few hard links and no exchanges.
+  fast in both builds (1.1 to 2.3 s). `perf trace` of the writeback thread
+  (2,000 links) shows where the time goes: the syncfs calls average
+  0.49 ms (a bare xattr-plus-syncfs takes 0.37 ms on that pool, 0.11 ms on
+  the development host's), and most of the rest is the checkpoint's wait
+  for the open txg to sync, which on an idle pool takes up to
+  `zfs_txg_timeout` (5 s) while writeback applies nothing: 26 s of 20 ms
+  polls with the syncfs, 18 s without. Slower batches cross the 500 ms
+  checkpoint interval more often, so they wait more often. The wait, not
+  the syncfs, is what to fix (the checkpoint need not stall writeback).
 - **Test host.** A VM on the development host (`scripts/testvm/vm.sh`).
 
 ## 14. Kernel feature check (`pavo-probe`)
