@@ -894,6 +894,12 @@ found real bugs; their messages in the git log name them.
   sequential writes take 0.03 s through PAVO, so the gap is elsewhere, to
   be profiled). A status pays it whenever it rewrites the index, so a
   benchmark must not switch `core.untrackedCache` between runs.
+  Reclassifying only the paths an index change moved (§7) took an index
+  write (`git update-index --force-write-index`) from 0.299 s to 0.188 s,
+  against 0.054 s natively; warm status went from 0.096 s to 0.082 s, inside
+  the spread between rounds (0.072 and 0.092 s). Native, the build before
+  and the build after interleaved, 2 rounds of 5 each, means; kernel 7.0,
+  no test campaigns running.
 - **Passthrough** (§12, `passthrough.sh`, at `serve`). pavod's view while
   a passthrough writer is open (size, truncate, lseek over a hole, a
   second open, mmap); unlink and rename while open; no stale page cache
