@@ -381,6 +381,8 @@ def run_op(root, op):
         elif k == "ignore-clear":
             with open(j(".gitignore"), "wb"):
                 pass
+        elif k == "sleep":  # only in pcut's scenarios
+            time.sleep(op[1])
         elif k == "syncfs":
             fd = os.open(root, os.O_RDONLY)
             try:

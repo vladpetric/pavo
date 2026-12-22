@@ -98,6 +98,29 @@ SCENARIOS = {
         ("write", "b/q", 0, 20000, 4),
         ("rename", "b/q", "b/q2"),
     ],
+    # ZFS's intent-log replay can grow a file to its block boundary (OpenZFS
+    # PR #19274: a logged write of 32 KiB or more into a last block that is
+    # partly used). Replaying the file's records puts the size back, but only
+    # at the path they name, which each file here has left: by a rename, an
+    # exchange, and the removal of the name it was written by. The files must
+    # be on disk first: run with --txg-timeout 1, which the sleep outlasts
+    # (it runs twice, on the mount and on the reference).
+    "eof-moved": [
+        ("write", "a/p", 0, 60000, 1),
+        ("write", "a/q", 0, 60000, 3),
+        ("create", "b/r", 0o644),
+        ("write", "a/s", 0, 60000, 5),
+        ("link", "a/s", "b/s2"),
+        ("sleep", 2),
+        ("write", "a/p", 8192, 40000, 2),
+        ("rename", "a/p", "b/p2"),
+        ("write", "a/q", 8192, 40000, 4),
+        ("rename2", "a/q", "b/r", ct.RENAME_EXCHANGE),
+        ("write", "a/s", 8192, 40000, 6),
+        ("unlink", "a/s"),
+        ("write", "a/t", 0, 20000, 7),
+        ("rename", "a/t", "b/t2"),
+    ],
 }
 
 
@@ -416,8 +439,14 @@ def main():
     ap.add_argument("--cuts", type=int, default=60)
     ap.add_argument("--runs", type=int, default=1)
     ap.add_argument("--debug-cut", type=int, default=None)
+    ap.add_argument("--txg-timeout", type=int, default=None,
+                    help="ZFS: seconds between txg syncs. A checkpoint on ZFS completes with a txg, by default every "
+                         "5 s, so a short run sees none complete before its unmount")
     ap.add_argument("--scenario", choices=sorted(SCENARIOS), default=None)
     a = ap.parse_args()
+    if a.txg_timeout is not None:
+        with open("/sys/module/zfs/parameters/zfs_txg_timeout", "w") as f:
+            f.write(str(a.txg_timeout))
     seed0 = a.seed if a.seed is not None else random.randrange(1 << 30)
     for r in range(a.runs):
         if run(seed0 + r, a.ops, a.cuts, a.debug_cut, a.scenario):

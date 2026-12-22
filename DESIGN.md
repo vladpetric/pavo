@@ -415,6 +415,12 @@ change was made, so applied in order each one finds the right object.
   written, and the next grew the file back zero-filled. The crash test
   found that three times in some 340 rounds: a write crossing a page
   boundary, then a hard link renamed or removed (which sets the mark).
+  None of this reaches a file that has left the path its records name, so
+  before a changed file moves or loses a name, writeback on ZFS sets it to
+  the size it has (`Lower::log_size`, which puts the mtime and file
+  capabilities back). The size change follows the writes in the intent
+  log, whose replay then ends at the right size (`pcut.py --scenario
+  eof-moved`).
 - **Checkpoint.** Every 4096 records or 500 ms: `syncfs(lower)`, then the
   superblock's checkpoint advances, freeing log space. On ZFS, syncfs only
   commits the intent log, so the checkpoint also waits until the pool has

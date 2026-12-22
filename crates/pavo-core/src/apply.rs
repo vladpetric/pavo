@@ -138,10 +138,11 @@ fn sync_file(lower: &Lower, dir: BorrowedFd, name: &CStr, obj: Obj, dirty: &Dirt
     if dirty.contains(obj) && kind == libc::S_IFREG {
         // SAFETY: valid C string and descriptor.
         let fd = sys::cvt(unsafe {
-            libc::openat(std::os::fd::AsRawFd::as_raw_fd(&dir), name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            libc::openat(std::os::fd::AsRawFd::as_raw_fd(&dir), name.as_ptr(), libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         })?;
         // SAFETY: fresh descriptor we own.
         let fd: OwnedFd = unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) };
+        lower.log_size(dir, name, fd.as_fd(), &st)?;
         sys::fdatasync(fd.as_fd())?;
     }
     let size = (kind == libc::S_IFREG).then_some(st.st_size as u64);

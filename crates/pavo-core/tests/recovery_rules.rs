@@ -281,3 +281,49 @@ fn xattr_get(p: &std::path::Path, name: &str) -> Option<Vec<u8>> {
 fn cpath(p: &std::path::Path) -> std::ffi::CString {
     std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap()
 }
+
+/// Before a changed file moves, writeback on ZFS sets its size anew
+/// (`Lower::log_size`), which must cost it neither its mtime nor its file
+/// capabilities: an installer writes a file, sets them, and renames it.
+/// Only says something with PAVO_TEST_DIR on ZFS.
+#[test]
+fn moved_file_keeps_mtime_and_capabilities() {
+    use std::os::unix::fs::MetadataExt;
+    if !root() {
+        return;
+    }
+    let dir = scratch("logsize");
+    std::fs::write(dir.join("lower/a"), b"base").unwrap();
+    let obj = Obj { id: 9, base: true };
+    // VFS_CAP_REVISION_2, cap_net_raw+ep.
+    let caps = [1, 0, 0, 2, 0, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mtime = Time { sec: 1_000_000_000, nsec: 5 };
+    writeback_then_replay(
+        &dir,
+        vec![
+            Record::Write { path: "a".into(), obj, offset: 0, mtime, data: b"new data".to_vec(), size: Some(8) },
+            Record::SetXattr { path: "a".into(), obj, name: b"security.capability".to_vec(), value: caps.to_vec() },
+            Record::Rename {
+                from: "a".into(),
+                to: "b".into(),
+                obj,
+                replaced: None,
+                exchange: false,
+                moves_dir: false,
+                from_parent_mtime: Time::default(),
+                to_parent_mtime: Time::default(),
+            },
+        ],
+    );
+    let b = dir.join("lower/b");
+    assert_eq!(std::fs::read(&b).unwrap(), b"new data");
+    let m = std::fs::metadata(&b).unwrap();
+    assert_eq!((m.mtime(), m.mtime_nsec()), (1_000_000_000, 5));
+    let mut buf = [0u8; 64];
+    let p = std::ffi::CString::new(b.to_str().unwrap()).unwrap();
+    // SAFETY: valid C strings; the size bounds the write.
+    let n = unsafe { libc::getxattr(p.as_ptr(), c"security.capability".as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    assert_eq!(n, 20, "{}", std::io::Error::last_os_error());
+    assert_eq!(buf[..20], caps);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

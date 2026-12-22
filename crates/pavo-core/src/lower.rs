@@ -18,6 +18,7 @@ pub const ID_XATTR: &CStr = c"trusted.pavo.id";
 pub const LSN_XATTR: &CStr = c"trusted.pavo.lsn";
 /// On `.pavo`: one past the LSN of the last namespace record writeback
 /// applied; every namespace record below it is in the lower filesystem.
+const CAPS_XATTR: &CStr = c"security.capability";
 /// Where older lowers kept the applied marker; still read.
 pub const APPLIED_XATTR: &CStr = c"trusted.pavo.applied";
 /// The applied marker: an empty file `.pavo/applied.<LSN, 16 hex digits>`.
@@ -230,6 +231,25 @@ impl Lower {
             sys::syncfs(self.root_rd.as_fd())?;
         }
         Ok(())
+    }
+
+    /// Before the file `dir/name`, open as `fd`, leaves its path with data
+    /// changed since the last checkpoint: on ZFS, sets it to the size it
+    /// has. ZFS's intent-log replay may grow a file to its block boundary
+    /// (`fix_size` in apply.rs), and no record names the file where it is
+    /// going. A size change goes into the intent log after the writes, so
+    /// their replay ends at the right size by itself. It also touches the
+    /// mtime and drops file capabilities, which are put back.
+    pub fn log_size(&self, dir: BorrowedFd, name: &CStr, fd: BorrowedFd, st: &libc::stat) -> io::Result<()> {
+        if self.zfs_pool.is_none() {
+            return Ok(());
+        }
+        let caps = sys::getxattrat(dir, name, CAPS_XATTR)?;
+        sys::ftruncate(fd, st.st_size as u64)?;
+        if let Some(v) = caps {
+            sys::setxattrat(dir, name, CAPS_XATTR, &v, 0)?;
+        }
+        sys::utimensat(fd, c"", None, Some((st.st_mtime, st.st_mtime_nsec as _)))
     }
 
     pub fn bind_log(&self, uuid: [u8; 16]) {
