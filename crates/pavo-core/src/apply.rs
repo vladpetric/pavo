@@ -44,7 +44,8 @@
 //!    The mark, like an id stamp, must be durable no later than the namespace
 //!    change it precedes: a plain rename takes its own object's xattrs along
 //!    on every filesystem PAVO supports, anything else (a remove, a link, an
-//!    exchange, the object a rename replaces) goes through
+//!    exchange, the object a rename replaces, a directory a create takes
+//!    over in place) goes through
 //!    `Lower::order_xattrs` first.
 //!
 //! Objects are identified by `trusted.pavo.id`. Objects PAVO creates carry it
@@ -331,13 +332,17 @@ fn apply_one(lower: &Lower, lsn: u64, rec: &Record, dirty: &Dirty) -> io::Result
                             }
                         }
                     }
-                    Lower::set_id(dir.as_fd(), &name, obj.id)?;
                     let dfd = std::os::fd::AsRawFd::as_raw_fd(&dir);
                     // SAFETY: valid C string and descriptor.
                     sys::cvt(unsafe { libc::fchownat(dfd, name.as_ptr(), *uid, *gid, libc::AT_SYMLINK_NOFOLLOW) })?;
                     // SAFETY: as above.
                     sys::cvt(unsafe { libc::fchmodat(dfd, name.as_ptr(), *mode & 0o7777, 0) })?;
                     sys::utimensat(dir.as_fd(), &name, None, Some((mtime.sec, mtime.nsec)))?;
+                    // The id last: with it, a replay takes the directory as
+                    // created and leaves it alone. And before the marker,
+                    // since no rename carries this id along (rule 4).
+                    Lower::set_id(dir.as_fd(), &name, obj.id)?;
+                    lower.order_xattrs()?;
                     set_dir_mtime(lower, path, *parent_mtime)?;
                     return Ok(Applied);
                 }

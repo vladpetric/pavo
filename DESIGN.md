@@ -396,6 +396,11 @@ change was made, so applied in order each one finds the right object.
      fdatasynced or renamed that file, which commits its earlier xattrs; the
      syncfs stays there as defence, at the cost of one syncfs per such
      operation on ZFS.
+     A create that takes over a directory in place (one that was ignored
+     and is kept again) needs it as well: no rename carries the new id, and
+     without it recovery took the directory for another object and dropped
+     its later mode and xattr changes. The id is set last, so a takeover cut
+     short is done again (`pcut.py --scenario retrack-dir`).
 - **Sizes.** Write and fallocate records carry the file's size after them,
   and applying one (in writeback or replay) puts the lower file at that
   size if it is not. It always is, unless the lower filesystem grew it

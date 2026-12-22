@@ -80,6 +80,24 @@ SCENARIOS = {
         ("write", "f0", 0, 3000, 5),
         ("rename", "f0", "b/f0"),
     ],
+    # A directory that was ignored and is kept again: its create record takes
+    # over the directory already in the lower filesystem, in place, so no
+    # rename carries its new id into the intent log. The next moved file's
+    # fdatasync commits the applied marker; without the id, recovery takes
+    # the directory for another object and drops its later records.
+    "retrack-dir": [
+        ("ignore-add", "c/"),
+        ("setxattr", "a/c", "user.b", b"\xbe\xef\xe0"),
+        ("chmod", "a/c", 0o750),
+        ("ignore-clear",),
+        ("create", "a/p", 0o644),
+        ("write", "a/p", 0, 20000, 1),
+        ("rename", "a/p", "b/p2"),
+        ("setxattr", "a/c", "user.c", b"after"),
+        ("create", "b/q", 0o644),
+        ("write", "b/q", 0, 20000, 4),
+        ("rename", "b/q", "b/q2"),
+    ],
 }
 
 
