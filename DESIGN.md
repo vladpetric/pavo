@@ -967,8 +967,14 @@ found real bugs; their messages in the git log name them.
 
     The build is at +16% over native; warm status matches it (the kernel
     keeps PAVO's entries and attributes for a day).
-  ZFS: see Lower filesystems. Not yet measured: tmpfs and overlayfs as
-  controls, bigger
+    What an in-kernel stacking filesystem costs on the same build (the
+    `ovl` arm, overlayfs over the same tree; 3 interleaved rounds, on
+    7.3.10): native 94.1 s, overlayfs 95.1 s (+1%), PAVO 114.0 s (+21%).
+    Overlayfs does none of PAVO's logging or checksums, so it is a floor,
+    but build outputs are not logged either: most of PAVO's overhead here
+    must be the round trips to user space, 7.7M of some 8.5M of them OPEN
+    and RELEASE.
+  ZFS: see Lower filesystems. Not yet measured: tmpfs as a control, bigger
   repositories, other builds.
 
   Checkouts (`bench.sh checkout`): the tree also committed as Linux

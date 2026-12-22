@@ -13,6 +13,9 @@
 #   bench.sh checkout-setup   add the second commit (after setup)
 #   bench.sh checkout [REPS]  results to /var/tmp/bench/checkout.tsv
 # ARMS picks the arms (as named below), CK_WORKERS git's checkout.workers.
+# The ovl arm is the kernel's overlayfs over the same tree (no PAVO): what an
+# in-kernel stacking filesystem costs. Its upper layer is a fresh ext4 on the
+# scratch disk, the same kind of disk as the lower one.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 C=$here/pavo-ctl.sh
@@ -30,6 +33,17 @@ since() { awk -v a="$1" -v b="$(now)" 'BEGIN { printf "%.3f", b - a }'; }
 drop() { sync; echo 3 > /proc/sys/vm/drop_caches; }
 # Sectors written to the log device so far.
 logw() { awk -v d="$(basename "$(readlink -f "$LOG_DEV")")" '$3 == d { print $10 }' /proc/diskstats; }
+S=${SCRATCH_DEV:-/dev/disk/by-id/virtio-pavoscratch}
+ovl_mount() {
+    # The crash tests use this disk for their reference tree.
+    if findmnt -S "$S" > /dev/null; then echo "bench: $S is mounted (a crash test?)" >&2; exit 1; fi
+    mkfs.ext4 -q -F "$S"
+    mkdir -p /mnt/ovl-up "$M"
+    mount "$S" /mnt/ovl-up
+    mkdir /mnt/ovl-up/u /mnt/ovl-up/w
+    mount -t overlay overlay -o "lowerdir=$L,upperdir=/mnt/ovl-up/u,workdir=/mnt/ovl-up/w" "$M"
+}
+ovl_umount() { umount "$M"; umount /mnt/ovl-up; }
 mib() { awk -v a="$1" -v b="$(logw)" 'BEGIN { printf "%.1f", (b - a) * 512 / 1048576 }'; }
 
 case ${1:-} in
@@ -66,6 +80,7 @@ case ${1:-} in
                     pavo-serve-nopt) "$C" mount -o integrity=serve,passthrough=off; dir=$M ;;
                     pavo-serve-classic) "$C" mount -o integrity=serve,uring=off; dir=$M ;;
                     pavo-full) "$C" mount -o integrity=full; dir=$M ;;
+                    ovl) ovl_mount; dir=$M ;;
                 esac
                 drop
                 t=$(now); (cd "$dir" && git status --short > /dev/null); s_cold=$(since "$t")
@@ -75,7 +90,9 @@ case ${1:-} in
                 build=$(since "$t")
                 t=$(now); (cd "$dir" && git status --short > /dev/null); s_after=$(since "$t")
                 um=0
-                if [[ $arm != native ]]; then
+                if [[ $arm == ovl ]]; then
+                    t=$(now); ovl_umount; um=$(since "$t")
+                elif [[ $arm != native ]]; then
                     t=$(now); "$C" umount; um=$(since "$t")
                 fi
                 echo -e "$rep\t$arm\t$s_cold\t$s_warm\t$build\t$s_after\t$um" | tee -a "$out"
