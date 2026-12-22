@@ -1020,6 +1020,15 @@ found real bugs; their messages in the git log name them.
   passed. With the tighter oracle: the crash test 300 rounds, the power-cut
   test 10 runs on ext4 and 25 of 25 on ZFS, pjdfstest 8798/8798, exhaust
   length 2 with the index, flat and with directories, 1.68M cases.
+  The syncfs costs about 5 ms each on the test VM's ZFS pool, all of it in
+  writeback: `order-bench.py`, 10,000 pre-PAVO files per phase, against
+  the build without it, 2 interleaved rounds, ops plus the draining
+  unmount. Hard-linking each file took 75.2 s against 19.0 s (10,015
+  syncfs calls against 4), removing one name of each linked file 66.6 s
+  against 17.9 s, 5,000 exchanges 42.5 s against 14.2 s, and removing
+  plain files 19.2 s in both (no syncfs). The operations themselves ran as
+  fast in both builds (1.1 to 2.3 s); only the time for writeback to catch
+  up grew. git and the Linux build make few hard links and no exchanges.
 - **Test host.** A VM on the development host (`scripts/testvm/vm.sh`).
 
 ## 14. Kernel feature check (`pavo-probe`)
