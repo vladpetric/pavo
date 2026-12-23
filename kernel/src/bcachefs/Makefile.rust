@@ -1,0 +1,536 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# bcachefs's Rust, for the kernel build; included from fs/Makefile. cargo
+# builds our crate, mod.rs, and the crates it depends on, which rust.o links
+# into bcachefs.ko. It include!s the bindings to the kernel APIs
+# kernel::bindings doesn't cover (rust/bindings.rs), with C wrappers for those
+# that are static inlines (rust/extern.c): codegen.rs, the kernel's counterpart
+# of bcachefs-shim, built and run as a host tool.
+#
+# It builds against the kernel's own Rust, or failing that our vendored copy
+# (Makefile.rust.vendor); failing both, say why. BCACHEFS_RUST_VENDOR=1 forces
+# the vendored one, for testing.
+
+CARGO ?= cargo
+bch-cargo-target := $(abspath $(obj)/cargo-target)
+
+# In a tree install_dkms made, the crates cargo builds ours from are vendored
+# beside them (dkms/install.rs: vendor()), and built from offline: the source
+# replacements it wrote, for the directory where the tree is now.
+bch-cargo-vendor := $(wildcard $(abspath $(src)/../cargo-vendor))
+bch-cargo-vendor-env := $(if $(bch-cargo-vendor),CARGO_HOME='$(abspath $(obj)/cargo-home)')
+bch-cargo-vendor-flags := $(if $(bch-cargo-vendor),--offline \
+	--config '$(abspath $(src)/../cargo-vendor.toml)' \
+	--config 'source.vendored-sources.directory="$(bch-cargo-vendor)"')
+
+# bindgen: its CLI at the version Cargo.lock has (os/linux_kernel/bindgen), not
+# the distro's - a bindgen we haven't built with can get a struct's layout
+# wrong, and nothing notices (0.73: task_struct). Built now, not as a target,
+# as the kernel's rust_is_available.sh checks the bindgen we'll use
+# (rust-available.sh). cargo leaves the binary alone when nothing changed.
+bch-bindgen-src := $(abspath $(src)/../os/linux_kernel/bindgen)
+BINDGEN := $(bch-cargo-target)/release/bcachefs-bindgen
+
+ifneq ($(.DEFAULT_GOAL),__clean)
+$(shell env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS RUSTC='$(HOSTRUSTC)' $(bch-cargo-vendor-env) \
+	$(CARGO) build --quiet --release --locked --target-dir '$(bch-cargo-target)' \
+	--manifest-path '$(bch-bindgen-src)/Cargo.toml' $(bch-cargo-vendor-flags) >&2)
+endif
+
+# It loads libclang at run time, from where distros install it. NixOS installs
+# it nowhere it looks - the distro's bindgen links it instead - but clang knows
+# where, and prints the bare name when it doesn't.
+ifndef LIBCLANG_PATH
+bch-libclang := $(filter /%,$(shell $(if $(CONFIG_CC_IS_CLANG),$(CC),clang) -print-file-name=libclang.so 2>/dev/null))
+bch-bindgen-env := $(if $(bch-libclang),LIBCLANG_PATH='$(dir $(abspath $(bch-libclang)))')
+endif
+
+# Can we build against the kernel's Rust, or our own? "y", or why not.
+bch-rust-available = $(shell RUSTC='$(RUSTC)' HOSTRUSTC='$(HOSTRUSTC)'	\
+	BINDGEN='$(BINDGEN)' CARGO='$(CARGO)' CC='$(CC)' KERNEL_SRC='$(srctree)' \
+	KERNEL_OBJ='$(objtree)' CONFIG_RUSTC_VERSION='$(CONFIG_RUSTC_VERSION)' \
+	RUST_LIB_SRC='$(RUST_LIB_SRC)'						\
+	RUSTC_MIN=1.89.0 $(CONFIG_SHELL) $(src)/scripts/rust-available.sh $(1))
+
+# Why the kernel's Rust can't be used, or empty.
+ifndef CONFIG_RUST
+bcachefs-kernel-rust-why := kernel $(KERNELVERSION) was built without CONFIG_RUST
+else ifeq ($(BCACHEFS_RUST_VENDOR),1)
+bcachefs-kernel-rust-why := vendored Rust forced with BCACHEFS_RUST_VENDOR=1
+else ifdef KBUILD_EXTMOD
+bcachefs-kernel-rust-why := $(filter-out y,$(call bch-rust-available,kernel))
+# --target: on x86 a generated scripts/target.json, which headers may lack.
+bcachefs-kernel-rust-target := $(patsubst --target=%,%,$(filter --target=%.json,$(KBUILD_RUSTFLAGS)))
+ifeq ($(bcachefs-kernel-rust-why),)
+bcachefs-kernel-rust-why := $(if $(filter-out $(wildcard $(bcachefs-kernel-rust-target)),$(bcachefs-kernel-rust-target)),missing $(bcachefs-kernel-rust-target))
+endif
+
+# The kernel's own Rust from 7.4, the vendored stack's version: an older one
+# may lack what we build against - kernel::sync::srcu is 7.3's, zerocopy
+# 7.2's - and the vendored stack is used.
+ifeq ($(bcachefs-kernel-rust-why),)
+bcachefs-kernel-rust-why := $(if $(filter y,$(shell [ $(VERSION) -gt 7 ] || [ $(VERSION) -eq 7 -a $(PATCHLEVEL) -ge 4 ] && echo y)),,kernel $(KERNELVERSION)'s Rust is older than 7.4)
+endif
+
+# Paranoid FineIBT (x86; cfi=auto on IBT hardware without FRED) rewrites each
+# kCFI indirect call site as 20 bytes, taking the thunk call to be 6, as
+# -mindirect-branch-cs-prefix makes C's. The kernel passes rustc no equivalent
+# (as of 7.3), so Rust's are 5 and the byte after each is clobbered at boot,
+# vmlinux's own core::fmt included. The vendored stack is built with
+# -Zindirect-branch-cs-prefix, and doesn't call into the kernel's Rust.
+ifeq ($(bcachefs-kernel-rust-why),)
+ifdef CONFIG_FINEIBT
+bcachefs-kernel-rust-why := $(if $(filter -Zindirect-branch-cs-prefix,$(KBUILD_RUSTFLAGS)),,kernel $(KERNELVERSION)'s Rust is built without -Zindirect-branch-cs-prefix and breaks under paranoid FineIBT)
+endif
+endif
+endif
+
+# A reason a line, the probes' "; "-separated ones split.
+define bch-newline
+
+
+endef
+bch-reasons = $(subst ; ,$(bch-newline)    ,$(1))
+
+ifneq ($(bcachefs-kernel-rust-why),)
+bcachefs-vendor-rust-probe := $(call bch-rust-available,vendored)
+ifeq ($(bcachefs-vendor-rust-probe),y)
+bcachefs-vendor-rust := y
+ifneq ($(.DEFAULT_GOAL),__clean)
+$(info bcachefs: building its own copy of the kernel's Rust, as it can't use the kernel's: $(bcachefs-kernel-rust-why))
+endif
+else ifneq ($(.DEFAULT_GOAL),__clean)
+# (Not on clean: kbuild reads this then without the kernel config.) Both
+# reasons: "no CONFIG_RUST" alone sends people asking their distro for it,
+# when installing rust-src may be all that's needed - once, where they're one.
+ifeq ($(bcachefs-kernel-rust-why),$(bcachefs-vendor-rust-probe))
+$(info bcachefs requires Rust, and can't build with the kernel's or its own:$(bch-newline)    $(call bch-reasons,$(bcachefs-vendor-rust-probe)))
+else
+$(info bcachefs requires Rust, and can't build with the kernel's:$(bch-newline)    $(call bch-reasons,$(bcachefs-kernel-rust-why)))
+$(info or with its own copy of it:$(bch-newline)    $(call bch-reasons,$(bcachefs-vendor-rust-probe)))
+endif
+$(error bcachefs requires Rust: see above)
+endif
+endif
+
+# Where the leaf crates find core: the kernel's, or the vendored stack's - never
+# both, or rustc may pick a stale one (E0464).
+bch-rust-L := -L$(abspath $(objtree))/rust
+
+# bindgen has to see the headers as the C build does, or struct layouts diverge
+# silently (-fplan9-extensions changes struct filename): so the kernel's full
+# C flags, less the ones libclang can't parse.
+# That list is rust/Makefile's bindgen_skip_c_flags, which isn't reachable
+# out-of-tree - keep it in sync - plus flags newer than the libclang bindgen
+# loads may be: the kernel's own bindgen assumes a libclang the version of its
+# clang, a DKMS build can't. -fms-anonymous-structs (clang 23) becomes
+# -fms-extensions, as the kernel builds with on compilers without it.
+#
+# Also dropped: $(CC_FLAGS_LTO), whose -fvisibility=hidden makes bindgen skip
+# every extern; -funsigned-char, so char binds as c_char, as in userspace. -w:
+# CONFIG_WERROR, and clang's noise on kernel headers. No NOSTDINC_FLAGS: libclang
+# brings its own freestanding headers. -D__BINDGEN__ as the kernel's bindgen
+# sets it; -DRUST_BINDGEN swaps DECLARE_FLEX_ARRAY for a layout-identical s[0].
+bcachefs-codegen-skip-cflags := \
+	-mno-fp-ret-in-387 -mpreferred-stack-boundary=% \
+	-mskip-rax-setup -mgeneral-regs-only -msign-return-address=% \
+	-mindirect-branch=thunk-extern -mindirect-branch-register \
+	-mfunction-return=thunk-extern -mrecord-mcount -mabi=lp64 \
+	-mindirect-branch-cs-prefix -mstack-protector-guard% -mtraceback=no \
+	-mno-pointers-to-nested-functions -mno-string \
+	-mno-strict-align -mstrict-align -mdirect-extern-access \
+	-mexplicit-relocs -mno-check-zero-division \
+	-fconserve-stack -falign-jumps=% -falign-loops=% \
+	-femit-struct-debug-baseonly -fno-ipa-cp-clone -fno-ipa-sra \
+	-fno-partial-inlining -fplugin-arg-arm_ssp_per_task_plugin-% \
+	-fno-reorder-blocks -fno-allow-store-data-races -fasan-shadow-offset=% \
+	-fzero-call-used-regs=% -fno-stack-clash-protection \
+	-fno-inline-functions-called-once -fsanitize=bounds-strict \
+	-fstrict-flex-arrays=% -fmin-function-alignment=% \
+	-fzero-init-padding-bits=% -mno-fdpic \
+	-fdiagnostics-show-context -fdiagnostics-show-context=% \
+	--param=% --param asan-% -fno-isolate-erroneous-paths-dereference \
+	-ffixed-r2 -mmultiple -mno-readonly-in-sdata \
+	-fdiagnostics-show-inlining-chain \
+	$(CC_FLAGS_LTO)
+
+# For cross builds, compute a target to pass to bindgen. We cannot use kernel's
+# per-arch BINDGEN_TARGET table as it isn't reachable from here (or from an
+# out-of-tree build). Instead of duplicating it, under LLVM=1, --target is
+# already in $(KBUILD_CPPFLAGS) and thus there's nothing to add.
+# For GCC, query the target from the cross compiler. The GCC target triple is
+# sometimes different from LLVM, but it is good enough for bindgen/libclang
+# for all supported arches. Only when cross compiling: a native build's target
+# is the host's, which bindgen defaults to, and a distro GCC's own triple
+# (x86_64-redhat-linux, x86_64-pc-linux-gnu, ...) is one more thing that could
+# go wrong in the build every DKMS install does.
+bcachefs-codegen-target := $(if $(CONFIG_CC_IS_CLANG),,$(if $(CROSS_COMPILE),--target=$(shell $(CC) -dumpmachine)))
+
+bcachefs-codegen-cflags := \
+	$(LINUXINCLUDE) $(KBUILD_CPPFLAGS) \
+	$(patsubst -fms-anonymous-structs,-fms-extensions, \
+		$(filter-out -funsigned-char $(bcachefs-codegen-skip-cflags),$(KBUILD_CFLAGS))) \
+	$(bcachefs-config-cppflags) \
+	-I$(src) -I$(obj)/rust -include $(srctree)/include/linux/compiler_types.h \
+	-w -D__BINDGEN__ -DRUST_BINDGEN $(bcachefs-codegen-target)
+
+ifdef CONFIG_GCC_PLUGIN_LATENT_ENTROPY
+bcachefs-codegen-cflags += $(DISABLE_LATENT_ENTROPY_PLUGIN)
+endif
+
+# Types from outside fs/ are blocklisted, and come from kernel::bindings (as
+# userspace gets them from bcachefs-shim).
+bcachefs-codegen-blocklist := \
+	$(srctree)/include:$(objtree)/include:$(srctree)/arch/$(SRCARCH)/include:$(objtree)/arch/$(SRCARCH)/include
+
+# The codegen tool: plain host rustc, linked with $(HOSTCC) as kbuild's host
+# Rust is. codegen_main.rs include!s codegen.rs.
+quiet_cmd_bch_codegen_host = HOSTRUSTC $@
+      cmd_bch_codegen_host = $(HOSTRUSTC) --edition 2024 -O \
+	-Clinker-flavor=gcc -Clinker=$(HOSTCC) $< -o $@
+
+$(obj)/codegen: $(src)/../os/linux_kernel/codegen_main.rs $(src)/../os/linux_kernel/codegen.rs FORCE
+	$(call if_changed,bch_codegen_host)
+
+# The clang flags go after --, as separate words, exactly as the C compile gets
+# them: quoting them as one argument breaks flags with embedded quotes (arm64's
+# -DARM64_ASM_ARCH='"armv8.5-a"').
+#
+# We do not pass codegen tool's own --target, since non-empty clang driver args
+# always override it.
+quiet_cmd_bch_codegen = CODEGEN $(obj)/rust
+      cmd_bch_codegen = BINDGEN='$(BINDGEN)' $(bch-bindgen-env) $(obj)/codegen --out $(obj)/rust \
+	--blocklist '$(bcachefs-codegen-blocklist)' \
+	-- $(bcachefs-codegen-cflags)
+
+# The headers under fs/ it binds are prerequisites: if_changed ignores FORCE,
+# so an edit to one wouldn't otherwise regenerate the bindings. (Kernel-header
+# edits ride in via a cflags or tool change, or a full rebuild.)
+$(obj)/rust/bindings.rs: $(obj)/codegen $(BINDGEN) $(src)/../os/linux_kernel/codegen.h \
+			 $(src)/../os/linux_kernel/shim.h \
+			 $(src)/../os/linux_kernel/pf_memalloc.h FORCE
+	$(call if_changed,bch_codegen)
+
+# extern.c, from the same run: bindgen's wrappers have no prototypes, and its
+# warnings shouldn't fail CONFIG_WERROR builds - it's generated code (#819).
+$(obj)/rust/extern.c: $(obj)/rust/bindings.rs ;
+CFLAGS_rust/extern.o += -Wno-missing-prototypes -Wno-missing-declarations \
+			-Wno-error
+
+# A section per function - and per datum - in every Rust object, for rust.o's
+# section GC (below): kbuild builds modules' Rust without.
+bch-rust-gc-flags := -Zfunction-sections=y
+
+# mod.rs tests cfg(kernel), to take the kernel-compat types from the kernel
+# crate (userspace has bcachefs-shim), and __KERNEL__, as C does.
+RUSTFLAGS_mod.o += --cfg kernel --cfg __KERNEL__ $(bch-rust-gc-flags)
+
+# memcpy() as an inline rep movsb: the kernel's is one, behind a call and a
+# return thunk.
+ifdef CONFIG_X86_64
+RUSTFLAGS_mod.o += -Ctarget-feature=+fsrm -Cllvm-args=-x86-use-fsrm-for-memcpy
+endif
+
+# What leads only to a cold call - a panic's message formatted, an expect(),
+# a failed bounds check, invariant_failed() - out of the function it's in, into
+# one of its own in .text.unlikely: the code that runs is denser.
+RUSTFLAGS_mod.o += -Cllvm-args=-hot-cold-split=true
+
+# mod.rs's auto_traits, negative_impls, min_specialization, rustc_attrs,
+# context_ext, local_waker, type_alias_impl_trait, async_fn_traits,
+# unboxed_closures, allocator_api, marker_trait_attr, with_negative_coherence,
+# unsize, coerce_unsized, const_type_name, ptr_metadata, layout_for_ptr,
+# nonzero_internals (types.rs's Biased) and core_intrinsics (for
+# bch_return_address), which kbuild's -Zallow-features doesn't list. (The
+# vendored path allows any feature.)
+bch-rust-allow-features = -Zallow-features=$(rust_allowed_features),auto_traits,negative_impls,min_specialization,rustc_attrs,context_ext,local_waker,type_alias_impl_trait,async_fn_traits,unboxed_closures,allocator_api,marker_trait_attr,with_negative_coherence,associated_type_defaults,unsize,coerce_unsized,const_type_name,ptr_metadata,layout_for_ptr,nonzero_internals,core_intrinsics
+
+# And our CONFIG defines, which the kernel's rustc_cfg doesn't have, not being
+# in its .config: -DCONFIG_FOO=1 is --cfg CONFIG_FOO. The Rust tests them as
+# the C does, and a define one side sees and the other doesn't is code that
+# exists on one side only.
+RUSTFLAGS_mod.o += $(foreach f,$(bcachefs-config-cppflags),--cfg $(firstword $(subst =, ,$(patsubst -D%,%,$(f)))))
+
+# The kernel version checks, cfg(linux_ge = "7.3"): scripts/linux_version_cfgs.rs,
+# rescanning the sources every build and rewriting the argfile only when the
+# cfgs change. Ours, and the vendored kernel crate's (Makefile.rust.vendor),
+# which vendor-patches add.
+bch-linux-version-cfgs := $(obj)/linux-version-cfgs
+
+quiet_cmd_bch_version_cfgs = GEN     $@
+      cmd_bch_version_cfgs = $(obj)/linux_version_cfgs '$(KERNELVERSION)' $@ \
+	$(src) $(src)/../os $(src)/../os/linux_kernel/vendor/kernel
+
+$(bch-linux-version-cfgs): $(obj)/linux_version_cfgs FORCE
+	$(call cmd,bch_version_cfgs)
+
+$(obj)/linux_version_cfgs: $(src)/scripts/linux_version_cfgs.rs FORCE
+	$(call if_changed,bch_codegen_host)
+
+targets += linux_version_cfgs
+
+RUSTFLAGS_mod.o += @$(abspath $(bch-linux-version-cfgs))
+
+# ---- crates kbuild doesn't build for us -------------------------------------
+# These, and Makefile.rust.vendor's. The crate name comes from the target -
+# foo.o, libfoo.so, libfoo.rmeta; per target, rs-flags (externs, cfgs) and
+# rs-edition (default 2021).
+#
+# The cfgs describing the kernel config and its rustc; Makefile.rust.vendor
+# points this at a copy describing ours.
+bch-rustc-cfg = $(abspath $(objtree))/include/generated/rustc_cfg
+bch-crate = $(patsubst lib%,%,$(basename $(notdir $@)))
+bch-edition = --edition=$(or $(rs-edition),2021)
+
+# Kernel-side rlibs, linked into bcachefs.ko, with kbuild's per-object flags
+# (KASAN, KCOV, RUSTFLAGS_foo.o) as the kernel builds its own crates.
+quiet_cmd_bch_rlib = RUSTC L  $@
+      cmd_bch_rlib = $(rs-env) $(RUSTC) $(filter-out --edition=%,$(_rust_flags)) \
+	$(bch-rust-gc-flags) @$(bch-rustc-cfg) $(bch-edition) $(rs-flags) -Zunstable-options \
+	--sysroot=/dev/null $(bch-rust-L) --crate-type rlib --crate-name $(bch-crate) \
+	--emit=dep-info=$(depfile) --emit=metadata=$(dir $@)lib$(bch-crate).rmeta \
+	--emit=obj=$@ $<$(rs-post)
+
+# Our rustc's version, as CONFIG_RUSTC_VERSION has it: 1.85.0 is 108500.
+bch-rustc-version := $(shell $(RUSTC) --version 2>/dev/null | \
+	awk '{ split($$2, v, "."); print v[1] * 100000 + v[2] * 100 + v[3] }')
+bch-rustc-min = $(shell [ "$(bch-rustc-version)" -ge $(1) ] 2>/dev/null && echo y)
+
+# The kernel's core has no float parsing: what reads its cfgs - funty, and
+# core itself, which Makefile.rust.vendor and the hard-float kernels build -
+# leaves it out.
+bch-core-cfgs := --cfg no_fp_fmt_parse
+
+# g2p: GF(2^8), and buffers multiplied by matrices of it - a stripe's parity.
+# On x86 and arm64, g2p-kernels' kernels use vector registers, which nothing
+# built for the kernel's target has: there it's built twice (its lib.rs) -
+# what calls the kernels by cargo, and the kernels in a compilation of their
+# own, hard-float (below).
+bch-g2pk-hf := $(filter x86 arm64,$(SRCARCH))
+
+# Rust's library source - rust-src, which either path needs: RUST_LIB_SRC if
+# given, else rustc's - as the kernel's rust/Makefile, since some packagings
+# (nixpkgs) keep it outside the sysroot and pass it this way.
+RUST_LIB_SRC ?= $(shell $(RUSTC) --print sysroot)/lib/rustlib/src/rust/library
+
+# The integer intrinsics rustc calls that the kernel has none of: u128
+# division, __udivti3 and the rest - see vendor/bch_builtins. An ordinary
+# crate, not the #![compiler_builtins] one core binds to - the kernel's, or the
+# vendored copy, whose stubs panic - with only those global.
+$(obj)/bch_builtins.o: private rs-flags := --cap-lints=allow -Zallow-features=core_intrinsics
+$(obj)/bch_builtins.o: private rs-post = ; $(OBJCOPY) -w --keep-global-symbol='__*[sdt]i[234]' $@
+$(obj)/bch_builtins.o: $(src)/vendor/bch_builtins/lib.rs FORCE
+	$(call if_changed_dep,bch_rlib)
+
+# Asm from the kernel's own headers, as kbuild makes the kernel crate's
+# (generated_arch_*_asm.rs): the C preprocessor over a .rs.S with the C
+# build's flags, what precedes "// Cut here." the C and the rest Rust. Ours are
+# util/'s and os/linux_kernel/'s *_asm.rs.S; Makefile.rust.vendor's, the
+# vendored kernel crate's.
+quiet_cmd_bch_rscpp = RSCPP   $@
+      cmd_bch_rscpp = $(CPP) $(c_flags) -xc -C -P $< | sed '1,/^\/\/ Cut here.$$/d' >$@
+
+bch-arch-asm-rs := $(addprefix rust/,percpu_asm.rs jump_label_asm.rs)
+
+$(obj)/rust/percpu_asm.rs: $(src)/../os/linux_kernel/percpu_asm.rs.S FORCE
+	$(Q)mkdir -p $(@D)
+	$(call if_changed_dep,bch_rscpp)
+
+$(obj)/rust/jump_label_asm.rs: $(src)/../os/linux_kernel/jump_label_asm.rs.S FORCE
+	$(Q)mkdir -p $(@D)
+	$(call if_changed_dep,bch_rscpp)
+
+targets += $(bch-arch-asm-rs)
+
+targets += codegen rust/bindings.rs
+
+# ---- our crate, and the crates it depends on: cargo -------------------------
+# cargo builds fs/ - bcachefs-kernel - and its dependencies for the kernel's
+# target, with the flags kbuild has for mod.o: per object (KASAN, KCOV,
+# RUSTFLAGS_mod.o), as the kernel builds its own crates. As RUSTFLAGS they
+# reach every crate built for the target - proc-macros and build scripts are
+# the host's, and get none; the lints are our crate's alone, after the --.
+# fs/build.rs declares the cfgs these flags set.
+#
+# The externs are what kbuild gives a module's Rust (Makefile.rust.vendor has
+# the vendored stack's); the generated Rust is found by BCACHEFS_GEN_DIR. A
+# crate that would bring its own pin_init or zerocopy - bitvec - mustn't: the
+# _extern cfgs say they're supplied.
+bch-rust-externs := --extern pin_init --extern kernel --extern zerocopy --extern zerocopy_derive
+bch-rust-extern-cfgs := --cfg pin_init_extern --cfg zerocopy_extern
+bch-rust-objtree := $(abspath $(objtree))
+bch-kernel-target = $(patsubst --target=%,%,$(filter --target=%,$(KBUILD_RUSTFLAGS)))
+
+bch-rust-lints = $(filter -W% -A% -D% -F%,$(_rust_flags)) $(bch-rust-lints-extra)
+bch-cargo-rustflags = $(filter-out --target=% --edition=% -W% -A% -D% -F%,$(_rust_flags)) \
+	$(modkern_rustflags) $(bch-core-cfgs) @$(bch-rustc-cfg) -Zunstable-options \
+	--sysroot=/dev/null $(bch-rust-L) -Zcrate-attr=no_std \
+	-Zcrate-attr='feature($(rust_allowed_features))' $(bch-rust-externs) $(bch-rust-extern-cfgs) \
+	$(bch-rust-allow-features) $(if $(bch-g2pk-hf),--cfg g2p_extern)
+
+# Where cargo puts what it builds for the target: under its name - a target
+# spec's file name, or the builtin target's.
+bch-cargo-target-dir = $(bch-cargo-target)/$(basename $(notdir $(bch-kernel-target)))/release
+# A target spec, as x86's: newer cargo needs -Zjson-target-spec for one, which
+# older cargo doesn't know - by its list of them: cargo --version doesn't check
+# -Z flags.
+bch-cargo-json-flag := $(shell RUSTC_BOOTSTRAP=1 $(CARGO) -Z help 2>/dev/null \
+	| grep -q json-target-spec && echo -Zjson-target-spec)
+
+# What it writes is the rlibs of what it built for the target - listed in its
+# messages - rewritten only when they changed. Not cargo's profile's
+# debuginfo: the kernel build's is kbuild's (below).
+quiet_cmd_bch_cargo = CARGO   $@
+      cmd_bch_cargo = flags=$$(printf '%s\037' $(bch-cargo-rustflags)) && \
+	env -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS CARGO_ENCODED_RUSTFLAGS="$${flags%?}" \
+	RUSTC='$(RUSTC)' RUSTC_BOOTSTRAP=1 CARGO_PROFILE_RELEASE_DEBUG=false \
+	OBJTREE='$(bch-rust-objtree)' RUST_MODFILE='$(modfile)' \
+	BCACHEFS_GEN_DIR='$(abspath $(obj)/rust)' \
+	$(bch-cargo-vendor-env) \
+	$(CARGO) $(if $(filter %.json,$(bch-kernel-target)),$(bch-cargo-json-flag)) \
+	rustc --quiet --release --locked --lib --no-default-features $(bch-cargo-vendor-flags) \
+	--manifest-path '$(abspath $(src))/Cargo.toml' \
+	--target '$(if $(filter %.json,$(bch-kernel-target)),$(abspath $(bch-kernel-target)),$(bch-kernel-target))' \
+	--target-dir '$(bch-cargo-target)' \
+	--message-format=json-render-diagnostics -- $(bch-rust-lints) >$@.json && \
+	grep -o '"$(bch-cargo-target-dir)/[^"]*\.rlib"' $@.json | tr -d '"' | sort -u >$@.new && \
+	if cmp -s $@.new $@ && [ -z "$$(find $$(cat $@.new) -newer $@)" ]; \
+	then rm $@.new; else mv $@.new $@; fi
+
+$(obj)/mod.rlibs: $(obj)/rust/bindings.rs $(addprefix $(obj)/,$(bch-arch-asm-rs)) \
+	$(bch-linux-version-cfgs) FORCE
+	+$(call cmd,bch_cargo)
+
+# The Rust objects, linked into the module as one: rust.o, below, with the
+# objects of mod.rlibs' rlibs.
+bch-rust-gc-in := bch_builtins.o
+bcachefs-y += rust.o rust/extern.o
+
+# And what those rules write besides their targets: the rest of the codegen's
+# output, the rlibs' metadata, and the vendored stack's directory - here, as
+# clean doesn't always read Makefile.rust.vendor.
+clean-files += rust rust-host rust-hf vrust lib*.rmeta linux-version-cfgs cargo-target cargo-home mod.rlibs*
+
+# Makefile.rust.vendor builds the vendored stack, and points cargo at it.
+ifeq ($(bcachefs-vendor-rust),y)
+include $(src)/Makefile.rust.vendor
+endif
+
+# ---- g2p-kernels' kernels: hard-float --------------------------------------
+# The kernel's target is soft-float: nothing built for it has vector
+# registers, whatever its target features. The kernels are built for the
+# kernel's target less soft-float, on a core of their own - its metadata only:
+# what they use of it is inlined into them, else they'd call Rust built
+# without their ISA, which the check fails on. They run between
+# kernel_fpu_begin() and kernel_fpu_end() (os/linux_kernel/simd.rs).
+#
+# From install_dkms's vendored crates: the version cargo builds g2p with.
+#
+# After Makefile.rust.vendor: its target.json is the kernel's target then.
+ifneq ($(bch-g2pk-hf),)
+bch-hf := $(obj)/rust-hf
+bch-hf-target := $(if $(filter x86,$(SRCARCH)),$(bch-hf)/target.json,$(patsubst %-softfloat,%,$(bch-kernel-target)))
+bch-hf-metas := $(bch-hf)/libcore.rmeta $(bch-hf)/libcompiler_builtins.rmeta
+
+quiet_cmd_bch_hf_target = GEN     $@
+      cmd_bch_hf_target = sed -e '/"rustc-abi"/d' -e 's/,\?+soft-float//' $< >$@; \
+	if grep -q soft-float $@; then echo >&2 "bcachefs: $@ still soft-float"; rm $@; false; fi
+$(bch-hf)/target.json: $(bch-kernel-target) FORCE
+	$(Q)mkdir -p $(@D)
+	$(call if_changed,bch_hf_target)
+
+# kbuild's flags, less what turns vector registers off, and overflow checks:
+# the kernels mustn't panic. And on x86, the stack the kernel's: 8-byte
+# aligned, as its C's -mstack-alignment=8, where LLVM would take x86-64's 16 -
+# and spill an SSE register with movaps, which faults when it isn't.
+bch-hf-flags = $(filter-out --target=% -Ctarget-feature=-sse% -Ctarget-feature=-neon \
+	-Ctarget-feature="-neon" -Coverflow-checks=% --edition=%,$(_rust_flags)) \
+	--target=$(bch-hf-target) -Coverflow-checks=n -Cmetadata=bcachefs-hf $(bch-rust-gc-flags) \
+	$(if $(filter x86,$(SRCARCH)),-Zllvm-module-flag=override-stack-alignment:u32:8:error) \
+	-Zunstable-options --sysroot=/dev/null -L$(bch-hf)
+
+quiet_cmd_bch_hf = RUSTC HF $@
+      cmd_bch_hf = $(RUSTC) $(bch-hf-flags) $(bch-edition) $(rs-flags) --crate-type rlib \
+	--crate-name $(bch-crate) --emit=dep-info=$(depfile) --emit=$(rs-emit) $<$(rs-post)
+
+$(bch-hf-metas): private rs-emit = metadata=$@
+$(bch-hf)/libcore.rmeta: private rs-edition := $(shell sed -n 's/^edition *= *"\(.*\)"/\1/p' $(RUST_LIB_SRC)/core/Cargo.toml)
+$(bch-hf)/libcore.rmeta: private rs-flags := --cap-lints=allow $(bch-core-cfgs) -Zalways-encode-mir
+$(bch-hf)/libcore.rmeta: $(RUST_LIB_SRC)/core/src/lib.rs $(filter $(bch-hf)/%,$(bch-hf-target)) FORCE
+	$(Q)mkdir -p $(@D)
+	$(call if_changed_dep,bch_hf)
+$(bch-hf)/libcompiler_builtins.rmeta: private rs-flags := --cap-lints=allow -Zalways-encode-mir
+$(bch-hf)/libcompiler_builtins.rmeta: $(src)/../os/linux_kernel/vendor/compiler_builtins.rs $(bch-hf)/libcore.rmeta FORCE
+	$(call if_changed_dep,bch_hf)
+
+$(obj)/g2p_kernels_hf.o: private rs-emit = obj=$@
+$(obj)/g2p_kernels_hf.o: private rs-flags := --cap-lints=allow --cfg g2p_export \
+	$(if $(call bch-rustc-min,108900),--cfg g2p_avx512)
+$(obj)/g2p_kernels_hf.o: private rs-post = ; if $(NM) -u $@ | grep -E ' (_R|_ZN)'; then \
+	echo >&2 "bcachefs: $@ calls the Rust above, built without its kernels' ISA"; rm $@; false; fi
+$(obj)/g2p_kernels_hf.o: $(src)/../cargo-vendor/g2p-kernels/src/lib.rs $(bch-hf-metas) FORCE
+	$(call if_changed_dep,bch_hf)
+
+bch-rust-gc-in += g2p_kernels_hf.o
+targets += $(patsubst $(obj)/%,%,$(bch-hf-metas) $(filter $(bch-hf)/%,$(bch-hf-target)))
+endif
+
+# No debuginfo, whatever the kernel's: backtraces need only the symbol table,
+# which kallsyms and perf read, and the ORC unwinder. DWARF was most of the
+# module - 47M of 59M, even as line tables - and BTF uses none of it: pahole
+# skips Rust units. Our crate is one codegen unit, so what rustc holds for it
+# grows with the crate - enough to be OOM-killed in a 4G test VM - and
+# debuginfo adds to that. BCACHEFS_DEBUG_INFO=1 keeps line tables, for
+# addresses decoded to file:line. After Makefile.rust.vendor, which may have
+# turned debuginfo off for BTF: this reads KBUILD_RUSTFLAGS now (rustflags-y
+# is simply expanded), and mustn't turn it back on.
+rustflags-remove-y += -Cdebuginfo=1 -Cdebuginfo=2
+ifeq ($(BCACHEFS_DEBUG_INFO),1)
+rustflags-y += $(if $(filter -Cdebuginfo=1 -Cdebuginfo=2,$(KBUILD_RUSTFLAGS)),-Cdebuginfo=line-tables-only)
+endif
+
+# ---- rust.o: the Rust, less what nothing reaches ----------------------------
+# kbuild links a module without section GC, and rustc compiles everything a
+# crate's dependents could call - core's and the vendored crates' included:
+# unless it's collected here, it's all in the module, with what it references
+# (a crate's float impls, say: soft-float intrinsics the kernel doesn't have).
+# scripts/rust_gc_link.rs has the roots and what's kept.
+#
+# Its inputs aren't bcachefs.o's members to kbuild, only rust.o is: they're
+# made members - of the module, or built in, as bcachefs.o is - as
+# Makefile.build does a composite's, so their flags (MODULE, KASAN, KCOV, ...)
+# are a member's. objtool runs on rust.o, as on any member - or on bcachefs.o,
+# when kbuild delays it - not on its inputs: their ORC, return-site and mcount
+# tables would make every function reachable.
+#
+# rust.o is linked, a file symbol from each input: objtool refuses that
+# without --link (since 6.15). kbuild passes it only when it delays objtool to
+# bcachefs.o - IBT, LTO_CLANG, KLP_BUILD - when objtool doesn't run on rust.o
+# at all; without those, rust.o's run needs its own.
+bch-rust-gc-objs := $(addprefix $(obj)/,$(bch-rust-gc-in))
+# And the hard-float core's metadata: sanitizers are part of the ABI, and it
+# has to have the kernels'.
+ifeq ($(CONFIG_BCACHEFS_FS),m)
+$(bch-rust-gc-objs) $(obj)/mod.rlibs $(bch-hf-metas): private part-of-module := y
+else
+$(bch-rust-gc-objs) $(obj)/mod.rlibs $(bch-hf-metas): private part-of-builtin := y
+endif
+$(obj)/rust.o: private objtool-args += --link
+
+quiet_cmd_bch_rust_gc = LD $(quiet_modtag)  $@
+      cmd_bch_rust_gc = AR='$(AR)' LD='$(LD) $(ld_flags)' \
+	NM='$(NM)' OBJCOPY='$(OBJCOPY)' READELF='$(READELF)' \
+	$(obj)/rust_gc_link $@ $(obj)/rust $(bch-rust-gc-objs) $$(cat $(obj)/mod.rlibs) $(cmd_objtool)
+
+define rule_bch_rust_gc
+	$(call cmd_and_savecmd,bch_rust_gc)
+	$(call cmd,gen_objtooldep)
+endef
+
+$(obj)/rust.o: $(bch-rust-gc-objs) $(obj)/mod.rlibs $(obj)/rust_gc_link FORCE
+	$(call if_changed_rule,bch_rust_gc)
+
+$(obj)/rust_gc_link: $(src)/scripts/rust_gc_link.rs FORCE
+	$(call if_changed,bch_codegen_host)
+
+targets += $(bch-rust-gc-in) rust_gc_link

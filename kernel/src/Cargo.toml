@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+members = ["bcachefs", "os/linux_kernel/bindgen"]
+
+[workspace.dependencies]
+# The kernel's pin-init, upstream: unreleased - crates.io has the legacy
+# pinned-init - so its main branch, which Cargo.lock pins. One source for
+# every crate here and for bitvec's pin-init feature, which names the same
+# one: a git dependency on another branch or rev would be a second pin-init.
+# The module build has the kernel's own: in-kernel by --extern, and the
+# vendored stack's copy, vendored with the kernel's other crates - as zerocopy
+# is, upstream's in userspace and the kernel's in the module.
+pin-init = { git = "https://github.com/Rust-for-Linux/pin-init", branch = "main", default-features = false }
+# Bitmaps: our fork, koverstreet/ferrilab's bcachefs branch - ordered atomic
+# writes, a bit that reads clear past the end, and the zerocopy and pin-init
+# impls our structs need. Without "atomic", a split bit-slice's aliased halves
+# are Cells, not atomics: a bitmap shared between threads is one of atomic
+# words, which doesn't need it.
+bitvec = { git = "https://github.com/koverstreet/ferrilab.git", branch = "bcachefs", default-features = false }
+
+[profile.release]
+#strip = "debuginfo"
+debug = 2
+# panic = abort makes catch_unwind a no-op, so a panic from libbcachefs (or a
+# fault converted to one by libstd's signal handling) can't be swallowed by a
+# downstream catch_unwind — it always aborts. The C SIGABRT handler then
+# prints the unified backtrace.
+panic = "abort"
+
+[patch.crates-io]
+# funty 2.0, bitvec's, with its floats behind cfg(not(no_fp_fmt_parse)): the
+# kernel's core has no float formatting or parsing, which funty's float impls
+# need, and the module build sets it.
+funty = { git = "https://github.com/koverstreet/ferrilab.git", branch = "funty-2" }

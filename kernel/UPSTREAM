@@ -1,0 +1,22 @@
+kernel/src began as part of bcachefs-tools,
+https://github.com/koverstreet/bcachefs-tools at 8e19aa4 (2026-12-22), by Kent
+Overstreet and the bcachefs contributors, GPL-2.0 (COPYING). Each file keeps
+its header. os/linux_kernel/vendor is in turn the kernel's own rust/, patched
+(its UPSTREAM says from which version).
+
+Taken: os/ (the kernel wrappers), the helpers they use (bcachefs/util,
+locking, data_structures, types.rs, posix/{dev,mode}.rs), the build
+(Makefile*, scripts, os/linux_kernel/bindgen) and the crates cargo builds
+with them (errno, sched, vstructs, sum_refinements, cstruct-macros).
+
+Changed or replaced for PAVO:
+  bcachefs/mod.rs            only the modules above
+  bcachefs/init/module.rs    PAVO's own init and exit
+  bcachefs/errcode.rs        plain errnos
+  bcachefs/util/log.rs       a log with no filesystem's name in it
+  bcachefs/posix/inode.rs    only Owner
+  bcachefs/posix/mode.rs     without d_type()
+  bcachefs/util/mod.rs, bcachefs/locking/mod.rs   less what is not taken
+  os/bio/pages.rs            a fixed bounce size
+  bcachefs/Cargo.toml        no bench
+  os/linux_user/shim         its Cargo.toml only, for cargo; never built

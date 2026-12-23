@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: GPL-2.0
+
+//! What a bio owns of what its bvecs point at, as its B: pages of its own, or
+//! a mapped buffer.
+
+use core::ops::Deref;
+use core::ptr::NonNull;
+
+use super::pages::{self, PageBvec};
+use super::{buf_nr_bvecs, Bio, BioAlloc, BioBox, BioHead, BioInPlace, BioOwns, BioRange, BioSubmit, BioVec,
+            BioVecs, Data, HasBio};
+use crate::c;
+use crate::os::kernel::PAGE_SIZE;
+use crate::util::alloc::{flags, AlignedBox, AllocError, Flags, IoAligned};
+use crate::util::errno::Errno;
+
+/// Pages of the bio's own, its bvecs PageBvecs, which free them: from the
+/// page allocator - or what it can't give from the bounce pool, which waits
+/// rather than fails, but in a NORECLAIM scope.
+#[derive(Default)]
+pub struct Pages;
+
+impl BioOwns for Pages {
+    type Bvec = PageBvec;
+}
+
+impl Bio<Pages> {
+    /// @size bytes of them, in its bvecs - none till now, with room for
+    /// pages::nr_vecs(@size): pages::fill()'s. Failing, it has none.
+    pub fn fill(&mut self, bs: u32, size: usize, gfp: Flags) -> Result<(), Errno> {
+        let ret = pages::fill(&mut self.data.vecs, bs, size, size, gfp);
+        self.sync(ret.as_ref().map_or(0, |&(covers, _)| covers as u32));
+        ret.map(|_| ())
+    }
+
+    /// Its pages and @vecs', traded: a bio of none given pages.rs's alloc()'s,
+    /// or lent a buffer no bio has - a promote's read, of its update's - and
+    /// handing them back.
+    pub fn swap_pages(&mut self, vecs: &mut BioVecs<Pages>) {
+        core::mem::swap(&mut self.data.vecs, vecs);
+        self.sync(pages::vecs_len(&self.data.vecs) as u32);
+    }
+}
+
+/// A bio's own pages, from the page allocator - in high order allocations,
+/// so a few bvecs cover a lot - and the same pages as one buffer for the CPU:
+/// vmapped, where they aren't one already. For a buffer the CPU fills and a
+/// bio's clones write - a journal entry's: written through &mut, so never
+/// while a clone of the bio has it.
+pub struct MappedPages {
+    /* first: unmapped before its pages are freed */
+    #[cfg(kernel)]
+    vmap: Option<crate::os::vmap::Vmap>,
+    at:   NonNull<u8>,
+    len:  usize,
+    bio:  BioBox<Bio<Pages>>,
+}
+
+// its mapping is of its own pages, the vmap or where they are: they go where
+// it goes
+unsafe impl Send for MappedPages {}
+
+impl crate::data_structures::dst_room::Storage for MappedPages {
+    type Elem = u64;
+
+    fn elems(&self) -> &[u64] {
+        self.as_slice()
+    }
+
+    fn elems_mut(&mut self) -> &mut [u64] {
+        self.as_mut_slice()
+    }
+}
+
+impl MappedPages {
+    /// @size bytes of them, zeroed - failing as the page allocator does, or
+    /// vmap() does.
+    pub fn new(size: usize, gfp: Flags) -> Result<Self, Errno> {
+        let gfp = gfp | flags::ZERO;
+        let mut vecs = pages::alloc(PAGE_SIZE as u32, size, gfp)?;
+        let mut bio = BioBox::<Bio<Pages>>::new::<Errno, _>(0, 0, |at: BioInPlace| at.init())?;
+        bio.as_mut().get_mut().swap_pages(&mut vecs);
+
+        let map = HasBio::bio(&*bio).range().map().ok_or(Errno::ENOMEM)?;
+        let (at, len) = (map.data().as_ptr(), map.data().len());
+        Ok(MappedPages {
+            #[cfg(kernel)]
+            vmap: match map {
+                super::Mapped::InPlace(_) => None,
+                super::Mapped::Vmap { vmap, offset, .. } => {
+                    assert!(offset == 0, "alloc_pages()'s pages, vmapped {offset} bytes into the first");
+                    Some(vmap)
+                }
+            },
+            at: NonNull::new(at).expect("a mapping at NULL"),
+            len,
+            bio,
+        })
+    }
+
+    /// Where it's mapped as one: the vmap, or where its pages already are.
+    fn data(&self) -> NonNull<u8> {
+        self.at
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// As u64s: whole pages, page aligned.
+    pub fn as_slice(&self) -> &[u64] {
+        // SAFETY: our pages, mapped at data() while we live; what IO has them
+        // - a clone of the bio, borrowing it - writes them out, reading them
+        unsafe { core::slice::from_raw_parts(self.data().as_ptr().cast(), self.len() / size_of::<u64>()) }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u64] {
+        // SAFETY: as as_slice()'s, borrowed mutably: no clone of the bio has
+        // them
+        unsafe { core::slice::from_raw_parts_mut(self.data().as_ptr().cast(), self.len() / size_of::<u64>()) }
+    }
+
+    /// Its pages, by pointer: not a borrow of them, which what's had through
+    /// it may be parts of, each its own holder's.
+    pub fn as_non_null(&self) -> NonNull<[u8]> {
+        NonNull::slice_from_raw_parts(self.data(), self.len())
+    }
+
+    /// Its bio, split: its head, and its range over all of it, to write some
+    /// of it from, by clones that borrow the range - a write's, which only
+    /// read the pages.
+    pub fn split(&mut self) -> (&mut BioHead, BioRange<'_>) {
+        self.bio.bio_mut().split()
+    }
+}
+
+/// A buffer the bio's IO goes to or from, which the bio holds as long as it
+/// lives: borrowed - &mut [u8], for reads, which the device writes, and
+/// writes; & for writes alone - or owned, and freed with it. The bio's owner
+/// reaches it as its Target.
+///
+/// # Safety
+/// The memory as_raw() names is the buffer's while it lives: nothing done
+/// through its Target - &mut, if it's DerefMut - moves or frees it.
+pub unsafe trait MapBuf: Deref {
+    fn allows_op(op: u32) -> bool {
+        op == c::req_op_REQ_OP_READ || op == c::req_op_REQ_OP_WRITE
+    }
+
+    fn as_raw(&self) -> (*mut u8, usize);
+}
+
+unsafe impl MapBuf for &mut [u8] {
+    fn as_raw(&self) -> (*mut u8, usize) {
+        (self.as_ptr().cast_mut(), self.len())
+    }
+}
+
+unsafe impl MapBuf for &[u8] {
+    fn allows_op(op: u32) -> bool {
+        op == c::req_op_REQ_OP_WRITE
+    }
+
+    fn as_raw(&self) -> (*mut u8, usize) {
+        (self.as_ptr().cast_mut(), self.len())
+    }
+}
+
+unsafe impl<const A: usize> MapBuf for AlignedBox<[u8], A> {
+    fn as_raw(&self) -> (*mut u8, usize) {
+        (self.as_ptr().cast_mut(), self.len())
+    }
+}
+
+/// What a buffer IO is done to is aligned to: an IoAligned's.
+pub const IO_ALIGN: usize = align_of::<IoAligned<()>>();
+
+/// A buffer for IO: zeroed until a read, or a writer, fills it - so what
+/// isn't, a read that failed, is bytes all the same.
+pub type IoBuf = AlignedBox<[u8], IO_ALIGN>;
+
+/// An IoBuf of @bytes, with @gfp, zeroed.
+pub fn io_buf(bytes: usize, gfp: Flags) -> Result<IoBuf, AllocError> {
+    AlignedBox::try_new_zeroed_slice_gfp(bytes, gfp)
+}
+
+/// The bio's buffer, @M: mapped as the bio's made, and held as long as it
+/// lives - which Bio::buf() reaches.
+pub struct Buffer<M: MapBuf>(M);
+
+impl<M: MapBuf> Buffer<M> {
+    pub fn nr_vecs(buf: &M) -> u16 {
+        let (p, len) = buf.as_raw();
+        buf_nr_bvecs(p, len).try_into().expect("a mapped buffer of more than 64k bvecs")
+    }
+
+    /// @buf mapped, into the bvecs of @bio - fresh, with nr_vecs() of them.
+    /// Panics if the bio's op isn't one M allows.
+    pub fn fill(bio: &mut Bio, buf: M) -> Self {
+        assert!(M::allows_op(bio.op()), "mapping a buffer into a bio for an op it can't serve");
+        assert!(bio.data.vecs.is_empty(), "mapping a buffer into a bio with {} bvecs already", bio.data.vecs.len());
+        let (p, len) = buf.as_raw();
+        unsafe { bio.map(p, len).expect("a buffer, into a fresh bio made with room for its nr_vecs()") };
+        Self(buf)
+    }
+}
+
+/// A buffer mapped into bvecs of no bio's, kept beside them - as a bio's
+/// Buffer keeps it - for as long as they point at it.
+pub struct MappedBuf<M: MapBuf> {
+    vecs: BioVecs,
+    _buf: M,
+}
+
+impl<M: MapBuf> MappedBuf<M> {
+    pub fn new(buf: M) -> Result<Self, Errno> {
+        Self::new_in(buf, BioAlloc::KMALLOC)
+    }
+
+    pub fn new_in(buf: M, alloc: BioAlloc) -> Result<Self, Errno> {
+        let mut vecs = BioVecs::<Data>::new_in(alloc);
+        let (p, len) = buf.as_raw();
+        unsafe { super::map_vecs(&mut vecs, p, len)? };
+        Ok(MappedBuf { vecs, _buf: buf })
+    }
+
+    pub fn range(&self) -> BioRange<'_> {
+        BioRange::all(&self.vecs)
+    }
+}
+
+impl<M: MapBuf> BioOwns for Buffer<M> {
+    type Bvec = BioVec;
+
+    fn allows_op(op: u32) -> bool {
+        M::allows_op(op)
+    }
+}
+
+impl<M: MapBuf> Bio<Buffer<M>> {
+    pub fn buf(&self) -> &M::Target {
+        &self.owns.0
+    }
+
+    pub fn buf_mut(&mut self) -> &mut M::Target
+    where
+        M: core::ops::DerefMut,
+    {
+        &mut self.owns.0
+    }
+}
+
+impl super::Typed for Pages {}
+impl<M: MapBuf> super::Typed for Buffer<M> {}

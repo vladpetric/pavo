@@ -1,6 +1,6 @@
 # PAVO in the kernel
 
-Status: plan, nothing built. The module is GPL-2.0-only and lives in this
+Status: an empty module in Rust loads and unloads; no filesystem yet. The module is GPL-2.0-only and lives in this
 directory; the rest of the repository keeps its own licence. Neither links the
 other: they share the log format (DESIGN.md §8) and a small control device.
 
@@ -66,11 +66,14 @@ into the module, so the module needs neither CONFIG_RUST nor the kernel's
 rustc. Tried on 2026-12-23: bcachefs at 8e19aa4, built with rustc 1.95.0 in
 the test VM, loads into 7.3.10 built without Rust.
 
-We take a copy at a fixed commit, with its history and authorship recorded
-and its GPL-2.0 headers kept, not a dependency: its interfaces change by the
-day. Those files import some of bcachefs's own (`util`, `types`, `locking`,
-`posix`); how much has to come along is the first thing step 1 finds out. If
-it is most of bcachefs, step 1 falls back to C for the VFS tables.
+`src/` is a copy at that commit, not a dependency: its interfaces change by
+the day. `UPSTREAM` says what was taken and changed. The wrappers and the
+helpers they use came out whole: 187 files, 44,000 lines, with a dozen small
+couplings to the rest of bcachefs replaced. The result builds alone (4
+minutes from clean, 20 threads; 10 s after a small change) and loads and
+unloads in 7.3.10 without CONFIG_RUST: 193 KB of code against bcachefs's
+5 MB. Cargo's own dependencies are not in the tree; `cargo vendor` fetches
+them (Makefile.rust looks for `cargo-vendor` beside `src/bcachefs`).
 
 pavo-core's log and record code is ours to relicense, so the module can share
 it once it builds without `std`.
