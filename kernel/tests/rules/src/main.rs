@@ -4,6 +4,9 @@
 //! patterns and paths, each put to `git check-ignore`, which says what matched
 //! it.
 //!     rules-check [ROUNDS] [SEED]
+//! or, which of the paths on stdin, NUL after each and a "/" at a directory's
+//! end, a table ignores:
+//!     rules-check --table TABLE
 
 #[path = "../../../src/bcachefs/pavo/rules.rs"]
 mod rules;
@@ -12,13 +15,17 @@ use rules::{parse_line, Rules, TEXT_MAX};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-fn is_ignored(text: &[u8], path: &[u8], is_dir: bool) -> bool {
+fn parse(text: &[u8]) -> Vec<rules::Rule> {
     assert!(text.len() <= TEXT_MAX);
     let (mut pos, mut rules) = (0, vec![]);
     while pos < text.len() {
         rules.extend(parse_line(text, &mut pos));
     }
-    Rules { text, rules: &rules }.ignored(path, is_dir)
+    rules
+}
+
+fn is_ignored(text: &[u8], path: &[u8], is_dir: bool) -> bool {
+    Rules { text, rules: &parse(text) }.ignored(path, is_dir)
 }
 
 struct Rng(u64);
@@ -61,6 +68,19 @@ fn path(r: &mut Rng) -> String {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--table") {
+        let table = std::fs::read(std::env::args().nth(2).expect("a table")).unwrap();
+        let rules = parse(&table);
+        let mut paths = vec![];
+        std::io::Read::read_to_end(&mut std::io::stdin(), &mut paths).unwrap();
+        for p in paths.split(|c| *c == 0).filter(|p| !p.is_empty()) {
+            let is_dir = p.ends_with(b"/");
+            if (Rules { text: &table, rules: &rules }).ignored(p.strip_suffix(b"/").unwrap_or(p), is_dir) {
+                std::io::stdout().write_all(&[p, b"\0"].concat()).unwrap();
+            }
+        }
+        return;
+    }
     let arg = |n, d| std::env::args().nth(n).map_or(d, |s: String| s.parse().expect("a number"));
     let (rounds, seed) = (arg(1, 2000), arg(2, 1));
     let dir = std::env::temp_dir().join(format!("rules-check.{}", std::process::id()));

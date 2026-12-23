@@ -147,8 +147,9 @@ unsafe fn remove(dir: *mut c::inode, dentry: *mut c::dentry, is_dir: bool) -> Re
     }
 }
 
-/// The file or directory @old given the name of @new, below: rename(2), but for
-/// our own dentries.
+/// The file or directory @old given the name of @new: rename(2). Our own
+/// dentries move before the table is let go of, or somebody could go by a
+/// directory's old path when it's in its new place: so not by the VFS, after.
 ///
 /// # Safety
 /// rename()'s: ours, locked as the VFS does.
@@ -157,8 +158,10 @@ unsafe fn move_name(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentry, flags
         let (from, onto) = (lower_dentry(old), (*new).d_inode);
         let (is_dir, onto_dir) = (ram::is_dir(old), ram::is_dir(new));
         let Some(ram) = &fs.ram else {
-            return lower::rename(&fs.lower, lower_dentry((*old).d_parent), from,
-                                 lower_dentry((*new).d_parent), name_of(new), flags);
+            lower::rename(&fs.lower, lower_dentry((*old).d_parent), from,
+                          lower_dentry((*new).d_parent), name_of(new), flags)?;
+            moved(old, new, flags);
+            return Ok(());
         };
 
         // What's below a directory changes class with it, so nothing may be
@@ -166,7 +169,12 @@ unsafe fn move_name(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentry, flags
         let exchange = flags & c::RENAME_EXCHANGE != 0;
         let (shared, alone);
         let table: &Table = if is_dir || exchange && onto_dir {
-            alone = ram.table.write();
+            alone = {
+                let mut table = ram.table.write();
+                let number = table.number();
+                table.renumber(number);
+                table
+            };
             for (d, to) in [(old, new), (new, old)] {
                 let moves = d == old || exchange;
                 if moves && ram::is_dir(d) && !fs.in_ram(lower_dentry(d)) &&
@@ -192,7 +200,9 @@ unsafe fn move_name(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentry, flags
             if !stays(old, to.dir) || !stays(new, at.dir) {
                 return Err(Errno::EXDEV);
             }
-            return lower::rename(at.mnt, at.dir, from, to.dir, name_of(new), flags);
+            lower::rename(at.mnt, at.dir, from, to.dir, name_of(new), flags)?;
+            moved(old, new, flags);
+            return Ok(());
         }
 
         // one below stays there, whatever its new name; one in RAM can only if
@@ -209,6 +219,7 @@ unsafe fn move_name(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentry, flags
                 let home = fs.home_of((*new).d_parent, lower_dentry(new))?;
                 lower::remove(home.mnt, home.dir, lower_dentry(new), false)?;
             }
+            moved(old, new, flags);
             return Ok(());
         }
 
@@ -226,7 +237,24 @@ unsafe fn move_name(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentry, flags
             }
         }
         // the VFS has looked: there was nothing, if there mustn't be
-        lower::rename(at.mnt, at.dir, from, to.dir, name_of(new), flags & !c::RENAME_NOREPLACE)
+        lower::rename(at.mnt, at.dir, from, to.dir, name_of(new), flags & !c::RENAME_NOREPLACE)?;
+        moved(old, new, flags);
+        Ok(())
+    }
+}
+
+/// Our dentries, after a rename below. What's below each goes with it, as the
+/// VFS has moved the ones there.
+///
+/// # Safety
+/// rename()'s, done.
+unsafe fn moved(old: *mut c::dentry, new: *mut c::dentry, flags: u32) {
+    unsafe {
+        if flags & c::RENAME_EXCHANGE != 0 {
+            c::d_exchange(old, new)
+        } else {
+            c::d_move(old, new)
+        }
     }
 }
 
@@ -307,8 +335,6 @@ impl StackInodeOps for DirOps {
         unsafe { remove(dir, dentry, true) }
     }
 
-    /// The VFS moves our dentries after, and what's below each with it, as
-    /// the VFS below has moved its own.
     fn rename(_idmap: RawIdmap, old_dir: *mut c::inode, old: *mut c::dentry, new_dir: *mut c::inode,
               new: *mut c::dentry, flags: u32) -> Result<(), Errno>
     {

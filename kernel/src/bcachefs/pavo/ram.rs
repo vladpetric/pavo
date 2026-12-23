@@ -35,8 +35,8 @@ use crate::os::rwsem::RwSem;
 use crate::util::alloc::{kbox_new, kbox_pin_init, KBox, KVmalloc, Vec};
 use crate::util::errno::{errptr_to_result, ret_to_result_void, Errno};
 
-use super::inode::{content_slot, pin_of, ram_dir_slot};
-use super::rules::{parse_line, Rule, Rules, TEXT_MAX};
+use super::inode::{class_of, content_slot, pin_of, ram_dir_slot};
+use super::rules::{parse_line, Dir, Rule, Rules, TEXT_MAX};
 use super::{lower_dentry, PavoFs};
 
 /// In the inode number of what's in RAM: the two filesystems number theirs
@@ -48,6 +48,9 @@ pub(super) const NOWHERE: usize = usize::MAX;
 
 /// The table of ignored names: rules.rs's.
 pub(super) struct Table {
+    /// Which table it is, and what's been moved since it came: what's known by
+    /// another number isn't known
+    number: u64,
     text:  Vec<u8, KVmalloc>,
     rules: Vec<Rule, KVmalloc>,
 }
@@ -74,7 +77,7 @@ impl Table {
             unsafe { core::slice::from_raw_parts(buf.0.cast(), len as usize) }
         };
 
-        let mut t = Table { text: Vec::with_capacity_in(bytes.len(), KVmalloc)?, rules: Vec::new_in(KVmalloc) };
+        let mut t = Table { number: 1, text: Vec::with_capacity_in(bytes.len(), KVmalloc)?, rules: Vec::new_in(KVmalloc) };
         for b in bytes {
             t.text.push(*b)?;
         }
@@ -87,8 +90,41 @@ impl Table {
         Ok(t)
     }
 
-    pub(super) fn ignored(&self, path: &[u8], is_dir: bool) -> bool {
-        Rules { text: &self.text, rules: &self.rules }.ignored(path, is_dir)
+    fn rules(&self) -> Rules<'_> {
+        Rules { text: &self.text, rules: &self.rules }
+    }
+
+    /// Anything known of a directory forgotten: it may be elsewhere now, or
+    /// this table be @after another.
+    pub(super) fn renumber(&mut self, after: u64) {
+        self.number = after + 1
+    }
+
+    pub(super) fn number(&self) -> u64 {
+        self.number
+    }
+
+    /// Whether @path is ignored, in a directory whose inode of ours is @dir:
+    /// which remembers what its own path says.
+    ///
+    /// # Safety
+    /// @dir is ours, live, and @path what it's at, while this table is held.
+    unsafe fn ignored(&self, dir: *mut c::inode, path: &[u8], is_dir: bool) -> bool {
+        let known = unsafe { class_of(dir) };
+        let was = known.load(Relaxed);
+        let class = if was >> 2 == self.number {
+            match was & 3 {
+                0 => Dir::Mixed,
+                1 => Dir::Ignored,
+                _ => Dir::Never,
+            }
+        } else {
+            let slash = path.iter().rposition(|c| *c == b'/').unwrap_or(0);
+            let class = self.rules().dir(&path[..slash]);
+            known.store(self.number << 2 | class as u64, Relaxed);
+            class
+        };
+        self.rules().ignored_in(class, path, is_dir)
     }
 }
 
@@ -271,12 +307,13 @@ impl Ram {
                 full.push(*c)?;
             }
             let dir = full.len();
+            let class = table.rules().dir(&full[..dir - 1]);
             for name in unsafe { names(&self.mnt, ram.as_ptr())? }.iter() {
                 full.truncate(dir);
                 for c in name.name.iter() {
                     full.push(*c)?;
                 }
-                if !table.ignored(&full, name.is_dir) {
+                if !table.rules().ignored_in(class, &full, name.is_dir) {
                     return Ok(true);
                 }
             }
@@ -404,7 +441,9 @@ impl PavoFs {
     pub(super) unsafe fn ignored_as(&self, table: &Table, dentry: *mut c::dentry, name: *mut c::dentry) -> bool {
         unsafe {
             self.in_ram(lower_dentry((*name).d_parent)) || PathBuf::new().is_ok_and(|mut buf| {
-                buf.path(name).is_ok_and(|path| table.ignored(path, is_dir(dentry)))
+                buf.path(name).is_ok_and(|path| {
+                    table.ignored((*(*name).d_parent).d_inode, path, is_dir(dentry))
+                })
             })
         }
     }
@@ -425,7 +464,7 @@ impl PavoFs {
                 return Ok(below);
             }
             match PathBuf::new()?.path(dentry) {
-                Ok(path) if table.ignored(path, is_dir) => {}
+                Ok(path) if table.ignored((*dir).d_inode, path, is_dir) => {}
                 // one too long to be matched is durable, which is always right
                 Ok(_) | Err(Errno::ENAMETOOLONG) => return Ok(below),
                 Err(e) => return Err(e),

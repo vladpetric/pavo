@@ -6,7 +6,7 @@
 
 use core::ffi::{c_int, c_void};
 use core::ptr::{null_mut, NonNull};
-use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::*};
+use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering::*};
 
 use cstruct_macros::vtable;
 use pin_init::{pin_data, pin_init};
@@ -47,6 +47,9 @@ pub(crate) struct PavoInode<St = Live> {
     /// Where it is among the inodes the RAM layer keeps in memory, or NOWHERE:
     /// under their lock
     pin:     AtomicUsize,
+    /// Of a directory, what the table of ignored names says of its path, and
+    /// that table's number: ram.rs's
+    class:   AtomicU64,
 }
 
 unsafe impl<St> Send for PavoInode<St> {}
@@ -70,6 +73,14 @@ pub(super) fn exit(q: &Quiesced<'_>) {
 /// @inode is one of ours: held, or read under RCU, which frees both.
 pub(super) unsafe fn lower_inode(inode: *mut c::inode) -> *mut c::inode {
     unsafe { (*inode.cast::<PavoInode>()).lower.load(Acquire) }
+}
+
+/// PavoInode's class.
+///
+/// # Safety
+/// @inode is one of ours, live for 'a.
+pub(super) unsafe fn class_of<'a>(inode: *mut c::inode) -> &'a AtomicU64 {
+    unsafe { &(*inode.cast::<PavoInode>()).class }
 }
 
 /// PavoInode's pin.
@@ -154,6 +165,7 @@ impl PavoInode {
             ram_dir: ram::Slot::new(null_mut()),
             content: content::Slot::new(null_mut()),
             pin: AtomicUsize::new(ram::NOWHERE),
+            class: AtomicU64::new(0),
         }? Errno)) else {
             unsafe { c::iput(lower) };
             return Err(Errno::ENOMEM);

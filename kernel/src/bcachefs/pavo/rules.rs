@@ -17,6 +17,8 @@
 pub(super) struct Rule {
     start:    u32,
     len:      u32,
+    /// Its first bytes that aren't wildcards: what it matches begins so
+    literal:  u32,
     kind:     Kind,
     negated:  bool,
     dir_only: bool,
@@ -45,7 +47,7 @@ pub(super) fn parse_line(text: &[u8], pos: &mut usize) -> Option<Rule> {
     *pos = end + 1;
 
     let rule = |start: usize, end: usize, kind| Rule {
-        start: start as u32, len: (end - start) as u32, kind, negated: false, dir_only: false, path: true,
+        start: start as u32, len: (end - start) as u32, literal: 0, kind, negated: false, dir_only: false, path: true,
     };
     if start < end && text[start] == b'=' {
         return (start + 1 < end).then(|| rule(start + 1, end, Kind::Tracked));
@@ -75,6 +77,7 @@ pub(super) fn parse_line(text: &[u8], pos: &mut usize) -> Option<Rule> {
     }
 
     let pattern = &text[start..end];
+    let literal = pattern.iter().position(|c| matches!(c, b'*' | b'?' | b'[' | b'\\'));
     let wild = |s: &[u8]| s.iter().any(|c| matches!(c, b'*' | b'?' | b'[' | b'\\'));
     let kind = if !wild(pattern) {
         Kind::Exact
@@ -83,7 +86,7 @@ pub(super) fn parse_line(text: &[u8], pos: &mut usize) -> Option<Rule> {
     } else {
         Kind::Glob
     };
-    Some(Rule { negated, dir_only, path, ..rule(start, end, kind) })
+    Some(Rule { literal: literal.unwrap_or(pattern.len()) as u32, negated, dir_only, path, ..rule(start, end, kind) })
 }
 
 /// @line's length without the spaces at its end, unless they're escaped.
@@ -103,6 +106,23 @@ fn without_trailing_spaces(line: &[u8]) -> usize {
     end
 }
 
+/// What a directory's path says of all that's in it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Dir {
+    /// Nothing: each name is matched
+    Mixed,
+    /// It's ignored, but for what's tracked
+    Ignored,
+    /// It's in git's directory, or PAVO's: nothing is ignored
+    Never,
+}
+
+/// Whether what's in a directory called @name is never ignored: at the @top
+/// or not.
+fn never(name: &[u8], top: bool) -> bool {
+    name == b".git" || top && name == b".pavo"
+}
+
 /// A table, parsed.
 pub(super) struct Rules<'a> {
     pub(super) text:  &'a [u8],
@@ -117,25 +137,38 @@ impl Rules<'_> {
     /// Whether what's at @path is ignored: relative to the root, with no
     /// slash at either end. All that's in an ignored directory is, but what's
     /// tracked. git's own directory never is, nor PAVO's.
+    #[allow(dead_code)] // the test's: the module remembers what dir() says
     pub(super) fn ignored(&self, path: &[u8], is_dir: bool) -> bool {
-        if path.is_empty() {
+        let dir = path.iter().rposition(|c| *c == b'/').map_or(&path[..0], |slash| &path[..slash]);
+        self.ignored_in(self.dir(dir), path, is_dir)
+    }
+
+    /// ignored(), @path being in a directory of which dir() says @dir.
+    pub(super) fn ignored_in(&self, dir: Dir, path: &[u8], is_dir: bool) -> bool {
+        let start = path.iter().rposition(|c| *c == b'/').map_or(0, |slash| slash + 1);
+        let name = &path[start..];
+        if dir == Dir::Never || name.is_empty() || never(name, start == 0) {
             return false;
         }
-        let mut excluded = false;
+        (dir == Dir::Ignored || self.excluded(path, name, is_dir)) && !self.tracked(path)
+    }
+
+    /// What the directory @path says of what's in it.
+    pub(super) fn dir(&self, path: &[u8]) -> Dir {
+        let mut all = Dir::Mixed;
         let mut start = 0;
-        loop {
+        while start < path.len() {
             let end = path[start..].iter().position(|c| *c == b'/').map_or(path.len(), |n| start + n);
             let name = &path[start..end];
-            if name == b".git" || start == 0 && name == b".pavo" {
-                return false;
+            if never(name, start == 0) {
+                return Dir::Never;
             }
-            let last = end == path.len();
-            excluded = excluded || self.excluded(&path[..end], name, !last || is_dir);
-            if last {
-                return excluded && !self.tracked(path);
+            if all == Dir::Mixed && self.excluded(&path[..end], name, true) {
+                all = Dir::Ignored;
             }
             start = end + 1;
         }
+        all
     }
 
     /// By a pattern that matches @path itself, whose last component is @name.
@@ -149,7 +182,8 @@ impl Rules<'_> {
                 match r.kind {
                     Kind::Exact  => pattern == text,
                     Kind::Suffix => text.ends_with(&pattern[1..]),
-                    _            => glob(pattern, text),
+                    // most rules are of another directory
+                    _ => text.starts_with(&pattern[..r.literal as usize]) && glob(pattern, text),
                 }
             })
             .is_some_and(|r| !r.negated)

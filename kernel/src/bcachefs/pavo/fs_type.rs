@@ -74,7 +74,7 @@ crate::module_info!("alias" = "fs-pavofs");
 
 impl FsType for Pavo {
     const NAME: &'static CStr = c"pavofs";
-    const FLAGS: i32 = 0;
+    const FLAGS: i32 = c::FS_RENAME_DOES_D_MOVE as i32;
     // an owner would have to be mapped on its way below, and isn't
     const IDMAP: bool = false;
 
@@ -178,8 +178,10 @@ impl FsType for Pavo {
             let Some(ram) = &sb.sb().data().ram else {
                 return Err(fc.invalf(format_args!("mounted without rules, so it has no place in RAM")));
             };
-            let table = Table::read(&file)?;
-            *ram.table.write() = table;
+            let mut new = Table::read(&file)?;
+            let mut table = ram.table.write();
+            new.renumber(table.number());
+            *table = new;
         }
         if !fc.rdonly() && sb.sb().data().lower.rdonly() {
             return Err(Errno::EROFS);
