@@ -41,7 +41,12 @@ mkdir -p "$B"
 
 now() { date +%s.%N; }
 since() { awk -v a="$1" -v b="$(now)" 'BEGIN { printf "%.3f", b - a }'; }
-drop() { sync; echo 3 > /proc/sys/vm/drop_caches; }
+drop() {
+    sync
+    # ZFS's own cache outlives drop_caches
+    if [[ ${arm:-} == zfs ]]; then zpool export pavobench; zpool import pavobench; fi
+    echo 3 > /proc/sys/vm/drop_caches
+}
 S=${SCRATCH_DEV:-/dev/disk/by-id/virtio-pavoscratch}
 W=/mnt/bench
 # A new filesystem of type $1 at $W, with a copy of the tree in it.
@@ -126,7 +131,9 @@ case ${1:-} in
             # kbuild sees gcc, as without: vcache by that name, first in PATH
             mkdir -p "$B/masq"
             for c in gcc g++ cc; do ln -sf "$(command -v vcache)" "$B/masq/$c"; done
-            export PATH=$B/masq:$PATH VCACHE_CONFIG=/dev/null
+            # a hit goes by the files that the compile read, and doesn't run
+            # the preprocessor: off by default (its docs/configuration.md)
+            export PATH=$B/masq:$PATH VCACHE_CONFIG=/dev/null VCACHE_CXX_MANIFEST=1
             # what would differ from one build to the next
             export KBUILD_BUILD_TIMESTAMP=2026-01-01 KBUILD_BUILD_USER=bench KBUILD_BUILD_HOST=bench
             if [[ ! -d $B/vcache ]]; then
