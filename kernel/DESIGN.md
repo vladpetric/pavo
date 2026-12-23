@@ -1,6 +1,6 @@
 # PAVO in the kernel
 
-Status: an empty module in Rust loads and unloads; no filesystem yet. The module is GPL-2.0-only and lives in this
+Status: step 1 is done, a pass-through filesystem (`pavofs`); step 2 is next. The module is GPL-2.0-only and lives in this
 directory; the rest of the repository keeps its own licence. Neither links the
 other: they share the log format (DESIGN.md §8) and a small control device.
 
@@ -83,14 +83,67 @@ it once it builds without `std`.
 Each step ends with the build benchmark against native, overlayfs and FUSE
 PAVO, and with the suites that apply to it.
 
-1. **Pass-through.** Mounts over a lower directory; every operation goes to
+1. **Pass-through.** (Done, 2026-12-23.) Mounts over a lower directory; every operation goes to
    the lower filesystem. Goal: overlayfs's cost. pjdfstest, xfstests quick.
-2. **Ignored files in RAM.** Rule table, ephemeral inodes, spill at a clean
-   unmount. This is where build time is won: `ld -r` near 0.8 s.
+2. **Ignored files in RAM.** Rule table, a tmpfs layer, spill at a clean
+   unmount (below).
 3. **Persistent changes.** RAM copy, log, fsync, writeback, checkpoints,
    recovery rules 1-4. The crash and power-cut tests, with their mutants, on
    ext4 and ZFS; the class checker.
 4. **The rest.** Eviction, integrity levels, fsmonitor feed, scrubbing.
+
+## Step 1, measured
+
+pjdfstest 8798/8798; xfstests quick 651/652 (generic/020 wants 1000 xattrs on a
+file, more than ext4 below can hold); `kmod-mounts.sh`. Two test VMs, 20 CPUs
+each, ext4 on NVMe, 3 interleaved rounds, mean seconds; `bench.sh`:
+
+| VM 1 | ext4 | overlayfs | module | FUSE PAVO | tmpfs |
+|---|---|---|---|---|---|
+| Linux build | 98.4 | 100.0 | 98.9 | 116.8 | 98.8 |
+| copy the tree (82,000 files) | 4.0 | | 3.8 | 18.3 | 2.5 |
+| stat it | 0.29 | | 0.32 | 1.07 | 0.26 |
+| read it | 0.22 | | 0.24 | 0.46 | 0.23 |
+| append to each file | 1.9 | | 2.2 | 18.4 | 1.4 |
+| delete it | 1.7 | | 2.0 | 3.7 | 0.9 |
+| 5,000 files, each fsynced | 2.0 | | 2.1 | 0.7 | 0.13 |
+| git checkout, there | 4.0 | | 4.4 | 19.9 | |
+| git checkout, back | 4.2 | | 4.3 | 15.2 | |
+
+The other VM agrees (build: 126.0, 127.3, 128.3, 139.8, 125.0; rounds differ by
+up to 4 s there), but for the checkout back, which now and then takes up to
+twice as long on ext4 and on the module alike.
+
+So the build has nothing left to win: tmpfs is no faster than ext4. What RAM can
+win is deleting, fsyncs that need not be durable, and disk writes that never
+happen; what the log can win is durable fsyncs, where even FUSE PAVO beats ext4.
+
+## Step 2: how
+
+The RAM layer is a private tmpfs, mounted by the module like the directory
+below, and reached by the same code: an inode of ours is over one in the tmpfs
+or one below, and data, attributes, xattrs and mmap already work for both.
+tmpfs brings the page cache, swap, and a size limit.
+
+- **Which layer** is decided when a name is made, by the rule table. A wholly
+  ignored directory is made in the tmpfs, and so is all in it, with no further
+  matching. An ignored file in a tracked directory needs that directory in the
+  tmpfs too: made there, with its parents, the first time.
+- **Lookup** asks below, then the tmpfs if the directory has a counterpart
+  there. A name is never in both: making it in one has found it in neither.
+  So there are no whiteouts, and readdir is one listing after the other.
+- **Rename** within a layer is that layer's. From the lower layer to an ignored
+  name, the file stays where it is: durable is always allowed. From the tmpfs
+  to a tracked name, it is copied below first, as it must now survive.
+- **What is below already** stays below, and is written there. Replacing it
+  (compilers unlink, or rename over) removes it below before the new one
+  exists in RAM, so a crash leaves no output rather than an old one.
+- **Unmount** copies the tmpfs below. A crash loses it: build outputs, by
+  definition.
+- **Until pavod exists**, the table comes as a mount option, for tests.
+
+Open: an ignored file growing past the tmpfs's limit has to move below while it
+is open. That is step 4's eviction; until then the write fails with ENOSPC.
 
 A bug here takes the machine down, so the module runs only in the test VM,
 with KASAN, lockdep and hung-task detection in a debug kernel beside the

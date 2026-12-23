@@ -107,7 +107,7 @@ cpus() {
 prealloc() {
     if systemctl is-active --quiet "$UNIT"; then echo "vm.sh: stop the VM first" >&2; exit 1; fi
     if [[ ! -e $VM_DIR/root.raw ]]; then
-        "$QEMU/qemu-img" convert -O raw "$VM_DIR/root.qcow2" "$VM_DIR/root.raw"
+        "$QEMU/qemu-img" convert -t none -O raw "$VM_DIR/root.qcow2" "$VM_DIR/root.raw"
         rm "$VM_DIR/root.qcow2"
     fi
     local d
