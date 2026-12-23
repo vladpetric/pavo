@@ -28,4 +28,15 @@ impl SeqFile {
     pub fn write(&self, b: &[u8]) {
         unsafe { c::seq_write(self.0.as_ptr(), b.as_ptr().cast(), b.len()) };
     }
+
+    /// write(), what's in @special as \\ooo, as /proc/mounts has it.
+    pub fn write_escaped(&self, b: &[u8], special: &[u8]) {
+        for &c in b {
+            if special.contains(&c) {
+                self.write(&[b'\\', b'0' + (c >> 6), b'0' + (c >> 3 & 7), b'0' + (c & 7)]);
+            } else {
+                self.write(&[c]);
+            }
+        }
+    }
 }

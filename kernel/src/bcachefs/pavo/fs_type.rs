@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0
 
 //! The filesystem type: `mount -t pavofs DIR MOUNTPOINT`, DIR the directory
-//! below.
+//! below; or `mount -t pavofs -o lowerdir=DIR NAME MOUNTPOINT`, to be called
+//! NAME in /proc/mounts.
 
 use core::ffi::CStr;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use kernel::alloc::flags::GFP_KERNEL;
+use kernel::str::CString;
 use pin_init::{init, Init};
 
 use crate::c;
-use crate::os::fs_context::{FsContext, FsParam};
+use crate::os::fs_context::{FsContext, FsParam, ParamValue};
 use crate::os::fs_type::{FsType, FsTypeTable, SuperData};
 use crate::os::lower::{LowerMnt, LowerPath};
 use crate::os::super_block::{MountedOn, ReconfSuper, Root};
@@ -25,9 +27,9 @@ pub(super) const MAGIC: u32 = 0x5041_564f;
 
 pub(super) struct Pavo;
 
-/// A mount's parameters: none yet, in a struct with a size, as it's allocated.
+/// A mount's parameters.
 pub(super) struct Params {
-    _none: u8,
+    lowerdir: Option<CString>,
 }
 
 impl SuperData for KBox<PavoFs> {
@@ -63,23 +65,33 @@ impl FsType for Pavo {
     }
 
     fn new_context() -> impl Init<Params, Errno> {
-        init!(Params { _none: 0 }? Errno)
+        init!(Params { lowerdir: None }? Errno)
     }
 
-    /// None of ours: the VFS takes "source", and refuses the rest.
-    fn parse_param(_fc: &mut FsContext<Self>, _param: &mut FsParam) -> Result<i32, Errno> {
-        Ok(-(c::ENOPARAM as i32))
+    /// What isn't ours is the VFS's: it takes "source", and refuses the rest.
+    fn parse_param(fc: &mut FsContext<Self>, param: &mut FsParam) -> Result<i32, Errno> {
+        let (key, val) = param.key_value();
+        if key != c"lowerdir" {
+            return Ok(-(c::ENOPARAM as i32));
+        }
+        let ParamValue::Str(dir) = val else {
+            return Err(fc.invalf(format_args!("lowerdir: no directory given")));
+        };
+        let dir = core::str::from_utf8(dir).map_err(|_| Errno::EINVAL)?;
+        fc.ctx().lowerdir = Some(CString::try_from_fmt(format_args!("{dir}"))?);
+        Ok(0)
     }
 
     fn get_tree(fc: &mut FsContext<Self>) -> Result<Root<Self>, Errno> {
-        let Some(source) = fc.source() else {
+        let lowerdir = fc.ctx().lowerdir.take();
+        let Some(dir) = lowerdir.as_deref().or(fc.source()) else {
             return Err(fc.invalf(format_args!("no directory to mount")));
         };
-        let lower = LowerMnt::clone(&LowerPath::directory(source)?)?;
+        let lower = LowerMnt::clone(&LowerPath::directory(dir)?)?;
         if lower.rdonly() {
             fc.set_sb_flags(c::SB_RDONLY as u32);
         }
-        let fs = KBox::new(PavoFs { lower, vfs_sb: MountedOn::new() }, GFP_KERNEL)?;
+        let fs = KBox::new(PavoFs { lower, lowerdir, vfs_sb: MountedOn::new() }, GFP_KERNEL)?;
 
         let sb = fc.create_super(fs)?;
         let fs = sb.sb().data();

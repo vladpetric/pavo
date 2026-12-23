@@ -34,8 +34,6 @@ export SCRATCH_MNT=/mnt/xt-scratch
 CFG
 if [[ -n ${PAVO_KMOD:-} ]]; then
     # FSTYP stays fuse: what xfstests asks of a filesystem with no device.
-    # A directory of their own: xfstests unmounts whatever is mounted on them.
-    sed -E -i 's|=(pavo-.*)|=/mnt/xfsbase/\1/dir|' /var/lib/xfstests/local.config
     echo 'export PAVO_KMOD=1' >> /var/lib/xfstests/local.config
     sed -i "s|-e 's/fuse.ceph-fuse/ceph-fuse/'|-e 's/fuse.ceph-fuse/ceph-fuse/' -e 's/^pavofs\$/fuse/'|" /var/lib/xfstests/common/rc
     grep -n "pavofs" /var/lib/xfstests/common/rc

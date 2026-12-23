@@ -4,8 +4,9 @@
 //! life; data goes through that one, by the kernel's helpers for a file with
 //! a backing file (fs/backing-file.c), as overlayfs's does.
 //!
-//! A write holds our inode's lock around the one below's: our attributes are
-//! copied after it, and one copy mustn't undo a later one's.
+//! A write holds our inode's lock around the one below's: it may have to drop
+//! our setuid bits first. Our attributes are copied after it, under i_lock
+//! (lower::copy_attrs()), so a reader's copy can't put back an older size.
 //!
 //! The position is ours, but for a directory's, whose positions only the
 //! filesystem below understands: its file's is set from ours each time.

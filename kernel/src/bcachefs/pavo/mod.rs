@@ -28,6 +28,8 @@ mod inode;
 mod super_block;
 mod xattr;
 
+use kernel::str::CString;
+
 use crate::c;
 use crate::os::lower::LowerMnt;
 use crate::os::module::{Quiesced, ThisModule};
@@ -35,8 +37,10 @@ use crate::os::super_block::MountedOn;
 use crate::util::errno::Errno;
 
 pub(crate) struct PavoFs {
-    lower:  LowerMnt,
-    vfs_sb: MountedOn<PavoFs>,
+    lower:    LowerMnt,
+    /// "lowerdir", if it was given: for show_options().
+    lowerdir: Option<CString>,
+    vfs_sb:   MountedOn<PavoFs>,
 }
 
 /// An inode's filesystem.

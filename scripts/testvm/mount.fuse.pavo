@@ -21,11 +21,10 @@ if [[ ,$opts, == *,remount,* ]]; then
     exec /usr/bin/mount -i -t fuse.pavo -o "$opts" "$name" "$mnt"
 fi
 base=${PAVO_XFS_BASE:-/mnt/xfsbase}
-# PAVO_KMOD: the kernel module instead of the daemon. Its mounts are of the
-# lower directory, so that is their name in local.config, too.
+# PAVO_KMOD: the kernel module instead of the daemon.
 if [[ -n ${PAVO_KMOD:-} ]]; then
-    mkdir -p "$name"
-    exec /usr/bin/mount -i -t pavofs -o "dev,suid,$opts" "$name" "$mnt"
+    mkdir -p "$base/$name"
+    exec /usr/bin/mount -i -t pavofs -o "dev,suid,lowerdir=$base/$name,$opts" "$name" "$mnt"
 fi
 # PAVO_BIN: the daemon to run (a build next to the installed one);
 # PAVO_EXTRA_OPTS: options added to every mount (ram=1,evict_idle=0, say).

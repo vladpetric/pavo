@@ -6,6 +6,7 @@ use cstruct_macros::vtable;
 
 use crate::c;
 use crate::os::dentry::Dentry;
+use crate::os::seq_file::SeqFile;
 use crate::os::super_block::{SuperBlock, SuperOps, SuperVTable};
 use crate::types::CStatic;
 use crate::util::errno::{Errno, ret_to_result_void};
@@ -37,6 +38,14 @@ impl SuperOps for PavoFs {
         let path = self.lower.path(unsafe { lower_dentry(dentry.as_ptr()) });
         ret_to_result_void(unsafe { c::vfs_statfs(&path, core::ptr::from_mut(buf).cast()) })?;
         buf.f_type = MAGIC as _;
+        Ok(())
+    }
+
+    fn show_options(&self, m: &SeqFile, _root: Dentry<'_, PavoInode>) -> Result<(), Errno> {
+        if let Some(dir) = &self.lowerdir {
+            m.write(b",lowerdir=");
+            m.write_escaped(dir.to_bytes(), b", \t\n\\");
+        }
         Ok(())
     }
 }
