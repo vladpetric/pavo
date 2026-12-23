@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs inside the VM as root: configures xfstests to test PAVO; with
-# PAVO_KMOD=1, its kernel module.
+# PAVO_KMOD=1, its kernel module, and then with PAVO_RULES=FILE, a table of
+# names it keeps in RAM.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 install -m 755 "$here/mount.fuse.pavo" /sbin/mount.fuse.pavo
@@ -35,6 +36,7 @@ CFG
 if [[ -n ${PAVO_KMOD:-} ]]; then
     # FSTYP stays fuse: what xfstests asks of a filesystem with no device.
     echo 'export PAVO_KMOD=1' >> /var/lib/xfstests/local.config
+    [[ -z ${PAVO_RULES:-} ]] || echo "export PAVO_RULES=$PAVO_RULES" >> /var/lib/xfstests/local.config
     sed -i "s|-e 's/fuse.ceph-fuse/ceph-fuse/'|-e 's/fuse.ceph-fuse/ceph-fuse/' -e 's/^pavofs\$/fuse/'|" /var/lib/xfstests/common/rc
     grep -n "pavofs" /var/lib/xfstests/common/rc
     exit

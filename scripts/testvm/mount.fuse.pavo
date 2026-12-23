@@ -21,9 +21,11 @@ if [[ ,$opts, == *,remount,* ]]; then
     exec /usr/bin/mount -i -t fuse.pavo -o "$opts" "$name" "$mnt"
 fi
 base=${PAVO_XFS_BASE:-/mnt/xfsbase}
-# PAVO_KMOD: the kernel module instead of the daemon.
+# PAVO_KMOD: the kernel module instead of the daemon; PAVO_RULES: its table of
+# ignored names.
 if [[ -n ${PAVO_KMOD:-} ]]; then
     mkdir -p "$base/$name"
+    opts=$opts${PAVO_RULES:+,rules=$PAVO_RULES}
     exec /usr/bin/mount -i -t pavofs -o "dev,suid,lowerdir=$base/$name,$opts" "$name" "$mnt"
 fi
 # PAVO_BIN: the daemon to run (a build next to the installed one);
