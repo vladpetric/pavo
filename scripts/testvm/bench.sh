@@ -16,7 +16,8 @@
 # The ovl arm is the kernel's overlayfs over the same tree (no PAVO): what an
 # in-kernel stacking filesystem costs. Its upper layer is a fresh ext4 on the
 # scratch disk, the same kind of disk as the lower one. The kmod arm is PAVO's
-# kernel module (kmod.sh load), over the same tree.
+# kernel module (kmod.sh load), over the same tree. The tmpfs arm builds a copy
+# of the tree in RAM: the most that keeping files in RAM could gain.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 C=$here/pavo-ctl.sh
@@ -82,6 +83,10 @@ case ${1:-} in
                     pavo-serve-classic) "$C" mount -o integrity=serve,uring=off; dir=$M ;;
                     pavo-full) "$C" mount -o integrity=full; dir=$M ;;
                     ovl) ovl_mount; dir=$M ;;
+                    tmpfs)
+                        mount -t tmpfs -o size=20G tmpfs "$M"
+                        cp -a "$L/." "$M/"
+                        dir=$M ;;
                     kmod) mount -t pavofs "$L" "$M"; dir=$M ;;
                 esac
                 drop
@@ -94,7 +99,7 @@ case ${1:-} in
                 um=0
                 if [[ $arm == ovl ]]; then
                     t=$(now); ovl_umount; um=$(since "$t")
-                elif [[ $arm == kmod ]]; then
+                elif [[ $arm == kmod || $arm == tmpfs ]]; then
                     t=$(now); umount "$M"; um=$(since "$t")
                 elif [[ $arm != native ]]; then
                     t=$(now); "$C" umount; um=$(since "$t")
