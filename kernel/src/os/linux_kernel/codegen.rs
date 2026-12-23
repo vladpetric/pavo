@@ -263,6 +263,7 @@ const ALLOWLIST_FUNCTION: &[&str] = &[
     // and the private tmpfs beside it
     "get_fs_type", "fs_context_for_mount", "put_fs_context", "vfs_parse_fs_qstr", "fc_mount_longterm",
     "try_lookup_noperm", "dentry_path_raw", "is_subdir", "kernel_read_file_from_path", "dentry_open", "iterate_dir",
+    "kernel_tmpfile_open", "vfs_copy_file_range", "vfs_fallocate", "vfs_fsync",
     // the C shim: os/linux_kernel's shim.c
     "rust_.*", "bch2_.*",
 ];

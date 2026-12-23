@@ -13,14 +13,15 @@ use crate::types::CStatic;
 use crate::util::ffi::c_char;
 
 use super::inode::refresh;
-use super::{fs_of, lower_dentry};
+use super::content::content;
+use super::fs_of;
 
 unsafe extern "C" fn get(_handler: *const c::xattr_handler, dentry: *mut c::dentry, inode: *mut c::inode,
                          name: *const c_char, buf: *mut c_void, size: usize) -> i32
 {
     unsafe {
         let _mounter = fs_of(inode).lower.as_mounter();
-        c::vfs_getxattr(no_idmap(), lower_dentry(dentry), name, buf, size) as i32
+        c::vfs_getxattr(no_idmap(), content(dentry), name, buf, size) as i32
     }
 }
 
@@ -29,7 +30,7 @@ unsafe extern "C" fn set(_handler: *const c::xattr_handler, _idmap: RawIdmap, de
                          flags: i32) -> i32
 {
     unsafe {
-        let lower = fs_of(inode).mnt_of(lower_dentry(dentry));
+        let lower = fs_of(inode).mnt_of(content(dentry));
         let _write = match lower.want_write() {
             Ok(w)  => w,
             Err(e) => return e.to_errno(),
@@ -37,9 +38,9 @@ unsafe extern "C" fn set(_handler: *const c::xattr_handler, _idmap: RawIdmap, de
         let _mounter = lower.as_mounter();
         // NULL: removed
         let ret = if value.is_null() {
-            c::vfs_removexattr(no_idmap(), lower_dentry(dentry), name)
+            c::vfs_removexattr(no_idmap(), content(dentry), name)
         } else {
-            c::vfs_setxattr(no_idmap(), lower_dentry(dentry), name, value, size, flags)
+            c::vfs_setxattr(no_idmap(), content(dentry), name, value, size, flags)
         };
         refresh(inode);
         ret

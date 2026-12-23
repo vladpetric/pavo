@@ -50,9 +50,8 @@ impl SuperOps for PavoFs {
             m.write(b",lowerdir=");
             m.write_escaped(dir.to_bytes(), b", \t\n\\");
         }
-        if self.ram.is_some() {
-            m.write(b",rules");
-        }
+        // not "rules": mount(8) gives a remount what it reads here, and any
+        // remount would then read the file again
         Ok(())
     }
 }

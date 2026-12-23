@@ -13,6 +13,7 @@
 
 use core::mem::MaybeUninit;
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicPtr, Ordering::*};
 
 use cstruct_macros::vtable;
 
@@ -24,6 +25,7 @@ use crate::types::CStatic;
 use crate::util::errno::{Errno, errptr_to_result, loff_to_result, ret_to_result_void};
 use crate::util::ffi::{c_char, c_long, c_void};
 
+use super::content::{self, content, content_inode, Reading};
 use super::inode::refresh;
 use super::ram::{self, ram_dir};
 use super::{fs_of, lower_dentry};
@@ -51,8 +53,18 @@ fn opened(real: *mut c::file) -> Result<Real, Errno> {
 /// An open file's private_data.
 struct Open {
     real: Real,
+    /// The one that has its contents, if they've moved since it was opened
+    moved: AtomicPtr<c::file>,
     /// A directory's RamDir, once a listing has got to it
-    ram:  Option<LowerFile>,
+    ram:   Option<LowerFile>,
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        if let Some(moved) = NonNull::new(*self.moved.get_mut()) {
+            drop(Real(moved));
+        }
+    }
 }
 
 /// @file, being opened, has @real below it from here.
@@ -64,7 +76,7 @@ unsafe fn give(file: *mut c::file, real: Real) -> Result<(), Errno> {
         // O_DIRECT is for the one below to allow: its page cache is the only
         // one
         (*file).f_mode |= (*real.0.as_ptr()).f_mode & c::FMODE_CAN_ODIRECT;
-        (*file).private_data = KBox::into_raw(kbox_new(Open { real, ram: None })?).cast();
+        (*file).private_data = KBox::into_raw(kbox_new(Open { real, moved: AtomicPtr::new(core::ptr::null_mut()), ram: None })?).cast();
     }
     Ok(())
 }
@@ -116,6 +128,32 @@ pub(super) unsafe fn finish_tmpfile(file: *mut c::file, dentry: *mut c::dentry, 
     }
 }
 
+/// What has @file's contents opened, for it.
+///
+/// # Safety
+/// @file is ours, open or being opened.
+unsafe fn open_below(file: *mut c::file) -> Result<Real, Errno> {
+    unsafe {
+        let fs = fs_of((*file).f_inode);
+        let below = content(dentry_of(file));
+        opened(c::backing_file_open(file, flags_below(file), &fs.mnt_of(below).path(below), fs.lower.cred()))
+    }
+}
+
+unsafe fn dentry_of(file: *mut c::file) -> *mut c::dentry {
+    unsafe { crate::os::file::File::from_raw(file) }.dentry()
+}
+
+/// Whether what failed with @e can be tried again: @file's contents had no
+/// room in RAM, and are below now.
+///
+/// # Safety
+/// @file is an open file of ours, its inode locked, and nobody is Reading it
+/// here.
+unsafe fn overflowed(file: *mut c::file, e: Errno) -> bool {
+    ram::is_full(e) && unsafe { content::overflow(fs_of((*file).f_inode), dentry_of(file), false) }.is_ok()
+}
+
 /// The file below @file, which has any flags fcntl(2) has changed in @file
 /// since.
 ///
@@ -123,7 +161,20 @@ pub(super) unsafe fn finish_tmpfile(file: *mut c::file, dentry: *mut c::dentry, 
 /// @file is an open file of ours.
 unsafe fn real(file: *mut c::file) -> Result<*mut c::file, Errno> {
     unsafe {
-        let real = (*(*file).private_data.cast::<Open>()).real.0.as_ptr();
+        let open = &*(*file).private_data.cast::<Open>();
+        let mut real = open.real.0.as_ptr();
+        if (*real).f_inode != content_inode((*file).f_inode) {
+            real = open.moved.load(Acquire);
+            if real.is_null() {
+                let new = open_below(file)?;
+                let ours = new.0.as_ptr();
+                // or another thread's, that was faster
+                match open.moved.compare_exchange(core::ptr::null_mut(), ours, AcqRel, Acquire) {
+                    Ok(_)      => real = core::mem::ManuallyDrop::new(new).0.as_ptr(),
+                    Err(other) => real = other,
+                }
+            }
+        }
         if ((*file).f_flags ^ (*real).f_flags) & !c::O_NOATIME != 0 {
             ret_to_result_void(c::rust_backing_file_setfl(real, (*file).f_flags))?;
         }
@@ -203,16 +254,12 @@ crate::vfs_ops! {
     };
     const DIR: bool = false;
 
-    fn open(inode: *mut c::inode, file: *mut c::file) -> Result<(), Errno>
+    fn open(_inode: *mut c::inode, file: *mut c::file) -> Result<(), Errno>
     {
         unsafe {
             // done with: the VFS has created and truncated
             (*file).f_flags &= !(c::O_CREAT | c::O_EXCL | c::O_NOCTTY | c::O_TRUNC);
-            let fs = fs_of(inode);
-            let below = lower_dentry(crate::os::file::File::from_raw(file).dentry());
-            let path = fs.mnt_of(below).path(below);
-            let real = opened(c::backing_file_open(file, flags_below(file), &path, fs.lower.cred()))?;
-            give(file, real)
+            give(file, open_below(file)?)
         }
     };
     fn release(_inode: *mut c::inode, file: *mut c::file) -> Result<(), Errno>
@@ -317,6 +364,9 @@ impl StackFileOps for DirFile {
     }
 }
 
+/// Room in RAM that a mapping leaves for others.
+const SPARE: u64 = 16 << 20;
+
 /// In a directory's position: it's in its RamDir. A file's position may be
 /// negative, but for the few that are errors.
 const RAM_POS: i64 = i64::MIN;
@@ -394,8 +444,8 @@ impl StackFileOps for DataFile {
                 return loff_to_result(c::generic_file_llseek(file, offset, whence));
             }
             // where the one below is doesn't matter, but as what this moves
-            let real = real(file)?;
             let _writing = Writing::lock(file);
+            let real = real(file)?;
             let _mounter = as_mounter(file);
             let pos = loff_to_result(c::vfs_llseek(real, offset, whence))?;
             loff_to_result(c::vfs_setpos(file, pos as i64, (*(*(*file).f_inode).i_sb).s_maxbytes))
@@ -405,6 +455,7 @@ impl StackFileOps for DataFile {
     fn read_iter(iocb: *mut c::kiocb, iter: *mut c::iov_iter) -> isize {
         unsafe {
             let file = (*iocb).ki_filp;
+            let _reading = Reading::start();
             ret_len(real(file).map(|real| {
                 c::backing_file_read_iter(real, iter, iocb, (*iocb).ki_flags, &mut ctx(file))
             }))
@@ -415,9 +466,26 @@ impl StackFileOps for DataFile {
         unsafe {
             let file = (*iocb).ki_filp;
             let _writing = Writing::lock(file);
-            ret_len(real(file).map(|real| {
-                c::backing_file_write_iter(real, iter, iocb, (*iocb).ki_flags, &mut ctx(file))
-            }))
+            let fs = fs_of((*file).f_inode);
+            let mut done = 0;
+            loop {
+                let in_ram = fs.in_ram(content(dentry_of(file)));
+                let ret = ret_len(real(file).map(|real| {
+                    c::backing_file_write_iter(real, iter, iocb, (*iocb).ki_flags, &mut ctx(file))
+                }));
+                if !in_ram {
+                    return if ret < 0 && done > 0 { done } else { done + ret };
+                }
+                match Errno::from_ret(ret as i64) {
+                    // Part of it: why not the rest, the next one says
+                    None if ret > 0 && c::rust_iov_iter_count(iter) > 0 => done += ret,
+                    None => return done + ret,
+                    Some(e) if ram::is_full(e) && (*iocb).ki_flags & c::IOCB_NOWAIT as i32 != 0 =>
+                        return if done > 0 { done } else { Errno::EAGAIN.to_errno() as isize },
+                    Some(e) if overflowed(file, e) => {}
+                    Some(_) => return if done > 0 { done } else { ret },
+                }
+            }
         }
     }
 
@@ -425,6 +493,7 @@ impl StackFileOps for DataFile {
         -> isize
     {
         unsafe {
+            let _reading = Reading::start();
             ret_len(real(file).map(|real| {
                 let mut iocb = sync_kiocb(file, *pos);
                 let ret = c::backing_file_splice_read(real, &mut iocb, pipe, len, flags, &mut ctx(file));
@@ -442,12 +511,17 @@ impl StackFileOps for DataFile {
     {
         unsafe {
             let _writing = Writing::lock(file);
-            ret_len(real(file).map(|real| {
-                let mut iocb = sync_kiocb(file, *pos);
-                let ret = c::backing_file_splice_write(pipe, real, &mut iocb, len, flags, &mut ctx(file));
-                *pos = iocb.ki_pos;
-                ret
-            }))
+            loop {
+                let ret = ret_len(real(file).map(|real| {
+                    let mut iocb = sync_kiocb(file, *pos);
+                    let ret = c::backing_file_splice_write(pipe, real, &mut iocb, len, flags, &mut ctx(file));
+                    *pos = iocb.ki_pos;
+                    ret
+                }));
+                if !Errno::from_ret(ret as i64).is_some_and(|e| overflowed(file, e)) {
+                    return ret;
+                }
+            }
         }
     }
 
@@ -455,6 +529,20 @@ impl StackFileOps for DataFile {
     /// faults.
     fn mmap(file: *mut c::file, vma: *mut c::vm_area_struct) -> Result<(), Errno> {
         unsafe {
+            // A fault that finds no room in RAM kills the writer. So a file
+            // that has holes there may be no room for goes below first
+            let inode = (*file).f_inode;
+            if let (Some(ram), true) = (&fs_of(inode).ram, c::rust_vma_may_write_shared(vma)) {
+                let dentry = dentry_of(file);
+                let holes = (c::i_size_read(inode) as u64).saturating_sub((*inode).i_blocks as u64 * 512);
+                // its lock comes before mmap's elsewhere, so it's not waited for
+                if ram.mnt.has(content(dentry)) && holes + SPARE > content::room(&ram.mnt) && c::rust_inode_trylock(inode)
+                {
+                    let _ = content::overflow(fs_of(inode), dentry, true);
+                    c::inode_unlock(inode);
+                }
+            }
+            let _reading = Reading::start();
             let real = real(file)?;
             ret_to_result_void(c::backing_file_mmap(real, vma, &mut ctx(file)))
         }
@@ -472,14 +560,19 @@ impl StackFileOps for DataFile {
     fn fallocate(file: *mut c::file, mode: i32, offset: i64, len: i64) -> Result<(), Errno> {
         unsafe {
             let _writing = Writing::lock(file);
-            let real = real(file)?;
             ret_to_result_void(c::file_remove_privs(file))?;
-            let ret = {
-                let _mounter = as_mounter(file);
-                c::vfs_fallocate(real, mode, offset, len)
-            };
-            refresh((*file).f_inode);
-            ret_to_result_void(ret)
+            loop {
+                let ret = {
+                    let real = real(file)?;
+                    let _mounter = as_mounter(file);
+                    ret_to_result_void(c::vfs_fallocate(real, mode, offset, len))
+                };
+                refresh((*file).f_inode);
+                match ret {
+                    Err(e) if overflowed(file, e) => {}
+                    ret => return ret,
+                }
+            }
         }
     }
 
@@ -496,6 +589,9 @@ impl StackFileOps for DataFile {
     {
         ret_len(unsafe {
             write_range(file_in, file_out, true, |real_in, real_out| {
+                // between RAM and below, only by the page
+                let across = (*(*real_in).f_inode).i_sb != (*(*real_out).f_inode).i_sb;
+                let flags = if across { c::COPY_FILE_SPLICE } else { flags };
                 let ret = c::vfs_copy_file_range(real_in, pos_in, real_out, pos_out, len, flags);
                 Errno::from_ret(ret as i64).map_or(Ok(ret), Err)
             })
@@ -526,20 +622,26 @@ impl StackFileOps for DataFile {
 /// Both are open files of ours - maybe of two mounts of it, as the VFS asks
 /// only that their ops are the same.
 unsafe fn write_range<R>(file_in: *mut c::file, file_out: *mut c::file, modifies: bool,
-                         f: impl FnOnce(*mut c::file, *mut c::file) -> Result<R, Errno>) -> Result<R, Errno>
+                         f: impl Fn(*mut c::file, *mut c::file) -> Result<R, Errno>) -> Result<R, Errno>
 {
     unsafe {
         let _writing = Writing::lock(file_out);
-        let (real_in, real_out) = (real(file_in)?, real(file_out)?);
         if modifies {
             ret_to_result_void(c::file_remove_privs(file_out))?;
         }
-        let ret = {
-            let _mounter = as_mounter(file_out);
-            f(real_in, real_out)
-        };
-        refresh((*file_out).f_inode);
-        ret
+        loop {
+            let ret = {
+                let _reading = Reading::start();
+                let (real_in, real_out) = (real(file_in)?, real(file_out)?);
+                let _mounter = as_mounter(file_out);
+                f(real_in, real_out)
+            };
+            refresh((*file_out).f_inode);
+            match ret {
+                Err(e) if overflowed(file_out, e) => {}
+                ret => return ret,
+            }
+        }
     }
 }
 

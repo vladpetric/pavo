@@ -6,10 +6,11 @@
 set -euo pipefail
 D=$(mktemp -d /var/tmp/kmod-ram.XXXX)
 L=$D/lower M=$D/m
-cleanup() { cd /; umount -q "$M" 2> /dev/null || true; rm -rf --one-file-system "$D"; }
+cleanup() { cd /; umount -q "$M" 2> /dev/null || true; umount -q "$L" 2> /dev/null || true; rm -rf --one-file-system "$D"; }
 trap cleanup EXIT
 trap 'echo "FAILED at line $LINENO: $BASH_COMMAND" >&2' ERR
 mkdir "$L" "$M"
+truncate -s 2G "$D/img"; mkfs.ext4 -q -E lazy_itable_init=0,lazy_journal_init=0 "$D/img"; mount -o loop "$D/img" "$L"
 printf '%s\n' '*.o' 'out/' '/top/build/' '!keep.o' '=out/kept/tracked' > "$D/rules"
 mkdir -p "$L/src/sub" "$L/out/kept" "$L/top"; echo old > "$L/src/below.o"
 mount -t pavofs -o "rules=$D/rules" "$L" "$M"
@@ -105,6 +106,38 @@ mkdir out/kept/new; ram out/kept/new; xdev out/kept/new plain
 echo 1 > out/kept/other; xdev out plain                # other would be tracked
 mv out/kept/tracked moved/t; below moved/t
 
+# out of RAM, by a rename to a name that is tracked
+python3 - moved <<'PY'
+import os, sys
+os.chdir(sys.argv[1])
+def check(what, ok):
+    if not ok: sys.exit(f"settle: {what}")
+for over in (None, "below", "ram"):
+    if over: open("final.c" if over == "below" else "final2.c", "w").write("old")
+    name = "final2.c" if over == "ram" else "final.c"
+    fd = os.open("t.o", os.O_CREAT | os.O_RDWR, 0o640); os.write(fd, b"one"); os.setxattr("t.o", "user.k", b"v")
+    r = os.open("t.o", os.O_RDONLY)
+    old = os.open(name, os.O_RDONLY) if over else None
+    os.rename("t.o", name)
+    check("old name", not os.path.exists("t.o"))
+    os.write(fd, b"two") # goes on being written, by who had it open
+    check("contents", open(name).read() == "onetwo" and os.pread(r, 9, 0) == b"onetwo")
+    a, b = os.fstat(fd), os.stat(name)
+    check("one file", (a.st_ino, a.st_nlink, a.st_mode, a.st_size) == (b.st_ino, 1, 0o100640, 6))
+    check("xattr", os.getxattr(name, "user.k") == b"v")
+    if old: check("what it replaced", os.pread(old, 9, 0) == b"old")
+    os.link(name, "l.c"); check("a link", os.fstat(fd).st_nlink == 2 and os.stat("l.c").st_ino == b.st_ino)
+    os.write(fd, b"3"); check("through it", open("l.c").read() == "onetwo3"); os.unlink("l.c")
+    check("listed once", os.listdir().count(name) == 1)
+    os.unlink(name); check("deleted", os.fstat(fd).st_nlink == 0)
+open("a.o", "w").write("1"); os.link("a.o", "b.o")
+try: os.rename("a.o", "a.c"); check("one of two names moved", False)
+except OSError as e: check("EXDEV", e.errno == 18)
+os.unlink("a.o"); os.rename("b.o", "stay.c")
+PY
+below moved/stay.c; [[ $(< "$L/moved/stay.c") == 1 ]]
+echo 3 > 'moved/z.o'; mv moved/z.o moved/stay.c; [[ $(< "$L/moved/stay.c") == 3 ]]; ! ls -A "$L/moved" | grep pavo
+
 # links, owners
 ln moved/new.o moved/new2.o; ram moved/new2.o; [[ $(stat -c %h moved/new.o) == 2 ]]
 if ln moved/new.o moved/new.c 2> /dev/null; then false; fi
@@ -118,11 +151,73 @@ setfacl -d -m u:4001:rwx g; echo 1 > g/z.o; echo 1 > g/z.c
 mkdir -m 755 h; echo 1 > h/x.o
 if setpriv --reuid 4000 --regid 4000 --clear-groups sh -c 'echo 1 > h/y.o' 2> /dev/null; then false; fi
 
-# a full tmpfs: new files go below
+# a full tmpfs: contents go below, names stay
 cd /; umount "$M"; mount -t pavofs -o "rules=$D/rules,size=1M" "$L" "$M"; cd "$M"
-head -c 1M /dev/zero > full.o 2> /dev/null || true; ram full.o
+below_used() { sync -f "$L"; df --output=used -B1K "$L" | tail -1; }
+before=$(below_used)
 mkdir more; for i in $(seq 1000); do echo $i > more/$i.o; done
-[[ $(ls more | wc -l) == 1000 && $(cat more/*.o | sort -n | tail -1) == 1000 ]]
+[[ $(ls more | wc -l) == 1000 && $(cat more/*.o | sort -n | tail -1) == 1000 ]]; ram more/1000.o
+python3 - out/big <<'PY'
+import ctypes, mmap, os, sys, threading
+p = sys.argv[1]
+def check(what, ok):
+    if not ok: sys.exit(f"overflow: {what}")
+# a file that grows out of RAM while it's read, mapped, and has all a file can
+fd = os.open(p, os.O_CREAT | os.O_RDWR, 0o600)
+os.write(fd, b"start"); os.fchmod(fd, 0o4751); os.fchown(fd, 4000, 4001)
+os.setxattr(p, "user.a", b"1"); os.setxattr(p, "trusted.b", b"2")
+ino = os.fstat(fd).st_ino
+early = os.open(p, os.O_RDONLY)
+view = mmap.mmap(early, 5, prot=mmap.PROT_READ)
+block = bytes(range(256)) * 256
+bad, stop = [], threading.Event()
+def reader():
+    while not stop.is_set():
+        got = os.pread(early, 5, 0)
+        if got != b"start": bad.append(got)
+        end = os.fstat(early).st_size
+        if end > 65536 and os.pread(early, 65536, end - 65536) != block: bad.append("end")
+ts = [threading.Thread(target=reader) for _ in range(4)]
+for t in ts: t.start()
+os.lseek(fd, 65536, 0) # a hole first
+for i in range(320): check("short write", os.write(fd, block) == len(block)) # 20 MiB
+stop.set()
+for t in ts: t.join()
+check(f"a reader saw {bad[:3]}", not bad)
+st = os.fstat(fd)
+check("size", st.st_size == 65536 * 321); check("inode number", st.st_ino == ino == os.stat(p).st_ino)
+check("links", st.st_nlink == 1); check("owner", (st.st_uid, st.st_gid) == (4000, 4001))
+check("xattrs", os.getxattr(p, "user.a") == b"1" and os.getxattr(p, "trusted.b") == b"2")
+check("mapping", view[:] == b"start")
+check("hole", os.pread(fd, 65536, 0) == b"start" + bytes(65531))
+check("hole stays one", st.st_blocks * 512 < st.st_size - 32768)
+for i in range(1, 321): check(f"block {i}", os.pread(early, 65536, i * 65536) == block)
+os.fsync(fd); os.link(p, p + "2"); check("a link", os.stat(p + "2").st_nlink == 2); os.unlink(p + "2")
+os.rename(p, p + "3"); check("renamed", open(p + "3", "rb").read(5) == b"start"); os.rename(p + "3", p)
+os.truncate(p, 7); check("truncated", os.fstat(early).st_size == 7)
+# our inodes dropped from memory don't take the contents with them
+os.lseek(fd, 0, 0); os.write(fd, block * 40); os.close(fd); os.close(early); view.close()
+for i in range(3): open("/proc/sys/vm/drop_caches", "w").write("3")
+check("contents after memory was reclaimed", open(p, "rb").read() == block * 40 and os.stat(p).st_ino == ino)
+# one write bigger than all of it, a fallocate, a copy, and a shared mapping
+fd2 = os.open(p + ".one", os.O_CREAT | os.O_RDWR | os.O_APPEND)
+check("one write", os.write(fd2, block * 64) == 4 << 20 and os.pread(fd2, 65536, 4128768) == block)
+fd3 = os.open(p + ".fa", os.O_CREAT | os.O_RDWR); os.posix_fallocate(fd3, 0, 4 << 20)
+fd4 = os.open(p + ".cp", os.O_CREAT | os.O_RDWR); n = 0
+while n < 4 << 20: n += os.copy_file_range(fd2, fd4, (4 << 20) - n, n, n)
+check("copy", os.pread(fd4, 4 << 20, 0) == block * 64)
+fd5 = os.open(p + ".mm", os.O_CREAT | os.O_RDWR); os.ftruncate(fd5, 4 << 20)
+m = mmap.mmap(fd5, 4 << 20); m[:] = block * 64; m.flush()
+check("mapped", os.pread(fd5, 4 << 20, 0) == block * 64)
+PY
+! ls -A "$L" | grep -v '^\(src\|moved\|top\|out\|f\|g\|h\|more\|lost+found\)$' # nothing with a name
+python3 - <<'PY'
+import os
+os.system("truncate -s 0 out/big*") # what's deleted or cut is freed below too
+PY
+rm more/*.o
+[[ $(($(below_used) - before)) -lt 2048 ]]
+echo again > more/a.o; ram more/a.o
 
 # new rules
 echo '*.c' > "$D/rules"; mount -o "remount,rules=$D/rules" "$M"

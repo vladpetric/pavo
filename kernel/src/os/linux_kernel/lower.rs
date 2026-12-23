@@ -176,6 +176,9 @@ impl LowerMnt {
         };
         let mnt = set(c"source", c"pavofs")
             .and_then(|()| set(c"size", size))
+            // names aren't limited: what doesn't fit is contents, which can go
+            // elsewhere
+            .and_then(|()| set(c"nr_inodes", c"0"))
             .and_then(|()| or_err(unsafe { c::fc_mount_longterm(fc) }));
         unsafe { c::put_fs_context(fc) };
         Self::owning(mnt?)
@@ -266,6 +269,31 @@ impl LowerFile {
 impl Drop for LowerFile {
     fn drop(&mut self) {
         unsafe { c::fput(self.as_ptr()) }
+    }
+}
+
+/// A new file with no name on @mnt, in its root, open to be read and written:
+/// it can be given a name.
+pub fn tmpfile(mnt: &LowerMnt) -> Result<LowerFile, Errno> {
+    let _write = mnt.want_write()?;
+    let flags = c::O_RDWR | c::O_LARGEFILE | c::O_NOATIME;
+    or_err(unsafe {
+        c::kernel_tmpfile_open(no_idmap(), &mnt.path(mnt.root()), (c::S_IFREG | 0o600) as u16, flags as i32, mnt.cred())
+    }).map(LowerFile)
+}
+
+/// The target of the symlink @dentry, given to @f.
+///
+/// # Safety
+/// @dentry is a symlink's, held.
+pub unsafe fn with_link<R>(dentry: *mut c::dentry, f: impl FnOnce(&CStr) -> Result<R, Errno>) -> Result<R, Errno> {
+    unsafe {
+        let mut done: c::delayed_call = core::mem::zeroed();
+        let target = c::vfs_get_link(dentry, &mut done);
+        let r = errptr_to_result(NonNull::new(target.cast_mut()).expect("a target, or an error"))
+            .and_then(|t| f(CStr::from_ptr(t.as_ptr().cast())));
+        c::rust_do_delayed_call(&mut done);
+        r
     }
 }
 
@@ -439,9 +467,10 @@ const FLAGS: u32 = c::S_SYNC | c::S_NOATIME | c::S_APPEND | c::S_IMMUTABLE | c::
 /// getattr asks for.
 ///
 /// # Safety
-/// Both are inodes, held; @from is the one below @to. @with is NULL, or a
-/// directory's other half, held: its subdirectories and its times count too.
-pub unsafe fn copy_attrs(to: *mut c::inode, from: *mut c::inode, with: *mut c::inode) {
+/// Both are inodes, held; @from is the one below @to, and @named the one whose
+/// links are its names, mostly the same. @with is NULL, or a directory's other
+/// half, held: its subdirectories and its times count too.
+pub unsafe fn copy_attrs(to: *mut c::inode, from: *mut c::inode, named: *mut c::inode, with: *mut c::inode) {
     unsafe {
         c::rust_spin_lock(&raw mut (*to).i_lock);
         (*to).i_mode = (*from).i_mode;
@@ -449,7 +478,7 @@ pub unsafe fn copy_attrs(to: *mut c::inode, from: *mut c::inode, with: *mut c::i
         (*to).i_gid  = (*from).i_gid;
         c::inode_set_atime_to_ts(to, c::inode_get_atime(from));
         let (mut mtime, mut ctime) = (c::inode_get_mtime(from), c::inode_get_ctime(from));
-        let mut nlink = (*from).__bindgen_anon_1.i_nlink;
+        let mut nlink = (*named).__bindgen_anon_1.i_nlink;
         if !with.is_null() {
             mtime = later(mtime, c::inode_get_mtime(with));
             ctime = later(ctime, c::inode_get_ctime(with));

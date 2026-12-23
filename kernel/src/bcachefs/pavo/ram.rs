@@ -35,13 +35,16 @@ use crate::os::rwsem::RwSem;
 use crate::util::alloc::{kbox_new, kbox_pin_init, KBox, KVmalloc, Vec};
 use crate::util::errno::{errptr_to_result, ret_to_result_void, Errno};
 
-use super::inode::ram_dir_slot;
+use super::inode::{content_slot, pin_of, ram_dir_slot};
 use super::rules::{parse_line, Rule, Rules, TEXT_MAX};
 use super::{lower_dentry, PavoFs};
 
 /// In the inode number of what's in RAM: the two filesystems number theirs
 /// apart, and the same number on one device would be the same file.
 pub(super) const INO: u64 = 1 << 62;
+
+/// An inode's pin, of one that has none.
+pub(super) const NOWHERE: usize = usize::MAX;
 
 /// The table of ignored names: rules.rs's.
 pub(super) struct Table {
@@ -113,9 +116,13 @@ pub(super) struct Ram {
     pub(super) mnt:   LowerMnt,
     #[pin]
     pub(super) table: Locked<RwSem, Table>,
-    /// Our inodes that have a RamDir: a reference held on each
+    /// Our inodes that know what nothing else does: those with a RamDir, and
+    /// files in RAM whose contents aren't. A reference is held on each, till
+    /// the directory or the file's last name goes
     #[pin]
-    dirs:             Locked<Mutex, Vec<Pinned>>,
+    pinned:           Locked<Mutex, Vec<Pinned>>,
+    /// What's in RAM is left to go with it at unmount
+    pub(super) spill: bool,
     /// The next RamDir's name
     next:             AtomicU64,
 }
@@ -134,12 +141,13 @@ pub(super) struct Home<'a> {
 }
 
 impl Ram {
-    pub(super) fn new(size: &core::ffi::CStr, table: Table) -> Result<core::pin::Pin<KBox<Ram>>, Errno> {
+    pub(super) fn new(size: &core::ffi::CStr, table: Table, spill: bool) -> Result<core::pin::Pin<KBox<Ram>>, Errno> {
         let mnt = LowerMnt::tmpfs(size)?;
         kbox_pin_init(pin_init!(Ram {
             mnt,
             table <- new_lock!(table, "pavofs table"),
-            dirs <- new_lock!(Vec::new(), "pavofs dirs"),
+            pinned <- new_lock!(Vec::new(), "pavofs pinned"),
+            spill,
             next: AtomicU64::new(0),
         }? Errno))
     }
@@ -154,8 +162,8 @@ impl Ram {
             return Ok(d.dentry());
         }
 
-        let mut name = Name([0; 16], 0);
-        write!(name, "{:x}", self.next.fetch_add(1, Relaxed)).map_err(|_| Errno::ENAMETOOLONG)?;
+        let mut name = Name::new();
+        name.number("", self.next.fetch_add(1, Relaxed))?;
         unsafe {
             let _mounter = self.mnt.as_mounter();
             let q = crate::os::dentry::qstr(name.as_os_str());
@@ -166,8 +174,7 @@ impl Ram {
                 ram, below: LowerRef::get(below), gone: AtomicBool::new(false), _last: None,
             })?;
             inherit(&self.mnt, &new, dir)?;
-            self.dirs.lock().push(Pinned(NonNull::new(dir).expect("an inode")))?;
-            c::ihold(dir);
+            self.pin(dir)?;
 
             let d = new.dentry();
             let slot = ram_dir_slot(dir);
@@ -177,14 +184,63 @@ impl Ram {
         }
     }
 
+    /// @inode kept in memory till unpin().
+    ///
+    /// # Safety
+    /// @inode is ours, held.
+    pub(super) unsafe fn pin(&self, inode: *mut c::inode) -> Result<(), Errno> {
+        let mut pinned = self.pinned.lock();
+        unsafe {
+            let at = pin_of(inode);
+            if at.load(Relaxed) == NOWHERE {
+                pinned.push(Pinned(NonNull::new(inode).expect("an inode")))?;
+                at.store(pinned.len() - 1, Relaxed);
+                c::ihold(inode);
+            }
+        }
+        Ok(())
+    }
+
+    /// pin() undone, if it was done.
+    ///
+    /// # Safety
+    /// @inode is ours, and the caller holds it too.
+    pub(super) unsafe fn unpin(&self, inode: *mut c::inode) {
+        let mut pinned = self.pinned.lock();
+        unsafe {
+            let at = pin_of(inode).swap(NOWHERE, Relaxed);
+            if at == NOWHERE {
+                return;
+            }
+            pinned.swap_remove(at);
+            if let Some(moved) = pinned.get(at) {
+                pin_of(moved.0.as_ptr()).store(at, Relaxed);
+            }
+            drop(pinned);
+            c::iput(inode)
+        }
+    }
+
     /// Our inodes let go of, for the filesystem to be unmounted: nothing else
     /// uses it any more.
     pub(super) fn release(&self) {
         loop {
             // iput() can't be under the lock: it evicts
-            let Some(p) = self.dirs.lock().pop() else { return };
+            let Some(p) = self.pinned.lock().pop() else { return };
             unsafe { c::iput(p.0.as_ptr()) }
         }
+    }
+
+    /// Every RamDir, with the directory below it's part of: for unmount,
+    /// when no more are made.
+    pub(super) fn dirs(&self) -> Result<Vec<(NonNull<c::dentry>, NonNull<c::dentry>)>, Errno> {
+        let mut all = Vec::new();
+        for p in self.pinned.lock().iter() {
+            let Some(d) = (unsafe { ram_dir(p.0.as_ptr()) }) else { continue };
+            all.push((NonNull::new(d.dentry()).expect("a dentry"),
+                      NonNull::new(d.below.as_ptr()).expect("a dentry")))?;
+        }
+        Ok(all)
     }
 
     /// Whether moving the directory @old, below, to @path would leave a file
@@ -196,11 +252,9 @@ impl Ram {
         // what's in them can't change, nor any be made or go: all of that
         // reads the table
         let mut inside: Vec<(NonNull<c::dentry>, NonNull<c::dentry>)> = Vec::new();
-        for p in self.dirs.lock().iter() {
-            let Some(d) = (unsafe { ram_dir(p.0.as_ptr()) }) else { continue };
-            if unsafe { c::is_subdir(d.below.as_ptr(), old) } {
-                inside.push((NonNull::new(d.below.as_ptr()).expect("a dentry"),
-                             NonNull::new(d.dentry()).expect("a dentry")))?;
+        for (ram, below) in self.dirs()?.iter() {
+            if unsafe { c::is_subdir(below.as_ptr(), old) } {
+                inside.push((*below, *ram))?;
             }
         }
         if inside.is_empty() {
@@ -279,15 +333,22 @@ pub(super) unsafe fn remove_dir(fs: &PavoFs, dir: *mut c::inode) -> Result<(), E
     }
     // if @dir stays after all, dir_for() makes another
     d.gone.store(true, Release);
-    let mut dirs = ram.dirs.lock();
-    let at = dirs.iter().position(|p| p.0.as_ptr() == dir);
-    let pinned = at.map(|at| dirs.swap_remove(at));
-    drop(dirs);
-    if let Some(p) = pinned {
-        // the caller has @dir too
-        unsafe { c::iput(p.0.as_ptr()) }
-    }
+    unsafe { ram.unpin(dir) };
     Ok(())
+}
+
+/// @inode's last name may have gone: then nothing finds its contents again but
+/// who has it open.
+///
+/// # Safety
+/// @inode is ours, held, and its attributes refreshed.
+pub(super) unsafe fn name_gone(fs: &PavoFs, inode: *mut c::inode) {
+    let Some(ram) = &fs.ram else { return };
+    unsafe {
+        if (*inode).__bindgen_anon_1.i_nlink == 0 && !content_slot(inode).load(Acquire).is_null() {
+            ram.unpin(inode)
+        }
+    }
 }
 
 impl PavoFs {
@@ -360,8 +421,14 @@ impl PavoFs {
             let dir = (*dentry).d_parent;
             let below = self.below(dir);
             let (Some(ram), Some(table)) = (&self.ram, table) else { return Ok(below) };
-            if self.in_ram(below.dir) || !table.ignored(PathBuf::new()?.path(dentry)?, is_dir) {
+            if self.in_ram(below.dir) {
                 return Ok(below);
+            }
+            match PathBuf::new()?.path(dentry) {
+                Ok(path) if table.ignored(path, is_dir) => {}
+                // one too long to be matched is durable, which is always right
+                Ok(_) | Err(Errno::ENAMETOOLONG) => return Ok(below),
+                Err(e) => return Err(e),
             }
             match ram.dir_for((*dir).d_inode, below.dir) {
                 Ok(dir) => Ok(Home { mnt: &ram.mnt, dir }),
@@ -409,11 +476,27 @@ impl PathBuf {
     }
 }
 
+/// To the log, as a warning.
+pub(super) fn warn(args: core::fmt::Arguments<'_>) {
+    if let Ok(s) = kernel::str::CString::try_from_fmt(args) {
+        crate::os::printk::printk_line(b"\x014pavofs: ", s.to_bytes())
+    }
+}
+
 /// A short name being written.
-struct Name([u8; 16], usize);
+pub(super) struct Name([u8; 32], usize);
 
 impl Name {
-    fn as_os_str(&self) -> &crate::util::os_str::OsStr {
+    pub(super) fn new() -> Self {
+        Name([0; 32], 0)
+    }
+
+    /// @prefix and @n.
+    pub(super) fn number(&mut self, prefix: &str, n: u64) -> Result<(), Errno> {
+        write!(self, "{prefix}{n:x}").map_err(|_| Errno::ENAMETOOLONG)
+    }
+
+    pub(super) fn as_os_str(&self) -> &crate::util::os_str::OsStr {
         crate::util::os_str::OsStrExt::from_bytes(&self.0[..self.1])
     }
 }

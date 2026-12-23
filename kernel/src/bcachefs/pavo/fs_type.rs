@@ -6,7 +6,8 @@
 //!
 //! With -o rules=FILE, what the table in FILE says is ignored is kept in RAM
 //! (ram.rs), at most size=SIZE of it, or half of the machine's. A remount with
-//! rules=FILE reads the table again; what's there stays where it is.
+//! rules=FILE reads the table again; what's there stays where it is. An unmount
+//! writes what's in RAM below (spill.rs), unless it was mounted with nospill.
 
 use core::ffi::CStr;
 use core::ptr::NonNull;
@@ -39,6 +40,8 @@ pub(super) struct Params {
     rules:    Option<CString>,
     /// The most that ignored files may take, as tmpfs's size= has it
     size:     Option<CString>,
+    /// What's in RAM isn't written below at unmount
+    nospill:  bool,
 }
 
 /// A directory mounted twice is one filesystem, as a disk is: two would each
@@ -84,12 +87,16 @@ impl FsType for Pavo {
     }
 
     fn new_context() -> impl Init<Params, Errno> {
-        init!(Params { lowerdir: None, rules: None, size: None }? Errno)
+        init!(Params { lowerdir: None, rules: None, size: None, nospill: false }? Errno)
     }
 
     /// What isn't ours is the VFS's: it takes "source", and refuses the rest.
     fn parse_param(fc: &mut FsContext<Self>, param: &mut FsParam) -> Result<i32, Errno> {
         let (key, val) = param.key_value();
+        if key == c"nospill" {
+            fc.ctx().nospill = true;
+            return Ok(0);
+        }
         let into: fn(&mut Params) -> &mut Option<CString> = match key.to_bytes() {
             b"lowerdir" => |p| &mut p.lowerdir,
             b"rules"    => |p| &mut p.rules,
@@ -116,7 +123,8 @@ impl FsType for Pavo {
         let table = fc.ctx().rules.take().map(|f| Table::read(&f)).transpose()?;
         let given = table.is_some();
         let size = fc.ctx().size.take();
-        let ram = table.map(|t| Ram::new(size.as_deref().unwrap_or(c"50%"), t)).transpose()?;
+        let spill = !fc.ctx().nospill;
+        let ram = table.map(|t| Ram::new(size.as_deref().unwrap_or(c"50%"), t, spill)).transpose()?;
         let fs = KBox::new(PavoFs { lower, ram, lowerdir, vfs_sb: MountedOn::new() }, GFP_KERNEL)?;
 
         // SAFETY: the LowerMnt's kern_unmount() waits for one, before the
@@ -136,6 +144,9 @@ impl FsType for Pavo {
             }
         };
         let fs = sb.sb().data();
+        if fs.ram.is_some() && !fc.rdonly() {
+            super::spill::clean(&fs.lower)?;
+        }
         // SAFETY: the superblock's own LowerMnt holds the one below
         if unsafe { sb.stack_on(fs.lower.sb()) }.is_err() {
             return Err(fc.invalf(format_args!("too many filesystems stacked on each other")));
@@ -155,6 +166,9 @@ impl FsType for Pavo {
 
     fn unmounting(sb: &SuperBlock<PavoFs>) {
         if let Some(ram) = &sb.data().ram {
+            if ram.spill && !sb.rdonly() {
+                super::spill::spill(sb, ram);
+            }
             ram.release()
         }
     }

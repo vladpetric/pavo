@@ -401,6 +401,56 @@ static inline void rust_put_fs_type(struct file_system_type *type)
 	module_put(type->owner);
 }
 
+static inline int rust_mapping_deny_writable(struct address_space *mapping)
+{
+	return mapping_deny_writable(mapping);
+}
+
+static inline void rust_mapping_allow_writable(struct address_space *mapping)
+{
+	mapping_allow_writable(mapping);
+}
+
+static inline bool rust_mapping_mapped(struct address_space *mapping)
+{
+	return mapping_mapped(mapping);
+}
+
+static inline bool rust_vma_may_write_shared(struct vm_area_struct *vma)
+{
+	return (vma->vm_flags & VM_SHARED) && (vma->vm_flags & VM_MAYWRITE);
+}
+
+static inline bool rust_inode_trylock(struct inode *inode)
+{
+	return inode_trylock(inode);
+}
+
+static inline size_t rust_iov_iter_count(const struct iov_iter *iter)
+{
+	return iov_iter_count(iter);
+}
+
+static inline void rust_remove_inode_hash(struct inode *inode)
+{
+	remove_inode_hash(inode);
+}
+
+static inline void rust_insert_inode_hash(struct inode *inode, unsigned long hash)
+{
+	__insert_inode_hash(inode, hash);
+}
+
+static inline void rust_do_delayed_call(struct delayed_call *call)
+{
+	do_delayed_call(call);
+}
+
+static inline bool rust_fatal_signal_pending(void)
+{
+	return fatal_signal_pending(current);
+}
+
 /*
  * fcntl(F_SETFL)'s changes to a file, @flags, made to the one below it, @real:
  * as overlayfs's ovl_change_flags(), which isn't exported.

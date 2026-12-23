@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: GPL-2.0
+
+//! Contents apart from their name. A file's are where its name is, until they
+//! are moved: a file in RAM that has no room to grow goes on in one below that
+//! has no name, its name staying in the tmpfs. That one has all but the name
+//! and the link count: data, attributes, xattrs. It's an O_TMPFILE, so a crash
+//! or the last close of a deleted file frees it, and it's linked where it
+//! belongs if it gets a name below after all.
+//!
+//! They are moved with our inode locked, which every write holds. Readers
+//! don't: they are in an SRCU read section, waited for before the pages in RAM
+//! are freed. A shared mapping that can be written is of the old file for good,
+//! so a file with one can't be moved.
+
+use core::ptr::{null_mut, NonNull};
+use core::sync::atomic::{AtomicPtr, Ordering::*};
+
+use crate::c;
+use crate::os::lower::{self, no_idmap, Creating, LowerFile, LowerMnt, LowerRef};
+use crate::os::posix_acl::{AclType, PosixAcl};
+use crate::util::alloc::{kbox_new, KBox, Vec};
+use crate::util::errno::{errptr_to_result, loff_to_result, ret_to_result_void, Errno};
+
+use super::inode::{content_slot, lower_inode, refresh};
+use super::ram::{self, Home};
+use super::{lower_dentry, PavoFs};
+
+pub(super) struct Content {
+    file: LowerFile,
+    /// What was below its name and our inode before they got a name below,
+    /// kept for who found them there with no lock
+    was:  AtomicPtr<c::dentry>,
+}
+
+impl Drop for Content {
+    fn drop(&mut self) {
+        if let Some(was) = NonNull::new(*self.was.get_mut()) {
+            // the dentry holds its inode, but our inode had a reference too
+            unsafe {
+                let inode = (*was.as_ptr()).d_inode;
+                drop(LowerRef::adopt(was));
+                c::iput(inode);
+            }
+        }
+    }
+}
+
+/// Our inode's pointer to its contents, if they were moved. Set once.
+pub(super) type Slot = AtomicPtr<Content>;
+
+/// # Safety
+/// The slot's inode is being evicted.
+pub(super) unsafe fn free_slot(slot: &Slot) {
+    if let Some(d) = NonNull::new(slot.swap(null_mut(), AcqRel)) {
+        drop(unsafe { KBox::from_raw(d.as_ptr()) });
+    }
+}
+
+/// What has the contents and attributes of @dentry's file: a dentry below.
+///
+/// # Safety
+/// @dentry is ours, held, with an inode.
+pub(super) unsafe fn content(dentry: *mut c::dentry) -> *mut c::dentry {
+    unsafe {
+        match content_slot((*dentry).d_inode).load(Acquire).as_ref() {
+            Some(moved) => moved.dentry(),
+            None        => lower_dentry(dentry),
+        }
+    }
+}
+
+/// The inode of content().
+///
+/// # Safety
+/// @inode is ours, held.
+pub(super) unsafe fn content_inode(inode: *mut c::inode) -> *mut c::inode {
+    unsafe {
+        match content_slot(inode).load(Acquire).as_ref() {
+            Some(moved) => (*moved.dentry()).d_inode,
+            None        => lower_inode(inode),
+        }
+    }
+}
+
+impl Content {
+    pub(super) fn dentry(&self) -> *mut c::dentry {
+        unsafe { crate::os::file::File::from_raw(self.file.as_ptr()) }.dentry()
+    }
+}
+
+/// A read of a file's contents, which stay where they were found until it
+/// drops.
+pub(super) struct Reading(i32);
+
+impl Reading {
+    pub(super) fn start() -> Self {
+        Reading(unsafe { c::rust_pavo_read_lock() })
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        unsafe { c::rust_pavo_read_unlock(self.0) }
+    }
+}
+
+/// The contents of @dentry's file, in RAM, moved below. ENOSPC if they can't
+/// be, which is what the caller had.
+///
+/// # Safety
+/// @dentry is ours, held, its inode locked. The caller isn't Reading; if it
+/// holds a lock that one who is may want, as mmap's is, it says it @cant_wait,
+/// and the RAM is freed later.
+pub(super) unsafe fn overflow(fs: &PavoFs, dentry: *mut c::dentry, cant_wait: bool) -> Result<(), Errno> {
+    unsafe {
+        let inode = (*dentry).d_inode;
+        let from = lower_dentry(dentry);
+        let Some(ram) = &fs.ram else { return Err(Errno::ENOSPC) };
+        if !fs.in_ram(content(dentry)) || (*inode).i_mode as u32 & c::S_IFMT != c::S_IFREG {
+            return Err(Errno::ENOSPC);
+        }
+        // from here on nobody can make a mapping to write to, if nobody has
+        let mapping = (*(*from).d_inode).i_mapping;
+        if c::rust_mapping_deny_writable(mapping) != 0 {
+            return Err(Errno::ENOSPC);
+        }
+        let moved = copy(&ram.mnt, from, &fs.lower).and_then(|(old, new)| {
+            Ok((old, kbox_new(Content { file: new, was: AtomicPtr::new(null_mut()) })?))
+        });
+        let (old, new) = match moved {
+            Ok(moved) => moved,
+            Err(e) => {
+                c::rust_mapping_allow_writable(mapping);
+                return Err(e);
+            }
+        };
+        // found through our inode alone, from here on
+        if let Err(e) = ram.pin(inode) {
+            c::rust_mapping_allow_writable(mapping);
+            return Err(e);
+        }
+        content_slot(inode).store(KBox::into_raw(new), Release);
+        refresh(inode);
+
+        // One that only reads a mapping of it goes on seeing the old pages:
+        // kept, then, till our inode goes
+        if cant_wait {
+            return Ok(());
+        }
+        c::rust_pavo_synchronize();
+        if !c::rust_mapping_mapped(mapping) {
+            let mode = c::FALLOC_FL_PUNCH_HOLE | c::FALLOC_FL_KEEP_SIZE;
+            let _mounter = ram.mnt.as_mounter();
+            // if it fails, they're freed later
+            c::vfs_fallocate(old.as_ptr(), mode as i32, 0, i64::MAX & !(c::PAGE_SIZE as i64 - 1));
+        }
+        Ok(())
+    }
+}
+
+/// The file @old, in RAM, given the name @new below, which isn't ignored: it's
+/// on disk before it has it, and replaces what has it in one step. Then its
+/// name in RAM is removed. EXDEV if it can't be moved.
+///
+/// # Safety
+/// rename()'s: ours, both directories and @old's inode locked; @home is where
+/// a file goes that is @new.
+pub(super) unsafe fn settle(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentry, home: Home<'_>)
+    -> Result<(), Errno>
+{
+    unsafe {
+        let inode = (*old).d_inode;
+        // another name of it would be left in RAM
+        if (*inode).i_mode as u32 & c::S_IFMT != c::S_IFREG || (*inode).__bindgen_anon_1.i_nlink != 1 {
+            return Err(Errno::EXDEV);
+        }
+        if fs.in_ram(content(old)) {
+            overflow(fs, old, false).map_err(|e| if e == Errno::ENOSPC { Errno::EXDEV } else { e })?;
+        }
+        let moved = &*content_slot(inode).load(Acquire);
+
+        // The file is the caller's or not, but the VFS has let it be moved
+        let _mounter = home.mnt.as_mounter();
+        ret_to_result_void(c::vfs_fsync(moved.file.as_ptr(), 0))?;
+        let name = (*new).__bindgen_anon_1.d_name;
+        let onto = NonNull::new((*new).d_inode).map(|_| lower_dentry(new)).filter(|d| !fs.in_ram(*d));
+        let link = |name: &c::qstr| Creating::start(home.mnt, home.dir, name)?.link(moved.dentry());
+        let named = if onto.is_none() {
+            link(&name)?
+        } else {
+            // nothing sees this name but a crash
+            let mut tmp = ram::Name::new();
+            tmp.number(".pavo.", (*(*moved.dentry()).d_inode).i_ino as u64)?;
+            let named = link(&crate::os::dentry::qstr(tmp.as_os_str()))?;
+            if let Err(e) = lower::rename(home.mnt, home.dir, named.as_ptr(), home.dir, &name, 0) {
+                let _ = lower::remove(home.mnt, home.dir, named.as_ptr(), false);
+                return Err(e);
+            }
+            named
+        };
+
+        // From here it's done, whatever happens: the name in RAM is one that
+        // the VFS is about to forget
+        let from = fs.home_of((*old).d_parent, lower_dentry(old))?;
+        if let Err(e) = lower::remove(from.mnt, from.dir, lower_dentry(old), false) {
+            ram::warn(format_args!("a moved file's old name stays in RAM: {}", e.to_errno()));
+        }
+        super::inode::rebase(inode, (*moved.dentry()).d_inode);
+        moved.was.store(super::dir::replace(old, named).into_raw(), Release);
+        // found below, now
+        if let Some(ram) = &fs.ram {
+            ram.unpin(inode);
+        }
+        Ok(())
+    }
+}
+
+/// A copy of the file @from, on @mnt, with no name, on @to: both, open.
+///
+/// # Safety
+/// @from is a regular file's, held, that nobody writes to.
+pub(super) unsafe fn copy(mnt: &LowerMnt, from: *mut c::dentry, to: &LowerMnt) -> Result<(LowerFile, LowerFile), Errno> {
+    unsafe {
+        let _mounter = to.as_mounter();
+        let old = lower::open(mnt, from, c::O_RDWR | c::O_LARGEFILE | c::O_NOATIME)?;
+        let new = lower::tmpfile(to)?;
+
+        let size = c::i_size_read((*from).d_inode);
+        let mut pos = 0;
+        while pos < size {
+            // ENXIO: nothing but a hole from here on
+            let data = match loff_to_result(c::vfs_llseek(old.as_ptr(), pos, c::SEEK_DATA as i32)) {
+                Err(e) if e == Errno::ENXIO => break,
+                r => r? as i64,
+            };
+            let hole = loff_to_result(c::vfs_llseek(old.as_ptr(), data, c::SEEK_HOLE as i32))? as i64;
+            pos = data;
+            while pos < hole {
+                let len = (hole - pos).min(1 << 30) as usize;
+                let n = c::vfs_copy_file_range(old.as_ptr(), pos, new.as_ptr(), pos, len, c::COPY_FILE_SPLICE);
+                ret_to_result_void((n as i32).min(0))?;
+                if n == 0 {
+                    return Err(Errno::EIO);
+                }
+                pos += n as i64;
+                if c::rust_fatal_signal_pending() {
+                    return Err(Errno::EINTR);
+                }
+            }
+        }
+        copy_meta(from, to, crate::os::file::File::from_raw(new.as_ptr()).dentry(), Some(size))?;
+        Ok((old, new))
+    }
+}
+
+/// All else that @from has, but its name, given to @new, on @to: owner, mode,
+/// xattrs, ACLs, times, and @size.
+///
+/// # Safety
+/// Both are held, and nobody changes them; the caller has the mounter's
+/// credentials.
+pub(super) unsafe fn copy_meta(from: *mut c::dentry, to: &LowerMnt, new: *mut c::dentry, size: Option<i64>)
+    -> Result<(), Errno>
+{
+    unsafe {
+        let inode = (*from).d_inode;
+        let mut attr: c::iattr = core::mem::zeroed();
+        attr.ia_valid = c::ATTR_FORCE | c::ATTR_UID | c::ATTR_GID;
+        *attr.__bindgen_anon_1.ia_uid.as_mut() = (*inode).i_uid;
+        *attr.__bindgen_anon_2.ia_gid.as_mut() = (*inode).i_gid;
+        if let Some(size) = size {
+            attr.ia_valid |= c::ATTR_SIZE;
+            attr.ia_size = size;
+        }
+        lower::change(to, new, &mut attr)?;
+
+        let write = to.want_write()?;
+        copy_xattrs(from, new)?;
+        // not among the xattrs: they aren't stored as they're shown
+        for (ty, name) in [(AclType::Access, c"system.posix_acl_access"), (AclType::Default, c"system.posix_acl_default")] {
+            if let Some(Ok(acl)) = NonNull::new(c::get_inode_acl(inode, ty as i32)).map(errptr_to_result) {
+                let acl = PosixAcl::from_raw(acl.cast());
+                ret_to_result_void(c::vfs_set_acl(no_idmap(), new, name.as_ptr().cast(), acl.as_raw().cast()))?;
+            }
+        }
+        drop(write);
+
+        // what changes neither of the two before: a chown drops setuid
+        let mut attr: c::iattr = core::mem::zeroed();
+        attr.ia_valid = c::ATTR_FORCE | c::ATTR_ATIME | c::ATTR_ATIME_SET | c::ATTR_MTIME | c::ATTR_MTIME_SET;
+        // a symlink has none to change
+        if (*inode).i_mode as u32 & c::S_IFMT != c::S_IFLNK {
+            attr.ia_valid |= c::ATTR_MODE;
+        }
+        attr.ia_mode = (*inode).i_mode;
+        attr.ia_atime = c::inode_get_atime(inode);
+        attr.ia_mtime = c::inode_get_mtime(inode);
+        lower::change(to, new, &mut attr)
+    }
+}
+
+/// # Safety
+/// copy_meta()'s.
+unsafe fn copy_xattrs(from: *mut c::dentry, new: *mut c::dentry) -> Result<(), Errno> {
+    unsafe {
+        let len = c::vfs_listxattr(from, null_mut(), 0);
+        if len <= 0 {
+            return match Errno::from_ret(len as i64) {
+                Some(e) if e != Errno::EOPNOTSUPP => Err(e),
+                _ => Ok(()),
+            };
+        }
+        let mut list = Vec::from_elem(0u8, len as usize)?;
+        let len = c::vfs_listxattr(from, list.as_mut_ptr().cast(), list.len());
+        ret_to_result_void((len as i32).min(0))?;
+        let mut value: Vec<u8> = Vec::new();
+        for name in list[..len as usize].split_inclusive(|b| *b == 0) {
+            if name.starts_with(b"system.posix_acl_") {
+                continue;
+            }
+            let name = name.as_ptr().cast();
+            let len = c::vfs_getxattr(no_idmap(), from, name, null_mut(), 0);
+            ret_to_result_void((len as i32).min(0))?;
+            if value.len() < len as usize {
+                value = Vec::from_elem(0u8, len as usize)?;
+            }
+            let len = c::vfs_getxattr(no_idmap(), from, name, value.as_mut_ptr().cast(), value.len());
+            ret_to_result_void((len as i32).min(0))?;
+            ret_to_result_void(c::vfs_setxattr(no_idmap(), new, name, value.as_ptr().cast(), len as usize, 0))?;
+        }
+        Ok(())
+    }
+}
+
+/// The room left in RAM, in bytes.
+pub(super) fn room(mnt: &LowerMnt) -> u64 {
+    let mut st: c::kstatfs = unsafe { core::mem::zeroed() };
+    let ret = unsafe { c::vfs_statfs(&mnt.path(mnt.root()), (&raw mut st).cast()) };
+    if ret != 0 { 0 } else { st.f_bavail as u64 * st.f_bsize as u64 }
+}

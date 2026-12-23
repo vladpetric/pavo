@@ -515,3 +515,21 @@ void rust_bio_pages_free(void *p, size_t size)
 {
 	free_pages((unsigned long) p, get_order(size));
 }
+
+/* pavo/content.rs's: readers of a file whose contents may be moved */
+DEFINE_STATIC_SRCU(pavo_reading);
+
+int rust_pavo_read_lock(void)
+{
+	return srcu_read_lock(&pavo_reading);
+}
+
+void rust_pavo_read_unlock(int idx)
+{
+	srcu_read_unlock(&pavo_reading, idx);
+}
+
+void rust_pavo_synchronize(void)
+{
+	synchronize_srcu_expedited(&pavo_reading);
+}

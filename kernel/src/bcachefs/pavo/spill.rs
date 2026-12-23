@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: GPL-2.0
+
+//! What's in RAM, written below at unmount, so the next mount has it.
+//!
+//! A crash meanwhile mustn't leave half a file under its name, with a time that
+//! says it's newer than what it was made from. So it's all copied to a
+//! directory of PAVO's first, .pavo/spill; then synced; and then each name in a
+//! RamDir is renamed to where it belongs, a file or a whole tree at once. A
+//! crash leaves some of them, each whole; what's left in .pavo/spill, the next
+//! mount removes.
+//!
+//! An error costs what it's about, which was only in RAM and is ignored by git:
+//! it's logged, and the rest goes on.
+
+use core::ptr::NonNull;
+use core::sync::atomic::Ordering::*;
+
+use crate::c;
+use crate::os::dentry::qstr;
+use crate::os::lower::{self, Creating, LowerMnt, LowerRef};
+use crate::os::super_block::SuperBlock;
+use crate::posix::mode::umode_t;
+use crate::util::alloc::Vec;
+use crate::util::errno::Errno;
+use crate::util::os_str::{OsStr, OsStrExt};
+
+use super::content::{self, copy_meta};
+use super::inode::{content_slot, PavoInode};
+use super::ram::{names, warn, Name, Ram};
+use super::PavoFs;
+
+struct Spill<'a> {
+    sb:    &'a SuperBlock<PavoFs>,
+    ram:   &'a LowerMnt,
+    lower: &'a LowerMnt,
+    /// Files with several names: what each is in RAM, and the first copy
+    links: Vec<(NonNull<c::inode>, LowerRef)>,
+    /// Directories copied, whose times what's put in them changes: outer ones
+    /// first
+    dirs:  Vec<(LowerRef, LowerRef)>,
+    failed: usize,
+}
+
+/// See the file comment.
+pub(super) fn spill(sb: &SuperBlock<PavoFs>, ram: &Ram) {
+    let lower = &sb.data().lower;
+    let _mounter = lower.as_mounter();
+    let mut s = Spill { sb, ram: &ram.mnt, lower, links: Vec::new(), dirs: Vec::new(), failed: 0 };
+    if let Err(e) = s.run(ram) {
+        warn(format_args!("ignored files were not written at unmount: {}", e.to_errno()));
+    } else if s.failed > 0 {
+        warn(format_args!("{} ignored files were not written at unmount", s.failed));
+    }
+}
+
+/// What a crash left of a spill removed.
+pub(super) fn clean(lower: &LowerMnt) -> Result<(), Errno> {
+    let _mounter = lower.as_mounter();
+    unsafe {
+        let Some(dir) = existing(lower.root(), b".pavo")? else { return Ok(()) };
+        match existing(dir.as_ptr(), b"spill")? {
+            Some(old) => remove_tree(lower, dir.as_ptr(), old)?,
+            None      => return Ok(()),
+        }
+        // others may have put something there
+        let _ = lower::remove(lower, lower.root(), dir.as_ptr(), true);
+        Ok(())
+    }
+}
+
+impl Spill<'_> {
+    fn run(&mut self, ram: &Ram) -> Result<(), Errno> {
+        // our inodes hold both dentries of each till release()
+        let mut jobs: Vec<(NonNull<c::dentry>, LowerRef, LowerRef, Vec<u8>)> = Vec::new();
+        let mut stage = None;
+        for (dir, below) in ram.dirs()?.iter() {
+            for e in unsafe { names(self.ram, dir.as_ptr())? } {
+                let stage = match &stage {
+                    Some(stage) => stage,
+                    None => stage.insert(self.stage()?),
+                };
+                let mut tmp = Name::new();
+                tmp.number("", jobs.len() as u64)?;
+                let copied = unsafe {
+                    LowerRef::cached(dir.as_ptr(), &name(&e.name)).and_then(|from| from.ok_or(Errno::ENOENT))
+                        .and_then(|from| self.tree(from, stage, tmp.as_os_str().as_bytes()))
+                };
+                match copied {
+                    Ok(new) => {
+                        let stage = unsafe { LowerRef::get(stage.as_ptr()) };
+                        jobs.push((*below, stage, new, e.name))?
+                    }
+                    Err(_) => self.failed += 1,
+                }
+            }
+        }
+        let Some(stage) = stage else { return Ok(()) };
+
+        while let Some((from, new)) = self.dirs.pop() {
+            if unsafe { copy_meta(from.as_ptr(), self.lower, new.as_ptr(), None) }.is_err() {
+                self.failed += 1;
+            }
+        }
+        self.lower.sync()?;
+        // the directories below change when names are put in them, but a build
+        // may go by their times, so they get those they were seen to have
+        let mut times: Vec<(NonNull<c::dentry>, c::timespec64)> = Vec::new();
+        for (dir, below) in ram.dirs()?.iter() {
+            let mtime = |d: &NonNull<c::dentry>| unsafe { c::inode_get_mtime((*d.as_ptr()).d_inode) };
+            times.push((*below, lower::later(mtime(below), mtime(dir))))?;
+        }
+        for (below, stage, new, to) in jobs.iter() {
+            let moved = unsafe {
+                lower::rename(self.lower, stage.as_ptr(), new.as_ptr(), below.as_ptr(), &name(to), c::RENAME_NOREPLACE)
+            };
+            if moved.is_err() {
+                self.failed += 1;
+            }
+        }
+        for (below, mtime) in times.iter() {
+            let mut attr: c::iattr = unsafe { core::mem::zeroed() };
+            attr.ia_valid = c::ATTR_FORCE | c::ATTR_MTIME | c::ATTR_MTIME_SET;
+            attr.ia_mtime = *mtime;
+            let _ = unsafe { lower::change(self.lower, below.as_ptr(), &mut attr) };
+        }
+        drop(jobs);
+        drop(stage);
+        clean(self.lower)
+    }
+
+    /// An empty .pavo/spill.
+    fn stage(&self) -> Result<LowerRef, Errno> {
+        clean(self.lower)?;
+        unsafe {
+            let root = self.lower.root();
+            let dir = match existing(root, b".pavo")? {
+                Some(dir) => dir,
+                None => Creating::start(self.lower, root, &name(b".pavo"))?.mkdir(umode_t(0o700))?,
+            };
+            Creating::start(self.lower, dir.as_ptr(), &name(b"spill"))?.mkdir(umode_t(0o700))
+        }
+    }
+
+    /// @from, with all that's in it, copied to @dir as @to. What fails in it
+    /// is left out.
+    unsafe fn tree(&mut self, from: LowerRef, dir: &LowerRef, to: &[u8]) -> Result<LowerRef, Errno> {
+        unsafe {
+            let top = self.one(&from, dir, to)?;
+            if !is_dir(&from) {
+                return Ok(top);
+            }
+            let mut left: Vec<(LowerRef, LowerRef)> = Vec::new();
+            left.push((from, LowerRef::get(top.as_ptr())))?;
+            while let Some((from, new)) = left.pop() {
+                for e in names(self.ram, from.as_ptr())? {
+                    let Some(child) = LowerRef::cached(from.as_ptr(), &name(&e.name))? else { continue };
+                    match self.one(&child, &new, &e.name) {
+                        Ok(made) if e.is_dir => left.push((child, made))?,
+                        Ok(_)  => {}
+                        Err(_) => self.failed += 1,
+                    }
+                }
+                self.dirs.push((from, new))?;
+            }
+            Ok(top)
+        }
+    }
+
+    /// @from copied to @dir as @to: of a directory, only itself, its owner,
+    /// mode and times left for later.
+    unsafe fn one(&mut self, from: &LowerRef, dir: &LowerRef, to: &[u8]) -> Result<LowerRef, Errno> {
+        unsafe {
+            let inode = NonNull::new(from.inode()).ok_or(Errno::ENOENT)?;
+            let mode = (*inode.as_ptr()).i_mode;
+            let linked = (*inode.as_ptr()).__bindgen_anon_1.i_nlink > 1 && !is_dir(from);
+            let start = || Creating::start(self.lower, dir.as_ptr(), &name(to));
+
+            if linked {
+                if let Some((_, first)) = self.links.iter().find(|(i, _)| *i == inode) {
+                    return start()?.link(first.as_ptr());
+                }
+            }
+            let new = match mode as u32 & c::S_IFMT {
+                c::S_IFDIR => return start()?.mkdir(umode_t(0o700)),
+                c::S_IFREG => {
+                    let ours = PavoInode::find(self.sb, inode.as_ptr());
+                    let moved = ours.as_ref().and_then(|i| {
+                        content_slot(core::ptr::from_ref(&**i).cast_mut().cast()).load(Acquire).as_ref()
+                    });
+                    match moved {
+                        // it's below already, but for its name
+                        Some(moved) => start()?.link(moved.dentry())?,
+                        None => {
+                            let (_, file) = content::copy(self.ram, from.as_ptr(), self.lower)?;
+                            let file = crate::os::file::File::from_raw(file.as_ptr());
+                            start()?.link(file.dentry())?
+                        }
+                    }
+                }
+                kind => {
+                    let new = if kind == c::S_IFLNK {
+                        lower::with_link(from.as_ptr(), |target| start()?.symlink(target))?
+                    } else {
+                        start()?.mknod(umode_t(mode), (*inode.as_ptr()).i_rdev)?
+                    };
+                    copy_meta(from.as_ptr(), self.lower, new.as_ptr(), None)?;
+                    new
+                }
+            };
+            if linked {
+                self.links.push((inode, LowerRef::get(new.as_ptr())))?;
+            }
+            Ok(new)
+        }
+    }
+}
+
+fn name(of: &[u8]) -> c::qstr {
+    qstr(OsStr::from_bytes(of))
+}
+
+fn is_dir(d: &LowerRef) -> bool {
+    let inode = d.inode();
+    !inode.is_null() && unsafe { (*inode).i_mode } as u32 & c::S_IFMT == c::S_IFDIR
+}
+
+/// The directory @what in @dir, if there is one.
+///
+/// # Safety
+/// @dir is a directory's dentry, held.
+unsafe fn existing(dir: *mut c::dentry, what: &[u8]) -> Result<Option<LowerRef>, Errno> {
+    let d = unsafe { LowerRef::lookup(dir, &name(what))? };
+    Ok(is_dir(&d).then_some(d))
+}
+
+/// The directory @victim, in @dir, removed with all in it.
+///
+/// # Safety
+/// Both are held; nobody else uses what's in @victim.
+unsafe fn remove_tree(mnt: &LowerMnt, dir: *mut c::dentry, victim: LowerRef) -> Result<(), Errno> {
+    unsafe {
+        let mut left: Vec<(LowerRef, LowerRef)> = Vec::new();
+        left.push((LowerRef::get(dir), victim))?;
+        while let Some((parent, d)) = left.pop() {
+            let mut inside: Vec<LowerRef> = Vec::new();
+            for e in names(mnt, d.as_ptr())? {
+                let child = LowerRef::lookup(d.as_ptr(), &name(&e.name))?;
+                if is_dir(&child) {
+                    inside.push(child)?;
+                } else {
+                    lower::remove(mnt, d.as_ptr(), child.as_ptr(), false)?;
+                }
+            }
+            if inside.is_empty() {
+                lower::remove(mnt, parent.as_ptr(), d.as_ptr(), true)?;
+                continue;
+            }
+            // again once they're gone
+            let me = LowerRef::get(d.as_ptr());
+            left.push((parent, d))?;
+            for child in inside {
+                left.push((LowerRef::get(me.as_ptr()), child))?;
+            }
+        }
+        Ok(())
+    }
+}

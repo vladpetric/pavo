@@ -6,6 +6,7 @@
 
 use core::ffi::{c_int, c_void};
 use core::ptr::{null_mut, NonNull};
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::*};
 
 use cstruct_macros::vtable;
 use pin_init::{pin_data, pin_init};
@@ -27,6 +28,7 @@ use crate::util::errno::{Errno, ret_to_result_void};
 use crate::util::ffi::c_char;
 use crate::util::refcount::RefGuard;
 
+use super::content::{self, content, content_inode};
 use super::ram::{self, ram_dir};
 use super::{dir, file, fs_of, lower_dentry, PavoFs};
 
@@ -35,11 +37,16 @@ use super::{dir, file, fs_of, lower_dentry, PavoFs};
 pub(crate) struct PavoInode<St = Live> {
     #[pin]
     v:     VfsInode<PavoFs, St>,
-    /// The inode below: held from when this is made until it's evicted, and
-    /// the same throughout.
-    lower: NonNull<c::inode>,
+    /// The inode below: held from when this is made until it's evicted. It
+    /// changes once at most, by rebase(), and the first is held as long.
+    lower: AtomicPtr<c::inode>,
     /// A directory's part in RAM, if it's below and has one: ram.rs's
     ram_dir: ram::Slot,
+    /// Its contents, if they aren't the inode below's: content.rs's
+    content: content::Slot,
+    /// Where it is among the inodes the RAM layer keeps in memory, or NOWHERE:
+    /// under their lock
+    pin:     AtomicUsize,
 }
 
 unsafe impl<St> Send for PavoInode<St> {}
@@ -62,7 +69,34 @@ pub(super) fn exit(q: &Quiesced<'_>) {
 /// # Safety
 /// @inode is one of ours: held, or read under RCU, which frees both.
 pub(super) unsafe fn lower_inode(inode: *mut c::inode) -> *mut c::inode {
-    unsafe { (*inode.cast::<PavoInode>()).lower.as_ptr() }
+    unsafe { (*inode.cast::<PavoInode>()).lower.load(Acquire) }
+}
+
+/// PavoInode's pin.
+///
+/// # Safety
+/// @inode is one of ours, live for 'a.
+pub(super) unsafe fn pin_of<'a>(inode: *mut c::inode) -> &'a AtomicUsize {
+    unsafe { &(*inode.cast::<PavoInode>()).pin }
+}
+
+/// @inode is over @lower from here on, which has its contents already, and a
+/// name below in place of the one in RAM: content.rs's settle(). The reference
+/// on the one before is the caller's.
+///
+/// # Safety
+/// @inode is ours, and it and the directory of its one name are locked.
+pub(super) unsafe fn rebase(inode: *mut c::inode, lower: *mut c::inode) {
+    unsafe {
+        c::ihold(lower);
+        // found by the new one's address from here on: another name for it can
+        // be made only once the locks are dropped
+        c::rust_remove_inode_hash(inode);
+        (*inode.cast::<PavoInode>()).lower.store(lower, Release);
+        (*inode).i_ino = (*lower).i_ino;
+        c::rust_insert_inode_hash(inode, lower as usize as _);
+        refresh(inode);
+    }
 }
 
 /// Where @inode's RamDir is kept.
@@ -73,6 +107,14 @@ pub(super) unsafe fn ram_dir_slot<'a>(inode: *mut c::inode) -> &'a ram::Slot {
     unsafe { &(*inode.cast::<PavoInode>()).ram_dir }
 }
 
+/// Where @inode's contents are, if they aren't the inode below's.
+///
+/// # Safety
+/// @inode is one of ours, live for 'a.
+pub(super) unsafe fn content_slot<'a>(inode: *mut c::inode) -> &'a content::Slot {
+    unsafe { &(*inode.cast::<PavoInode>()).content }
+}
+
 /// @inode's attributes, from the one below.
 ///
 /// # Safety
@@ -80,18 +122,18 @@ pub(super) unsafe fn ram_dir_slot<'a>(inode: *mut c::inode) -> &'a ram::Slot {
 pub(super) unsafe fn refresh(inode: *mut c::inode) {
     unsafe {
         let with = ram_dir(inode).map_or(null_mut(), |d| (*d.dentry()).d_inode);
-        lower::copy_attrs(inode, lower_inode(inode), with)
+        lower::copy_attrs(inode, content_inode(inode), lower_inode(inode), with)
     }
+}
+
+/// The hash's test, of an inode of ours: whether it's over @lower.
+unsafe extern "C" fn is_over(inode: *mut c::inode, lower: *mut c_void) -> c_int {
+    (unsafe { lower_inode(inode) } == lower.cast()) as c_int
 }
 
 impl PavoInode {
     /// The inode over @lower, which the caller holds: there already, or made.
     pub(super) fn get(sb: &SuperBlock<PavoFs>, lower: *mut c::inode) -> Result<RefGuard<Self>, Errno> {
-        /// The hash's test, of an inode of ours: whether it's over @lower.
-        unsafe extern "C" fn is_over(inode: *mut c::inode, lower: *mut c_void) -> c_int {
-            (unsafe { lower_inode(inode) } == lower.cast()) as c_int
-        }
-
         // one mounted under ours has a superblock of its own, and isn't
         // reached; and casefolding would need ours to fold names as it does
         if unsafe { (*lower).i_flags } & c::S_CASEFOLD != 0 {
@@ -99,10 +141,8 @@ impl PavoInode {
         }
 
         let hash = lower as usize as u64;
-        let found = unsafe { c::ilookup5(sb.as_ptr(), hash, Some(is_over), lower.cast()) };
-        if let Some(found) = NonNull::new(found) {
-            // SAFETY: ilookup5()'s reference
-            return Ok(unsafe { RefGuard::adopt(found.cast::<PavoInode>().as_ref()) });
+        if let Some(found) = Self::find(sb, lower) {
+            return Ok(found);
         }
 
         // given back by evict(), whether or not this one is the one used
@@ -110,8 +150,10 @@ impl PavoInode {
         let held = NonNull::new(lower).expect("an inode");
         let Some(mut new) = NewInode::<PavoInode>::alloc_uncached(sb, Flags::empty(), pin_init!(PavoInode::<New> {
             v <- VfsInode::new(sb, Flags::empty()),
-            lower: held,
+            lower: AtomicPtr::new(held.as_ptr()),
             ram_dir: ram::Slot::new(null_mut()),
+            content: content::Slot::new(null_mut()),
+            pin: AtomicUsize::new(ram::NOWHERE),
         }? Errno)) else {
             unsafe { c::iput(lower) };
             return Err(Errno::ENOMEM);
@@ -121,13 +163,21 @@ impl PavoInode {
         new.insert(hash, is_over, lower.cast())
     }
 
+    /// The one over @lower, if it's in memory.
+    pub(super) fn find(sb: &SuperBlock<PavoFs>, lower: *mut c::inode) -> Option<RefGuard<Self>> {
+        let found = unsafe { c::ilookup5(sb.as_ptr(), lower as usize as u64, Some(is_over), lower.cast()) };
+        // SAFETY: ilookup5()'s reference
+        NonNull::new(found).map(|found| unsafe { RefGuard::adopt(found.cast::<PavoInode>().as_ref()) })
+    }
+
     /// The VFS's last use of it.
     pub(super) fn evict(&self) {
         self.vfs().truncate_pages_final();
         self.vfs().clear();
         unsafe {
             ram::free_slot(&self.ram_dir);
-            c::iput(self.lower.as_ptr())
+            content::free_slot(&self.content);
+            c::iput(self.lower.load(Relaxed))
         }
     }
 }
@@ -141,7 +191,7 @@ impl PavoInode<New> {
             v.set_ino((*lower).i_ino as u64 | ino_bits);
             (*v.as_ptr()).i_blkbits = (*lower).i_blkbits;
             (*v.as_ptr()).i_rdev = (*lower).i_rdev;
-            lower::copy_attrs(v.as_ptr(), lower, null_mut());
+            lower::copy_attrs(v.as_ptr(), lower, lower, null_mut());
         }
         v.dont_cache_acls();
 
@@ -184,13 +234,13 @@ crate::vfs_ops! {
     fn listxattr(dentry: *mut c::dentry, buf: *mut c_char, size: usize) -> isize
     {
         // as the caller, who may not be shown all there are
-        unsafe { c::vfs_listxattr(lower_dentry(dentry), buf, size) }
+        unsafe { c::vfs_listxattr(content(dentry), buf, size) }
     };
     fn get_inode_acl(inode: *mut c::inode, ty: i32, rcu: bool) -> *mut c::posix_acl
     {
         // the one below has them cached
         unsafe {
-            let lower = lower_inode(inode);
+            let lower = content_inode(inode);
             if rcu {
                 c::get_cached_acl_rcu(lower, ty).cast()
             } else {
@@ -204,14 +254,14 @@ crate::vfs_ops! {
     };
     fn fileattr_get(dentry: *mut c::dentry, fa: &mut c::file_kattr) -> Result<(), Errno>
     {
-        ret_to_result_void(unsafe { c::vfs_fileattr_get(lower_dentry(dentry), fa) })
+        ret_to_result_void(unsafe { c::vfs_fileattr_get(content(dentry), fa) })
     };
     fn fileattr_set(_idmap: RawIdmap, dentry: *mut c::dentry, fa: &mut c::file_kattr) -> Result<(), Errno>
     {
         unsafe {
             let inode = (*dentry).d_inode;
-            let _write = fs_of(inode).mnt_of(lower_dentry(dentry)).want_write()?;
-            let ret = c::vfs_fileattr_set(no_idmap(), lower_dentry(dentry), fa);
+            let _write = fs_of(inode).mnt_of(content(dentry)).want_write()?;
+            let ret = c::vfs_fileattr_set(no_idmap(), content(dentry), fa);
             refresh(inode);
             ret_to_result_void(ret)
         }
@@ -226,7 +276,7 @@ crate::vfs_ops! {
             return Err(Errno::EAGAIN);
         }
         unsafe {
-            lower::update_atime(lower_inode(inode));
+            lower::update_atime(content_inode(inode));
             refresh(inode);
         }
         Ok(())
@@ -259,11 +309,13 @@ crate::vfs_ops! {
 unsafe fn getattr(dentry: *mut c::dentry, stat: &mut c::kstat, request_mask: u32, flags: u32) -> Result<(), Errno> {
     unsafe {
         let inode = (*dentry).d_inode;
-        let (fs, below) = (fs_of(inode), lower_dentry(dentry));
+        let (fs, below) = (fs_of(inode), content(dentry));
         ret_to_result_void(c::vfs_getattr_nosec(&fs.mnt_of(below).path(below), stat, request_mask, flags))?;
         stat.dev = (*(*inode).i_sb).s_dev;
-        if fs.in_ram(below) {
-            stat.ino |= ram::INO;
+        if fs.in_ram(lower_dentry(dentry)) {
+            // the name's, which stay when the contents move
+            stat.ino = (*inode).i_ino as u64;
+            stat.nlink = (*inode).__bindgen_anon_1.i_nlink;
         } else if let Some(d) = ram_dir(inode) {
             let with = (*d.dentry()).d_inode;
             stat.mtime = lower::later(stat.mtime, c::inode_get_mtime(with));
@@ -283,7 +335,7 @@ unsafe fn setattr(idmap: RawIdmap, dentry: *mut c::dentry, attr: &mut c::iattr) 
         ret_to_result_void(c::setattr_prepare(idmap, dentry, core::ptr::from_mut(attr).cast()))?;
 
         let inode = (*dentry).d_inode;
-        let lower = lower_inode(inode);
+        let lower = content_inode(inode);
         let mut attr = core::ptr::read(attr);
         // the VFS has made a mode of these; below, it does again, and takes
         // one or the other
@@ -295,21 +347,21 @@ unsafe fn setattr(idmap: RawIdmap, dentry: *mut c::dentry, attr: &mut c::iattr) 
         attr.ia_valid &= !(c::ATTR_FILE | c::ATTR_OPEN);
 
         let fs = fs_of(inode);
-        let _write = fs.mnt_of(lower_dentry(dentry)).want_write()?;
+        let _write = fs.mnt_of(content(dentry)).want_write()?;
         let size = attr.ia_valid & c::ATTR_SIZE != 0;
         if size {
             // ETXTBSY for one that's being run from below
             ret_to_result_void(c::get_write_access(lower))?;
         }
         c::inode_lock(lower);
-        let ret = c::notify_change(no_idmap(), lower_dentry(dentry), (&raw mut attr).cast(), null_mut());
+        let ret = c::notify_change(no_idmap(), content(dentry), (&raw mut attr).cast(), null_mut());
         c::inode_unlock(lower);
         if size {
             c::put_write_access(lower);
         }
         let ret = ret_to_result_void(ret).and_then(|()| {
             let (Some(ram), Some(d)) = (&fs.ram, ram_dir(inode)) else { return Ok(()) };
-            lower::copy_attrs(inode, lower, null_mut());
+            lower::copy_attrs(inode, lower, lower, null_mut());
             ram::inherit(&ram.mnt, d, inode)?;
             // the times it's given are those of both
             attr.ia_valid &= c::ATTR_ATIME | c::ATTR_ATIME_SET | c::ATTR_MTIME | c::ATTR_MTIME_SET;
@@ -336,7 +388,7 @@ unsafe fn set_acl(dentry: *mut c::dentry, acl: *mut c::posix_acl, ty: i32) -> Re
 
     unsafe {
         let inode = (*dentry).d_inode;
-        let lower = lower_dentry(dentry);
+        let lower = content(dentry);
         let fs = fs_of(inode);
         let _write = fs.mnt_of(lower).want_write()?;
         let ret = if acl.is_null() {
@@ -359,7 +411,7 @@ pub(super) struct SymlinkOps;
 impl StackInodeOps for FileInodeOps {
     fn fiemap(inode: *mut c::inode, info: *mut c::fiemap_extent_info, start: u64, len: u64) -> Result<(), Errno> {
         unsafe {
-            let lower = lower_inode(inode);
+            let lower = content_inode(inode);
             let fiemap = (*(*lower).i_op).fiemap.ok_or(Errno::EOPNOTSUPP)?;
             ret_to_result_void(fiemap(lower, info, start, len))
         }

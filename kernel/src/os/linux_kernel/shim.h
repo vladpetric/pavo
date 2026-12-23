@@ -93,6 +93,10 @@ void rust_kvfree_rcu(void *p, struct rcu_head *head);
 void rust_kfree_rcu_mightsleep(void *p);
 void *rust_bio_pages_alloc(size_t size, gfp_t gfp);
 void rust_bio_pages_free(void *p, size_t size);
+
+int rust_pavo_read_lock(void);
+void rust_pavo_read_unlock(int idx);
+void rust_pavo_synchronize(void);
 #ifdef CONFIG_SMP
 bool bch2_owner_on_cpu(struct task_struct *owner);
 bool bch2_rt_or_dl_task_current(void);

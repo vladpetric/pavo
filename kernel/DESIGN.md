@@ -1,6 +1,7 @@
 # PAVO in the kernel
 
-Status: step 1 is done, a pass-through filesystem (`pavofs`); step 2 is next. The module is GPL-2.0-only and lives in this
+Status: steps 1 and 2 are done: a pass-through filesystem (`pavofs`) that keeps
+ignored files in RAM. Content sharing and step 3 are next. The module is GPL-2.0-only and lives in this
 directory; the rest of the repository keeps its own licence. Neither links the
 other: they share the log format (DESIGN.md §8) and a small control device.
 
@@ -85,7 +86,7 @@ PAVO, and with the suites that apply to it.
 
 1. **Pass-through.** (Done, 2026-12-23.) Mounts over a lower directory; every operation goes to
    the lower filesystem. Goal: overlayfs's cost. pjdfstest, xfstests quick.
-2. **Ignored files in RAM.** Rule table, a tmpfs layer, spill at a clean
+2. **Ignored files in RAM.** (Done, 2026-12-23.) Rule table, a tmpfs layer, spill at a clean
    unmount (below).
 3. **Persistent changes.** RAM copy, log, fsync, writeback, checkpoints,
    recovery rules 1-4. The crash and power-cut tests, with their mutants, on
@@ -138,17 +139,31 @@ tmpfs brings the page cache, swap, and a size limit.
 - **A directory's rename** that would leave files in RAM under a name that isn't
   ignored, or a directory's from one layer to the other, is EXDEV: mv copies.
 - **Rename** within a layer is that layer's. From the lower layer to an ignored
-  name, the file stays where it is: durable is always allowed. From the tmpfs
-  to a tracked name, it is copied below first, as it must now survive.
+  name, the file stays where it is: durable is always allowed. From the tmpfs to
+  a tracked name, its contents are copied below and synced before it gets the
+  name, in one step. It has a new inode number then, but who had it open goes on
+  writing to the same file.
 - **What is below already** stays below, and is written there. Replacing it
   (compilers unlink, or rename over) removes it below before the new one
   exists in RAM, so a crash leaves no output rather than an old one.
-- **Unmount** copies the tmpfs below. A crash loses it: build outputs, by
-  definition.
-- **Until pavod exists**, the table comes as a mount option, for tests.
+- **When RAM is full** (`size=`, half of the machine's by default), a file that
+  has no room to grow goes on below: its contents move to a file there that has
+  no name (O_TMPFILE), its name stays in RAM. A crash frees it. The file moved
+  is the one being written, not the one longest unused: that is step 4.
+- **Unmount** copies what is in RAM to `.pavo/spill`, syncs, and renames each
+  name into place, so that a crash meanwhile leaves no half file. `nospill`
+  skips it.
 
-Open: an ignored file growing past the tmpfs's limit has to move below while it
-is open. That is step 4's eviction; until then the write fails with ENOSPC.
+Not possible, and EXDEV: a hard link between the two layers; moving a directory
+from one to the other, or a file that has several names; moving a file from below
+into a directory that is only in RAM. mv and ln -f's users copy then.
+
+A write through a shared mapping can't move the file it is of: if RAM may not
+have room for all of it, it goes below when it's mapped; one that finds no room
+later gets SIGBUS, as on a full disk.
+
+Tests: `kernel/tests/rules` (the table against `git check-ignore`),
+`kmod-ram.sh`, `kmod-spill.sh`, `kmod-pjd.sh none|ram|mixed`.
 
 ## What is compared
 

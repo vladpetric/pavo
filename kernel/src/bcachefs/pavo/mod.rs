@@ -22,12 +22,14 @@
 //! makes the caller the owner of what's new; files are opened below, and
 //! xattrs reached, with the mounter's.
 
+mod content;
 mod dir;
 mod file;
 mod fs_type;
 mod inode;
 mod ram;
 mod rules;
+mod spill;
 mod super_block;
 mod xattr;
 

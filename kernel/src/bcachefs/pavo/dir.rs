@@ -22,7 +22,7 @@ use crate::util::errno::Errno;
 
 use super::inode::{refresh, PavoInode, StackInodeOps};
 use super::ram::{self, ram_dir, Home, PathBuf, Table};
-use super::{file, fs_of, lower_dentry, PavoFs};
+use super::{content, file, fs_of, lower_dentry, PavoFs};
 
 /// @lower put below @dentry, which is about to get its inode.
 ///
@@ -33,6 +33,18 @@ pub(super) unsafe fn attach(dentry: *mut c::dentry, lower: LowerRef) {
     unsafe {
         debug_assert!((*dentry).d_fsdata.is_null());
         (*dentry).d_fsdata = lower.into_raw().cast();
+    }
+}
+
+/// @lower put below @dentry in place of what is, which is returned: others may
+/// have it still, with no lock.
+///
+/// # Safety
+/// @dentry is ours, with an inode, and its directory is locked for writing.
+pub(super) unsafe fn replace(dentry: *mut c::dentry, lower: LowerRef) -> LowerRef {
+    unsafe {
+        let last = core::ptr::replace(&raw mut (*dentry).d_fsdata, lower.into_raw().cast());
+        LowerRef::adopt(NonNull::new(last.cast()).expect("what was below"))
     }
 }
 
@@ -129,6 +141,7 @@ unsafe fn remove(dir: *mut c::inode, dentry: *mut c::dentry, is_dir: bool) -> Re
         let ret = lower::remove(home.mnt, home.dir, victim, is_dir);
         // what's below @dentry goes when the VFS takes its inode
         refresh((*dentry).d_inode);
+        ram::name_gone(fs, (*dentry).d_inode);
         refresh(dir);
         ret
     }
@@ -187,7 +200,16 @@ unsafe fn move_name(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentry, flags
         let in_ram = fs.in_ram(from);
         let to = if in_ram { fs.place(Some(table), new, is_dir)? } else { fs.below((*new).d_parent) };
         if in_ram != fs.in_ram(to.dir) {
-            return Err(Errno::EXDEV);
+            if !in_ram {
+                return Err(Errno::EXDEV);
+            }
+            // out of RAM: it replaces one below, and then one in RAM is left
+            content::settle(fs, old, new, to)?;
+            if !onto.is_null() && fs.in_ram(lower_dentry(new)) {
+                let home = fs.home_of((*new).d_parent, lower_dentry(new))?;
+                lower::remove(home.mnt, home.dir, lower_dentry(new), false)?;
+            }
+            return Ok(());
         }
 
         // What it replaces may be in the other one: gone first, then, so a
@@ -297,6 +319,7 @@ impl StackInodeOps for DirOps {
             refresh((*old).d_inode);
             if !(*new).d_inode.is_null() {
                 refresh((*new).d_inode);
+                ram::name_gone(fs_of(old_dir), (*new).d_inode);
             }
             ret
         }
