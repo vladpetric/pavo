@@ -17,12 +17,11 @@
 #   copy the tree in a git-ignored directory, stat it all, read it all, append
 #   to every file, delete it; 5,000 files each written and fsynced, 1 and 16 at
 #   a time. "sync" is a syncfs after the copy: what the copy left to write.
-# ARMS picks the arms (as named below), CK_WORKERS git's checkout.workers.
-# The ovl arm is the kernel's overlayfs over the same tree (no PAVO): what an
-# in-kernel stacking filesystem costs. Its upper layer is a fresh ext4 on the
-# scratch disk, the same kind of disk as the lower one. The kmod arm is PAVO's
-# kernel module (kmod.sh load), over the same tree. The tmpfs arm builds a copy
-# of the tree in RAM: the most that keeping files in RAM could gain.
+# ARMS picks the arms, CK_WORKERS git's checkout.workers. What is compared is
+# PAVO, the kernel module over ext4, with a work tree on ext4, XFS and ZFS, each
+# with its defaults. Every arm gets a new filesystem on the scratch disk and the
+# same copy of the tree, so none has an older disk layout than another. The
+# pavo-* arms are the FUSE PAVO, over the tree itself: for its own regressions.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 C=$here/pavo-ctl.sh
@@ -41,42 +40,48 @@ drop() { sync; echo 3 > /proc/sys/vm/drop_caches; }
 # Sectors written to the log device so far.
 logw() { awk -v d="$(basename "$(readlink -f "$LOG_DEV")")" '$3 == d { print $10 }' /proc/diskstats; }
 S=${SCRATCH_DEV:-/dev/disk/by-id/virtio-pavoscratch}
-ovl_mount() {
+W=/mnt/bench
+# A new filesystem of type $1 at $W, with a copy of the tree.
+fresh() {
     # The crash tests use this disk for their reference tree.
     if findmnt -S "$S" > /dev/null; then echo "bench: $S is mounted (a crash test?)" >&2; exit 1; fi
-    mkfs.ext4 -q -F "$S"
-    mkdir -p /mnt/ovl-up "$M"
-    mount "$S" /mnt/ovl-up
-    mkdir /mnt/ovl-up/u /mnt/ovl-up/w
-    mount -t overlay overlay -o "lowerdir=$L,upperdir=/mnt/ovl-up/u,workdir=/mnt/ovl-up/w" "$M"
+    mkdir -p "$W"
+    wipefs -qa "$S"
+    case $1 in
+        # all of it made now, not by a thread while the arm is timed
+        ext4) mkfs.ext4 -q -F -E lazy_itable_init=0,lazy_journal_init=0 "$S"; mount "$S" "$W" ;;
+        xfs) mkfs.xfs -q -f "$S"; mount "$S" "$W" ;;
+        zfs) zpool create -f -m "$W" pavobench "$S" ;;
+    esac
+    cp -a "$L/." "$W/"
+    (cd "$W" && git status --short > /dev/null) # the index has the copies' inodes
 }
-ovl_umount() { umount "$M"; umount /mnt/ovl-up; }
 # Arm $arm mounted, its tree in $dir; and unmounted, timed in $um.
 arm_mount() {
     case $arm in
-        native) dir=$L ;;
+        ext4 | xfs | zfs) fresh "$arm"; dir=$W ;;
+        pavo)
+            fresh ext4
+            "$here/ignore-rules.py" "$W" > "$B/rules"
+            mkdir -p "$M"
+            mount -t pavofs -o "rules=$B/rules" "$W" "$M"
+            dir=$M ;;
         pavo-serve) "$C" mount -o integrity=serve; dir=$M ;;
         pavo-serve-nopt) "$C" mount -o integrity=serve,passthrough=off; dir=$M ;;
         pavo-serve-classic) "$C" mount -o integrity=serve,uring=off; dir=$M ;;
         pavo-full) "$C" mount -o integrity=full; dir=$M ;;
-        ovl) ovl_mount; dir=$M ;;
-        tmpfs)
-            mount -t tmpfs -o size=20G tmpfs "$M"
-            cp -a "$L/." "$M/"
-            dir=$M ;;
-        kmod) mount -t pavofs "$L" "$M"; dir=$M ;;
+        *) echo "bench: no arm $arm" >&2; exit 2 ;;
     esac
 }
 arm_umount() {
     local t
     um=0
-    if [[ $arm == ovl ]]; then
-        t=$(now); ovl_umount; um=$(since "$t")
-    elif [[ $arm == kmod || $arm == tmpfs ]]; then
-        t=$(now); umount "$M"; um=$(since "$t")
-    elif [[ $arm != native ]]; then
-        t=$(now); "$C" umount; um=$(since "$t")
-    fi
+    case $arm in
+        pavo) t=$(now); umount "$M"; um=$(since "$t"); umount "$W" ;;
+        ext4 | xfs) umount "$W" ;;
+        zfs) zpool destroy pavobench ;;
+        *) t=$(now); "$C" umount; um=$(since "$t") ;;
+    esac
 }
 mib() { awk -v a="$1" -v b="$(logw)" 'BEGIN { printf "%.1f", (b - a) * 512 / 1048576 }'; }
 
@@ -103,7 +108,7 @@ case ${1:-} in
         reps=${2:-3}
         out=$B/results.tsv
         echo -e "rep\tarm\tstatus_cold\tstatus_warm\tbuild\tstatus_after\tunmount" > "$out"
-        read -r -a arms <<< "${ARMS:-native pavo-serve pavo-serve-nopt pavo-full}"
+        read -r -a arms <<< "${ARMS:-ext4 xfs zfs pavo}"
         for rep in $(seq 1 "$reps"); do
             for arm in "${arms[@]}"; do
                 # A clean tree and cold caches for every arm.
@@ -125,7 +130,7 @@ case ${1:-} in
         reps=${2:-3}
         out=$B/ops.tsv
         echo -e "rep\tarm\tcopy\tsync\tstat\tread\tappend\tdelete\tfsync1\tfsync16\tunmount" > "$out"
-        read -r -a arms <<< "${ARMS:-native kmod pavo-serve tmpfs}"
+        read -r -a arms <<< "${ARMS:-ext4 xfs zfs pavo}"
         src=/var/tmp/bench/src
         [[ -d $src ]] || { mkdir "$src"; git -C "$L" archive HEAD | tar -x -C "$src"; }
         timed() { local t; t=$(now); "$@" > /dev/null; row+="\t$(since "$t")"; }
@@ -183,17 +188,17 @@ PY
         reps=${2:-3}
         out=$B/checkout.tsv
         echo -e "rep\tarm\tto_new\tlog_mib_new\tto_old\tlog_mib_old\tunmount" > "$out"
-        read -r -a arms <<< "${ARMS:-native pavo-serve}"
+        read -r -a arms <<< "${ARMS:-ext4 xfs zfs pavo}"
         # git's parallel checkout (checkout.workers; 1 is git's default).
-        W=${CK_WORKERS:-1}
+        workers=${CK_WORKERS:-1}
         for rep in $(seq 1 "$reps"); do
             for arm in "${arms[@]}"; do
                 (cd "$L" && git clean -xdfq -e /.pavo/ -e /lost+found/ && git checkout -q -f old)
                 arm_mount
                 drop
                 (cd "$dir" && git status --short > /dev/null)
-                w=$(logw); t=$(now); (cd "$dir" && git -c checkout.workers="$W" checkout -q new); to_new=$(since "$t"); m_new=$(mib "$w")
-                w=$(logw); t=$(now); (cd "$dir" && git -c checkout.workers="$W" checkout -q old); to_old=$(since "$t"); m_old=$(mib "$w")
+                w=$(logw); t=$(now); (cd "$dir" && git -c checkout.workers="$workers" checkout -q new); to_new=$(since "$t"); m_new=$(mib "$w")
+                w=$(logw); t=$(now); (cd "$dir" && git -c checkout.workers="$workers" checkout -q old); to_old=$(since "$t"); m_old=$(mib "$w")
                 arm_umount
                 echo -e "$rep\t$arm\t$to_new\t$m_new\t$to_old\t$m_old\t$um" | tee -a "$out"
             done

@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: GPL-2.0
+
+//! The module's table of ignored names (pavo/rules.rs) against git: random
+//! patterns and paths, each put to `git check-ignore`, which says what matched
+//! it.
+//!     rules-check [ROUNDS] [SEED]
+
+#[path = "../../../src/bcachefs/pavo/rules.rs"]
+mod rules;
+
+use rules::{parse_line, Rules, TEXT_MAX};
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+fn is_ignored(text: &[u8], path: &[u8], is_dir: bool) -> bool {
+    assert!(text.len() <= TEXT_MAX);
+    let (mut pos, mut rules) = (0, vec![]);
+    while pos < text.len() {
+        rules.extend(parse_line(text, &mut pos));
+    }
+    Rules { text, rules: &rules }.ignored(path, is_dir)
+}
+
+struct Rng(u64);
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as usize % n
+    }
+    fn pick<'a>(&mut self, of: &[&'a str]) -> &'a str {
+        of[self.below(of.len())]
+    }
+}
+
+/// Few letters, so that they meet the paths.
+fn pattern(r: &mut Rng) -> String {
+    const PIECES: &[&str] = &[
+        "a", "b", "ab", ".", ".o", "*", "*", "*", "?", "**", "/", "/", "**/", "/**", "/**/", "[ab]", "[!a]", "[^b]",
+        "[a-b]", "[]a]", "[a", "[[:alpha:]]", "[[:punct:]b]", "[[:nope:]]", "[\\a-b]", "[a-]", "\\a", "\\*", "\\", " ",
+        "\\ ", "#", "!", "-", "[[:a]",
+    ];
+    let mut s = String::new();
+    s += r.pick(&["", "", "", "!", "/", "!/", "\\!", "\\#"]);
+    for _ in 0..1 + r.below(5) {
+        s += r.pick(PIECES);
+    }
+    s + r.pick(&["", "", "", "/", " "])
+}
+
+fn path(r: &mut Rng) -> String {
+    let name = |r: &mut Rng| (0..1 + r.below(3)).map(|_| r.pick(&["a", "b", ".", ".o", "ab", "*", "-", "!", " ", "["]))
+        .collect::<String>();
+    loop {
+        let p = (0..1 + r.below(4)).map(|_| name(r)).collect::<Vec<_>>().join("/");
+        if !p.split('/').any(|c| c == "." || c == "..") {
+            return p;
+        }
+    }
+}
+
+fn main() {
+    let arg = |n, d| std::env::args().nth(n).map_or(d, |s: String| s.parse().expect("a number"));
+    let (rounds, seed) = (arg(1, 2000), arg(2, 1));
+    let dir = std::env::temp_dir().join(format!("rules-check.{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let git = |args: &[&str]| {
+        let mut c = Command::new("git");
+        c.arg("--git-dir").arg(dir.join("git")).arg("--work-tree").arg(".").args(args).current_dir(dir.join("work")).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+        c
+    };
+    std::fs::create_dir(dir.join("work")).unwrap();
+    assert!(git(&["init", "-q"]).status().unwrap().success());
+    std::fs::remove_dir(dir.join("work")).unwrap();
+
+    let (mut asked, mut ignored, mut wrong) = (0, 0, 0);
+    let mut r = Rng(seed as u64 * 0x9e37_79b9 + 1);
+    for _ in 0..rounds {
+        let text = (0..1 + r.below(5)).map(|_| pattern(&mut r) + "\n").collect::<String>();
+                // git looks whether it's a directory; what doesn't exist is a file
+        let work = dir.join("work");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::write(work.join(".gitignore"), &text).unwrap();
+        let paths: Vec<String> = (0..40).map(|_| path(&mut r)).collect();
+        for p in &paths {
+            if r.below(3) == 0 {
+                std::fs::create_dir_all(work.join(p)).unwrap();
+            }
+        }
+        let mut c = git(&["check-ignore", "-z", "--stdin", "--verbose", "--non-matching", "--no-index"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        c.stdin.take().unwrap().write_all((paths.join("\0") + "\0").as_bytes()).unwrap();
+        let out = c.wait_with_output().unwrap();
+        // source, line, pattern, path
+        let out = String::from_utf8(out.stdout).unwrap();
+        let says: Vec<&str> = out.split('\0').collect();
+        let is_dir: Vec<bool> = paths.iter().map(|p| work.join(p).is_dir()).collect();
+        std::fs::remove_dir_all(&work).unwrap();
+        assert_eq!(says.len(), paths.len() * 4 + 1, "git answered {out:?}");
+        for ((p, is_dir), says) in paths.iter().zip(is_dir).zip(says.chunks(4)) {
+            assert_eq!(p, says[3]);
+            let git = !says[2].is_empty() && !says[2].starts_with('!');
+            let ours = is_ignored(text.as_bytes(), p.as_bytes(), is_dir);
+            asked += 1;
+            ignored += git as usize;
+            if ours != git {
+                wrong += 1;
+                if wrong <= 20 {
+                    println!("{p:?}, directory: {is_dir}: git says {git} (by {:?}), we {ours}, of {text:?}", says[2]);
+                }
+            }
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    tracked();
+    println!("{asked} paths, {ignored} ignored, {wrong} wrong");
+    std::process::exit((wrong != 0 || ignored * 10 < asked) as i32);
+}
+
+/// What git has no notion of: the table's "=" lines, and .git.
+fn tracked() {
+    let t = b"*.o\nout/\n*.lock\n=out/kept/x.o\n=a.o\n=dir\n";
+    for (path, is_dir, want) in [
+        ("a.o", false, false), ("b.o", false, true), ("d/a.o", false, true), ("out", true, false),
+        ("out/kept", true, false), ("out/kept/x.o", false, false), ("out/kept/y", false, true), ("out/k", true, true),
+        ("out/kep", true, true), (".git/index.lock", false, false), ("sub/.git/x.o", false, false),
+        ("index.lock", false, true), (".pavo/x.o", false, false), ("a/.pavo/x.o", false, true), ("", true, false),
+    ] {
+        assert_eq!(is_ignored(t, path.as_bytes(), is_dir), want, "{path}");
+    }
+}
