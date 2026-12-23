@@ -1,0 +1,13 @@
+// Stages of one FUSE open with one client in flight (comm "oc").
+fentry:fuse_send_open /comm=="oc"/ { @t0=nsecs; @on=1; }
+fentry:fuse_uring_queue_fuse_req /@on && comm=="oc"/ { @t1=nsecs; }
+fentry:fuse_uring_send_in_task /@on==1/ { @t2=nsecs; }
+fexit:fuse_uring_send_in_task /@on==1/ { @t3=nsecs; }
+fexit:io_cqring_wait /@on==1 && strncmp(comm,"fuse-q",6)==0 && @t3>0/ { @t4=nsecs; }
+fentry:fuse_uring_copy_from_ring /@on==1 && @t4>0/ { @t5=nsecs; }
+fentry:fuse_request_end /@on==1 && @t5>0/ { @t6=nsecs; }
+fexit:fuse_send_open /@on==1 && @t6>0 && comm=="oc"/ { $e=nsecs;
+ @a_queue=stats(@t1-@t0); @b_wake_daemon=stats(@t2-@t1); @c_copy_to_daemon=stats(@t3-@t2); @d_return_to_user=stats(@t4-@t3);
+ @e_daemon_work=stats(@t5-@t4); @f_copy_reply=stats(@t6-@t5); @g_wake_client=stats($e-@t6); @h_total=stats($e-@t0);
+ @on=0;@t1=0;@t2=0;@t3=0;@t4=0;@t5=0;@t6=0; }
+END { clear(@t0);clear(@t1);clear(@t2);clear(@t3);clear(@t4);clear(@t5);clear(@t6);clear(@on); }

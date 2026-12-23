@@ -1,0 +1,6 @@
+fentry:do_sys_openat2 { @s[tid]=nsecs; }
+fexit:do_sys_openat2 /@s[tid]/ { @open_us[comm]=stats((nsecs-@s[tid])/1000); @open_hist=hist((nsecs-@s[tid])/1000); delete(@s[tid]); }
+tracepoint:sched:sched_wakeup { @w[args.pid]=nsecs; }
+tracepoint:sched:sched_switch { $w=@w[args.next_pid]; if ($w) { $l=(nsecs-$w)/1000;
+  if (strncmp(args.next_comm,"fuse-q",6)==0) { @rq_daemon=hist($l); } else { @rq_other=hist($l); } delete(@w[args.next_pid]); } }
+END { clear(@s); clear(@w); }
