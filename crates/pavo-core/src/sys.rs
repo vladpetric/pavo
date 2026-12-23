@@ -277,12 +277,48 @@ pub fn fallocate(fd: BorrowedFd, mode: i32, off: u64, len: u64) -> io::Result<()
     Ok(())
 }
 
-pub fn memfd(name: &str) -> io::Result<OwnedFd> {
-    let n = cstr(name.as_bytes())?;
-    // SAFETY: valid name.
-    let fd = cvt(unsafe { libc::memfd_create(n.as_ptr(), libc::MFD_CLOEXEC) })?;
-    // SAFETY: fresh descriptor we own.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+/// A new nameless file in RAM. On a private tmpfs, mounted nowhere, because
+/// Linux 7.3 refuses files on its internal mounts, where memfds live, as
+/// FUSE passthrough backing files. A memfd without the right to mount
+/// (tests that do not run as root).
+pub fn ram_file() -> io::Result<OwnedFd> {
+    static TMPFS: std::sync::OnceLock<Option<OwnedFd>> = std::sync::OnceLock::new();
+    match TMPFS.get_or_init(|| private_tmpfs().ok()) {
+        Some(mnt) => {
+            // SAFETY: valid descriptor and C string.
+            let fd = cvt(unsafe {
+                libc::openat(mnt.as_raw_fd(), c".".as_ptr(), libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC, 0o600)
+            })?;
+            // SAFETY: fresh descriptor we own.
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+        None => {
+            // SAFETY: valid name.
+            let fd = cvt(unsafe { libc::memfd_create(c"pavo".as_ptr(), libc::MFD_CLOEXEC) })?;
+            // SAFETY: fresh descriptor we own.
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+    }
+}
+
+/// A detached tmpfs mount without limits, as memfds have none; it goes with
+/// the last descriptor on it.
+fn private_tmpfs() -> io::Result<OwnedFd> {
+    const FSCONFIG_SET_STRING: libc::c_uint = 1;
+    const FSCONFIG_CMD_CREATE: libc::c_uint = 6;
+    const CLOEXEC: libc::c_uint = 1; // FSOPEN_CLOEXEC and FSMOUNT_CLOEXEC
+    let null = std::ptr::null::<libc::c_char>();
+    let fd = |r: libc::c_long| -> io::Result<OwnedFd> {
+        // SAFETY: fresh descriptor we own.
+        if r < 0 { Err(io::Error::last_os_error()) } else { Ok(unsafe { OwnedFd::from_raw_fd(r as RawFd) }) }
+    };
+    // SAFETY (all calls below): valid C strings and descriptors.
+    let fs = fd(unsafe { libc::syscall(libc::SYS_fsopen, c"tmpfs".as_ptr(), CLOEXEC) })?;
+    for (k, v) in [(c"source", c"pavo"), (c"size", c"0"), (c"nr_inodes", c"0"), (c"mode", c"0700")] {
+        cvt_l(unsafe { libc::syscall(libc::SYS_fsconfig, fs.as_raw_fd(), FSCONFIG_SET_STRING, k.as_ptr(), v.as_ptr(), 0) })?;
+    }
+    cvt_l(unsafe { libc::syscall(libc::SYS_fsconfig, fs.as_raw_fd(), FSCONFIG_CMD_CREATE, null, null, 0) })?;
+    fd(unsafe { libc::syscall(libc::SYS_fsmount, fs.as_raw_fd(), CLOEXEC, 0) })
 }
 
 pub fn syncfs(fd: BorrowedFd) -> io::Result<()> {

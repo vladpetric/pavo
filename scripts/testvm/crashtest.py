@@ -407,7 +407,13 @@ def seed(root, rng):
 
 
 def sh(*args, check=True):
-    return subprocess.run(args, check=check, capture_output=True, text=True)
+    r = subprocess.run(args, capture_output=True, text=True)
+    if check and r.returncode:
+        print(f"{' '.join(args)}: exit {r.returncode}: {r.stderr.strip()}")
+        if args[0] == "umount":  # who holds it
+            print(subprocess.run(["fuser", "-vm", args[-1]], capture_output=True, text=True).stderr)
+        r.check_returncode()
+    return r
 
 
 # Only the daemon serving our lower; other tests may run their own.

@@ -1,4 +1,5 @@
-//! The RAM tier for one file: its bytes in a memfd, and a crc32c for every
+//! The RAM tier for one file: its bytes in a memfd (or its like on a private
+//! tmpfs, `sys::ram_file`), and a crc32c for every
 //! 4 KiB block (DESIGN.md §10).
 //!
 //! Invariants, checked by `check_invariants` in tests:
@@ -264,7 +265,7 @@ impl MemFile {
 
     fn ensure_fd(&mut self) -> io::Result<BorrowedFd<'_>> {
         if self.fd.is_none() {
-            let fd = sys::memfd("pavo")?;
+            let fd = sys::ram_file()?;
             sys::ftruncate(fd.as_fd(), self.size)?;
             self.fd = Some(fd);
         }
@@ -843,7 +844,7 @@ mod tests {
         let mut m = MemFile::new().unwrap();
         m.write(5000, &[3u8; 9000]).unwrap();
         m.truncate(20000).unwrap();
-        let dst = sys::memfd("t").unwrap();
+        let dst = sys::ram_file().unwrap();
         m.write_to(dst.as_fd()).unwrap();
         assert!(m.same_as(dst.as_fd(), 20000).unwrap());
         assert!(!m.same_as(dst.as_fd(), 20001).unwrap(), "size differs");
@@ -929,7 +930,7 @@ mod tests {
     fn sums_check_what_is_read_back() {
         let mut m = MemFile::new().unwrap();
         m.write(5000, &[3u8; 9000]).unwrap();
-        let dst = sys::memfd("t").unwrap();
+        let dst = sys::ram_file().unwrap();
         m.write_to(dst.as_fd()).unwrap();
         let sums = m.into_sums();
         assert_eq!(sums.size(), 14000);

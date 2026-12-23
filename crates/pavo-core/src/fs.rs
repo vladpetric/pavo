@@ -1709,7 +1709,11 @@ impl Pavo {
         // close: the kernel fails an open that does not match (§12).
         if st.opens == 0 && st.pt.is_none() && self.may_pass_through(node, st, writable) {
             if let Err(e) = self.pt_start(node, st) {
-                log::warn!("inode {}: passthrough: {e}; served by pavod", node.ino);
+                // Once: when the kernel refuses one it refuses them all, and
+                // a build opens files by the hundred thousand.
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| log::warn!("inode {}: passthrough: {e}; this and any later one served by pavod", node.ino));
+                log::debug!("inode {}: passthrough: {e}; served by pavod", node.ino);
             }
         }
         if writable && st.pt.as_ref().is_some_and(|p| !p.writable) {
