@@ -34,6 +34,17 @@ use kernel::str::CString;
 use super::fs_type::{FsType, SuperData};
 use super::super_block::{LockedSuper, NewSuper, SuperBlock};
 
+/// Whether two superblocks' data are of what should be one filesystem.
+pub trait SameSuper<T: FsType> {
+    fn same(a: &Data<T>, b: &Data<T>) -> bool;
+}
+
+/// share_super()'s.
+pub enum Shared<T: FsType> {
+    New(NewSuper<T>),
+    Found(LockedSuper<T>),
+}
+
 type Data<T> = <<T as FsType>::Data as SuperData>::Target;
 
 #[repr(transparent)]
@@ -166,6 +177,45 @@ impl<T: FsType> FsContext<T> {
             Err(e) if e == Error::from_errno(-(c::ENOKEY as i32)) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// The superblock whose data is @data's @same, locked, with an active
+    /// reference, and @data dropped; or a new one owning @data, as
+    /// create_super()'s. One step, so two mounts at once share one.
+    ///
+    /// @same is called under sb_lock: it mustn't block. What it's given of a
+    /// superblock may be on its way out.
+    ///
+    /// # Safety
+    /// T::Data's drop waits for an RCU grace period before it frees anything
+    /// @same reads.
+    pub unsafe fn share_super<S: SameSuper<T>>(&mut self, data: T::Data) -> Result<Shared<T>> {
+        unsafe extern "C" fn is_same<T: FsType, S: SameSuper<T>>(sb: *mut c::super_block,
+                                                               fc: *mut kernel::bindings::fs_context) -> c_int
+        {
+            // kill_sb clears one, then waits, by this fn's contract, for a
+            // reader under a spinlock
+            let theirs = unsafe { core::ptr::read_volatile(&raw const (*sb).s_fs_info) }.cast::<Data<T>>();
+            let ours = unsafe { (*fc.cast::<c::fs_context>()).s_fs_info }.cast::<Data<T>>();
+            (!theirs.is_null() && unsafe { S::same(&*theirs, &*ours) }) as c_int
+        }
+
+        unsafe extern "C" fn set_anon(sb: *mut c::super_block, fc: *mut kernel::bindings::fs_context) -> c_int {
+            unsafe { c::set_anon_super_fc(sb.cast(), fc) }
+        }
+
+        let key = data.into_raw();
+        self.raw_mut().s_fs_info = key.as_ptr().cast();
+        let sb = unsafe { c::sget_fc(self.as_ptr().cast(), Some(is_same::<T, S>), Some(set_anon)) };
+        // moved to a superblock it made, and only then
+        let made = self.raw().s_fs_info.is_null();
+        self.raw_mut().s_fs_info = core::ptr::null_mut();
+        if !made {
+            drop(unsafe { T::Data::from_raw(key) });
+        }
+
+        let sb = NonNull::new(from_err_ptr(sb)?).expect("sget_fc(): a superblock or an error").cast();
+        Ok(unsafe { if made { Shared::New(NewSuper::from_raw(sb)) } else { Shared::Found(LockedSuper::from_raw(sb)) } })
     }
 
     /// A new superblock owning @data, with an anonymous s_dev and no s_bdev: a

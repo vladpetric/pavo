@@ -192,7 +192,7 @@ unsafe extern "C" fn kill_sb<T: FsType>(sb: *mut c::super_block) {
         c::kill_anon_super(sb);
 
         if let Some(data) = NonNull::new((*sb).s_fs_info.cast()) {
-            (*sb).s_fs_info = core::ptr::null_mut();
+            core::ptr::write_volatile(&raw mut (*sb).s_fs_info, core::ptr::null_mut());
             drop(T::Data::from_raw(data));
         }
     }

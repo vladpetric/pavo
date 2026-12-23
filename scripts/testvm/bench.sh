@@ -12,6 +12,11 @@
 #   the log device (from /proc/diskstats).
 #   bench.sh checkout-setup   add the second commit (after setup)
 #   bench.sh checkout [REPS]  results to /var/tmp/bench/checkout.tsv
+# File work, where a build spends little time: per arm, on 80,000 files,
+#   bench.sh ops [REPS]       results to /var/tmp/bench/ops.tsv
+#   copy the tree in a git-ignored directory, stat it all, read it all, append
+#   to every file, delete it; 5,000 files each written and fsynced, 1 and 16 at
+#   a time. "sync" is a syncfs after the copy: what the copy left to write.
 # ARMS picks the arms (as named below), CK_WORKERS git's checkout.workers.
 # The ovl arm is the kernel's overlayfs over the same tree (no PAVO): what an
 # in-kernel stacking filesystem costs. Its upper layer is a fresh ext4 on the
@@ -46,6 +51,33 @@ ovl_mount() {
     mount -t overlay overlay -o "lowerdir=$L,upperdir=/mnt/ovl-up/u,workdir=/mnt/ovl-up/w" "$M"
 }
 ovl_umount() { umount "$M"; umount /mnt/ovl-up; }
+# Arm $arm mounted, its tree in $dir; and unmounted, timed in $um.
+arm_mount() {
+    case $arm in
+        native) dir=$L ;;
+        pavo-serve) "$C" mount -o integrity=serve; dir=$M ;;
+        pavo-serve-nopt) "$C" mount -o integrity=serve,passthrough=off; dir=$M ;;
+        pavo-serve-classic) "$C" mount -o integrity=serve,uring=off; dir=$M ;;
+        pavo-full) "$C" mount -o integrity=full; dir=$M ;;
+        ovl) ovl_mount; dir=$M ;;
+        tmpfs)
+            mount -t tmpfs -o size=20G tmpfs "$M"
+            cp -a "$L/." "$M/"
+            dir=$M ;;
+        kmod) mount -t pavofs "$L" "$M"; dir=$M ;;
+    esac
+}
+arm_umount() {
+    local t
+    um=0
+    if [[ $arm == ovl ]]; then
+        t=$(now); ovl_umount; um=$(since "$t")
+    elif [[ $arm == kmod || $arm == tmpfs ]]; then
+        t=$(now); umount "$M"; um=$(since "$t")
+    elif [[ $arm != native ]]; then
+        t=$(now); "$C" umount; um=$(since "$t")
+    fi
+}
 mib() { awk -v a="$1" -v b="$(logw)" 'BEGIN { printf "%.1f", (b - a) * 512 / 1048576 }'; }
 
 case ${1:-} in
@@ -76,19 +108,7 @@ case ${1:-} in
             for arm in "${arms[@]}"; do
                 # A clean tree and cold caches for every arm.
                 (cd "$L" && git clean -xdfq -e /.pavo/ -e /lost+found/ && git checkout -q .)
-                case $arm in
-                    native) dir=$L ;;
-                    pavo-serve) "$C" mount -o integrity=serve; dir=$M ;;
-                    pavo-serve-nopt) "$C" mount -o integrity=serve,passthrough=off; dir=$M ;;
-                    pavo-serve-classic) "$C" mount -o integrity=serve,uring=off; dir=$M ;;
-                    pavo-full) "$C" mount -o integrity=full; dir=$M ;;
-                    ovl) ovl_mount; dir=$M ;;
-                    tmpfs)
-                        mount -t tmpfs -o size=20G tmpfs "$M"
-                        cp -a "$L/." "$M/"
-                        dir=$M ;;
-                    kmod) mount -t pavofs "$L" "$M"; dir=$M ;;
-                esac
+                arm_mount
                 drop
                 t=$(now); (cd "$dir" && git status --short > /dev/null); s_cold=$(since "$t")
                 t=$(now); (cd "$dir" && git status --short > /dev/null); s_warm=$(since "$t")
@@ -96,15 +116,50 @@ case ${1:-} in
                 (cd "$dir" && make -s defconfig > /dev/null && make -s -j"$JOBS" vmlinux > "$B/build-$arm-$rep.log" 2>&1)
                 build=$(since "$t")
                 t=$(now); (cd "$dir" && git status --short > /dev/null); s_after=$(since "$t")
-                um=0
-                if [[ $arm == ovl ]]; then
-                    t=$(now); ovl_umount; um=$(since "$t")
-                elif [[ $arm == kmod || $arm == tmpfs ]]; then
-                    t=$(now); umount "$M"; um=$(since "$t")
-                elif [[ $arm != native ]]; then
-                    t=$(now); "$C" umount; um=$(since "$t")
-                fi
+                arm_umount
                 echo -e "$rep\t$arm\t$s_cold\t$s_warm\t$build\t$s_after\t$um" | tee -a "$out"
+            done
+        done
+        ;;
+    ops)
+        reps=${2:-3}
+        out=$B/ops.tsv
+        echo -e "rep\tarm\tcopy\tsync\tstat\tread\tappend\tdelete\tfsync1\tfsync16\tunmount" > "$out"
+        read -r -a arms <<< "${ARMS:-native kmod pavo-serve tmpfs}"
+        src=/var/tmp/bench/src
+        [[ -d $src ]] || { mkdir "$src"; git -C "$L" archive HEAD | tar -x -C "$src"; }
+        timed() { local t; t=$(now); "$@" > /dev/null; row+="\t$(since "$t")"; }
+        fsyncs() { # DIR JOBS
+            python3 - "$1" "$2" <<'PY'
+import os, sys, threading
+d, jobs = sys.argv[1], int(sys.argv[2])
+os.mkdir(d)
+def work(j):
+    for i in range(j, 5000, jobs):
+        fd = os.open(f"{d}/{i}", os.O_CREAT | os.O_WRONLY)
+        os.write(fd, b"x" * 4096); os.fsync(fd); os.close(fd)
+ts = [threading.Thread(target=work, args=(j,)) for j in range(jobs)]
+[t.start() for t in ts]; [t.join() for t in ts]
+PY
+        }
+        for rep in $(seq 1 "$reps"); do
+            for arm in "${arms[@]}"; do
+                (cd "$L" && git clean -xdfq -e /.pavo/ -e /lost+found/ && git checkout -q .)
+                grep -qx /ops/ "$L/.git/info/exclude" || echo /ops/ >> "$L/.git/info/exclude"
+                arm_mount
+                drop; tar -c -C "$src" . > /dev/null # the source cached
+                mkdir "$dir/ops"; row="$rep\t$arm"
+                timed cp -r "$src" "$dir/ops/t"
+                timed sync -f "$dir/ops"
+                timed find "$dir/ops/t" -printf '%s'
+                timed bash -c 'find "$0" -type f -print0 | xargs -0 -P "$1" -n 500 cat' "$dir/ops/t" "$JOBS"
+                timed bash -c 'find "$0" -type f -print0 | xargs -0 -n 500 tee -a <<< x' "$dir/ops/t"
+                timed rm -rf "$dir/ops/t"
+                timed fsyncs "$dir/ops/f1" 1
+                timed fsyncs "$dir/ops/f16" 16
+                rm -rf "$dir/ops"
+                arm_umount
+                echo -e "$row\t$um" | tee -a "$out"
             done
         done
         ;;
@@ -133,18 +188,12 @@ case ${1:-} in
         for rep in $(seq 1 "$reps"); do
             for arm in "${arms[@]}"; do
                 (cd "$L" && git clean -xdfq -e /.pavo/ -e /lost+found/ && git checkout -q -f old)
-                case $arm in
-                    native) dir=$L ;;
-                    pavo-serve) "$C" mount -o integrity=serve; dir=$M ;;
-                esac
+                arm_mount
                 drop
                 (cd "$dir" && git status --short > /dev/null)
                 w=$(logw); t=$(now); (cd "$dir" && git -c checkout.workers="$W" checkout -q new); to_new=$(since "$t"); m_new=$(mib "$w")
                 w=$(logw); t=$(now); (cd "$dir" && git -c checkout.workers="$W" checkout -q old); to_old=$(since "$t"); m_old=$(mib "$w")
-                um=0
-                if [[ $arm != native ]]; then
-                    t=$(now); "$C" umount; um=$(since "$t")
-                fi
+                arm_umount
                 echo -e "$rep\t$arm\t$to_new\t$m_new\t$to_old\t$m_old\t$um" | tee -a "$out"
             done
         done

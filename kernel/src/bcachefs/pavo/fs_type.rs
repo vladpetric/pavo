@@ -12,7 +12,7 @@ use kernel::str::CString;
 use pin_init::{init, Init};
 
 use crate::c;
-use crate::os::fs_context::{FsContext, FsParam, ParamValue};
+use crate::os::fs_context::{FsContext, FsParam, ParamValue, SameSuper, Shared};
 use crate::os::fs_type::{FsType, FsTypeTable, SuperData};
 use crate::os::lower::{LowerMnt, LowerPath};
 use crate::os::super_block::{MountedOn, ReconfSuper, Root};
@@ -30,6 +30,16 @@ pub(super) struct Pavo;
 /// A mount's parameters.
 pub(super) struct Params {
     lowerdir: Option<CString>,
+}
+
+/// A directory mounted twice is one filesystem, as a disk is: two would each
+/// miss what's changed through the other.
+struct SameDir;
+
+impl SameSuper<Pavo> for SameDir {
+    fn same(a: &PavoFs, b: &PavoFs) -> bool {
+        a.lower.root() == b.lower.root()
+    }
 }
 
 impl SuperData for KBox<PavoFs> {
@@ -93,7 +103,18 @@ impl FsType for Pavo {
         }
         let fs = KBox::new(PavoFs { lower, lowerdir, vfs_sb: MountedOn::new() }, GFP_KERNEL)?;
 
-        let sb = fc.create_super(fs)?;
+        // SAFETY: the LowerMnt's kern_unmount() waits for one, before the
+        // mount and then the box are freed
+        let sb = match unsafe { fc.share_super::<SameDir>(fs) }? {
+            Shared::New(sb) => sb,
+            Shared::Found(sb) => {
+                if fc.rdonly() != sb.sb().rdonly() {
+                    fc.errorfc(format_args!("already mounted, but not the same as to read-only"));
+                    return Err(Errno::EBUSY);
+                }
+                return Ok(sb.into_root());
+            }
+        };
         let fs = sb.sb().data();
         // SAFETY: the superblock's own LowerMnt holds the one below
         if unsafe { sb.stack_on(fs.lower.sb()) }.is_err() {
