@@ -237,7 +237,7 @@ unsafe fn existing(dir: *mut c::dentry, what: &[u8]) -> Result<Option<LowerRef>,
 ///
 /// # Safety
 /// Both are held; nobody else uses what's in @victim.
-unsafe fn remove_tree(mnt: &LowerMnt, dir: *mut c::dentry, victim: LowerRef) -> Result<(), Errno> {
+pub(super) unsafe fn remove_tree(mnt: &LowerMnt, dir: *mut c::dentry, victim: LowerRef) -> Result<(), Errno> {
     unsafe {
         let mut left: Vec<(LowerRef, LowerRef)> = Vec::new();
         left.push((LowerRef::get(dir), victim))?;

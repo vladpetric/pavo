@@ -154,11 +154,12 @@ tmpfs brings the page cache, swap, and a size limit.
   name into place, so that a crash meanwhile leaves no half file. `nospill`
   skips it.
 
-Open: the limit is each mount's own. Two mounts at the default can fill the
-machine's RAM, and neither overflows because the machine is short, only because
-its own share is used up. The limit has to be one for all mounts, which one RAM
-store for all of them gives (below), and memory pressure has to move files
-below too. Until then, several mounts need a smaller `size=` each.
+All mounts keep their files in one tmpfs, so one limit is for all of them: the
+first mount's `size=`, and another's that differs is refused. It goes with the
+last of them; a mount that goes before removes its own files from it.
+
+Open: files move below when the store is full, not when the machine is short of
+memory for other reasons. That needs eviction (step 4), or swap.
 
 Not possible, and EXDEV: a hard link between the two layers; moving a directory
 from one to the other, or a file that has several names; moving a file from below
@@ -244,7 +245,7 @@ same outputs built in each, a branch checked out again. Two ways, not exclusive:
 The RAM layer takes part: an object can be in RAM or below, and several inodes
 of ours can be over one in RAM, which shares its memory. For that to reach
 across work trees, where most of the copies are, the store has to be one for all
-mounts on the machine, not one for each. So step 2 must not tie an inode of ours
+mounts on the machine, not one for each: it is, since 2026-12-23. So step 2 must not tie an inode of ours
 to one inode for life, nor the RAM layer to one mount's names.
 
 An object's name is the SHA-256 that git gives a blob, of `blob SIZE\0` and the

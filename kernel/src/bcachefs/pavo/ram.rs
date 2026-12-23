@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 
 //! The RAM layer: a private tmpfs, where ignored files are, beside the
-//! directory below, where the rest are.
+//! directory below, where the rest are. All mounts have the one tmpfs, and its
+//! limit is for all of them.
 //!
 //! An ignored directory is in the tmpfs, with all that's in it. An ignored
 //! name in a directory below is in that directory's RamDir: a directory of its
@@ -158,6 +159,9 @@ impl RamDir {
     }
 }
 
+/// The next RamDir's name: all mounts' are in one tmpfs.
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
 #[pin_data]
 pub(super) struct Ram {
     pub(super) mnt:   LowerMnt,
@@ -170,8 +174,6 @@ pub(super) struct Ram {
     pinned:           Locked<Mutex, Vec<Pinned>>,
     /// What's in RAM is left to go with it at unmount
     pub(super) spill: bool,
-    /// The next RamDir's name
-    next:             AtomicU64,
 }
 
 struct Pinned(NonNull<c::inode>);
@@ -188,14 +190,13 @@ pub(super) struct Home<'a> {
 }
 
 impl Ram {
-    pub(super) fn new(size: &core::ffi::CStr, table: Table, spill: bool) -> Result<core::pin::Pin<KBox<Ram>>, Errno> {
-        let mnt = LowerMnt::tmpfs(size)?;
+    pub(super) fn new(size: Option<&core::ffi::CStr>, table: Table, spill: bool) -> Result<core::pin::Pin<KBox<Ram>>, Errno> {
+        let mnt = LowerMnt::store(size)?;
         kbox_pin_init(pin_init!(Ram {
             mnt,
             table <- new_lock!(table, "pavofs table"),
             pinned <- new_lock!(Vec::new(), "pavofs pinned"),
             spill,
-            next: AtomicU64::new(0),
         }? Errno))
     }
 
@@ -210,7 +211,7 @@ impl Ram {
         }
 
         let mut name = Name::new();
-        name.number("", self.next.fetch_add(1, Relaxed))?;
+        name.number("", NEXT.fetch_add(1, Relaxed))?;
         unsafe {
             let _mounter = self.mnt.as_mounter();
             let q = crate::os::dentry::qstr(name.as_os_str());
@@ -269,8 +270,20 @@ impl Ram {
     }
 
     /// Our inodes let go of, for the filesystem to be unmounted: nothing else
-    /// uses it any more.
+    /// uses it any more. What's in RAM goes: with the tmpfs, or, if other
+    /// mounts are using that, by itself.
     pub(super) fn release(&self) {
+        if !self.mnt.take_store() {
+            let _mounter = self.mnt.as_mounter();
+            let cleared = self.dirs().and_then(|dirs| {
+                dirs.iter().try_for_each(|(ram, _)| unsafe {
+                    super::spill::remove_tree(&self.mnt, self.mnt.root(), LowerRef::get(ram.as_ptr()))
+                })
+            });
+            if let Err(e) = cleared {
+                warn(format_args!("files stay in RAM until the last unmount: {}", e.to_errno()));
+            }
+        }
         loop {
             // iput() can't be under the lock: it evicts
             let Some(p) = self.pinned.lock().pop() else { return };

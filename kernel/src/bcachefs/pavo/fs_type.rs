@@ -5,7 +5,8 @@
 //! NAME in /proc/mounts.
 //!
 //! With -o rules=FILE, what the table in FILE says is ignored is kept in RAM
-//! (ram.rs), at most size=SIZE of it, or half of the machine's. A remount with
+//! (ram.rs), at most size=SIZE of it, or half of the machine's: for all mounts
+//! together, as the first has it. A remount with
 //! rules=FILE reads the table again; what's there stays where it is. An unmount
 //! writes what's in RAM below (spill.rs), unless it was mounted with nospill.
 
@@ -124,7 +125,11 @@ impl FsType for Pavo {
         let table = rules.as_deref().map(Table::read).transpose()?;
         let size = fc.ctx().size.take();
         let spill = !fc.ctx().nospill;
-        let ram = table.map(|t| Ram::new(size.as_deref().unwrap_or(c"50%"), t, spill)).transpose()?;
+        let ram = table.map(|t| Ram::new(size.as_deref(), t, spill)).transpose().inspect_err(|e| {
+            if *e == Errno::EBUSY {
+                fc.errorfc(format_args!("size: PAVO's mounts share one limit, and it's another"));
+            }
+        })?;
         let fs = KBox::new(PavoFs { lower, ram, lowerdir, vfs_sb: MountedOn::new() }, GFP_KERNEL)?;
 
         // SAFETY: the LowerMnt's kern_unmount() waits for one, before the

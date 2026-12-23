@@ -16,10 +16,14 @@
 //!
 //! A LowerRef is a reference on a dentry below.
 
+use core::cell::UnsafeCell;
 use core::ffi::CStr;
 use core::marker::PhantomData;
 use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ptr::{null_mut, NonNull};
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+use kernel::str::CString;
 
 use crate::c;
 use crate::os::caller::RawIdmap;
@@ -140,6 +144,33 @@ impl Drop for LowerPath {
 pub struct LowerMnt {
     mnt:  NonNull<c::vfsmount>,
     cred: NonNull<c::cred>,
+    /// It's the store's, which others may use: unmounted by its last user
+    shared: AtomicBool,
+}
+
+/// The one tmpfs that every mount of ours keeps files in, so that one limit is
+/// for all of them: there while somebody uses it.
+struct Store {
+    mnt:   Option<NonNull<c::vfsmount>>,
+    users: usize,
+    size:  Option<CString>,
+}
+
+struct StoreCell(UnsafeCell<Store>);
+
+// SAFETY: only reached through with_store()
+unsafe impl Sync for StoreCell {}
+
+static STORE: StoreCell = StoreCell(UnsafeCell::new(Store { mnt: None, users: 0, size: None }));
+
+/// @f with the store, locked.
+fn with_store<R>(f: impl FnOnce(&mut Store) -> R) -> R {
+    unsafe {
+        c::rust_pavo_store_lock();
+        let r = f(&mut *STORE.0.get());
+        c::rust_pavo_store_unlock();
+        r
+    }
 }
 
 unsafe impl Send for LowerMnt {}
@@ -161,9 +192,48 @@ impl LowerMnt {
         Self::owning(mnt)
     }
 
-    /// A tmpfs of its own, mounted nowhere, empty, and the caller's
-    /// credentials. @size is its limit, as its size= option has it.
-    pub fn tmpfs(size: &CStr) -> Result<Self, Errno> {
+    /// The store, mounted nowhere, and the caller's credentials. @size is its
+    /// limit, as tmpfs's size= has it, if this makes it; EBUSY if it's there
+    /// with another.
+    pub fn store(size: Option<&CStr>) -> Result<Self, Errno> {
+        let cred = NonNull::new(unsafe { c::prepare_creds() }).ok_or(Errno::ENOMEM)?;
+        let mnt = with_store(|store| {
+            if let Some(mnt) = store.mnt {
+                if size.is_some_and(|size| store.size.as_deref() != Some(size)) {
+                    return Err(Errno::EBUSY);
+                }
+                store.users += 1;
+                return Ok(mnt);
+            }
+            let size = size.unwrap_or(c"50%");
+            let kept = CString::try_from_fmt(format_args!("{}", size.to_str().map_err(|_| Errno::EINVAL)?))?;
+            let mnt = Self::tmpfs(size)?;
+            *store = Store { mnt: Some(mnt), users: 1, size: Some(kept) };
+            Ok(mnt)
+        });
+        match mnt {
+            Ok(mnt) => Ok(LowerMnt { mnt, cred, shared: AtomicBool::new(true) }),
+            Err(e) => {
+                unsafe { c::put_cred(cred.as_ptr()) };
+                Err(e)
+            }
+        }
+    }
+
+    /// Whether the store is this one's alone from here on: nobody else uses
+    /// it, and who comes gets a new one. So what's in it goes with it.
+    pub fn take_store(&self) -> bool {
+        with_store(|store| {
+            if !self.shared.load(Relaxed) || store.users != 1 {
+                return false;
+            }
+            *store = Store { mnt: None, users: 0, size: None };
+            self.shared.store(false, Relaxed);
+            true
+        })
+    }
+
+    fn tmpfs(size: &CStr) -> Result<NonNull<c::vfsmount>, Errno> {
         let ty = NonNull::new(unsafe { c::get_fs_type(c"tmpfs".as_ptr().cast()) }).ok_or(Errno::ENODEV)?;
         // which takes a reference of its own
         let fc = or_err(unsafe { c::fs_context_for_mount(ty.as_ptr(), 0) });
@@ -181,7 +251,7 @@ impl LowerMnt {
             .and_then(|()| set(c"nr_inodes", c"0"))
             .and_then(|()| or_err(unsafe { c::fc_mount_longterm(fc) }));
         unsafe { c::put_fs_context(fc) };
-        Self::owning(mnt?)
+        mnt
     }
 
     /// @mnt, which is given to it, and the caller's credentials.
@@ -190,7 +260,7 @@ impl LowerMnt {
             unsafe { c::kern_unmount(mnt.as_ptr()) };
             return Err(Errno::ENOMEM);
         };
-        Ok(LowerMnt { mnt, cred })
+        Ok(LowerMnt { mnt, cred, shared: AtomicBool::new(false) })
     }
 
     /// Whether @dentry is on this one's filesystem.
@@ -251,7 +321,17 @@ impl LowerMnt {
 impl Drop for LowerMnt {
     fn drop(&mut self) {
         unsafe {
-            c::kern_unmount(self.mnt.as_ptr());
+            let last = !self.shared.load(Relaxed) || with_store(|store| {
+                store.users -= 1;
+                if store.users == 0 {
+                    *store = Store { mnt: None, users: 0, size: None };
+                    return true;
+                }
+                false
+            });
+            if last {
+                c::kern_unmount(self.mnt.as_ptr());
+            }
             c::put_cred(self.cred());
         }
     }

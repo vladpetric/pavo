@@ -219,6 +219,20 @@ rm more/*.o
 [[ $(($(below_used) - before)) -lt 2048 ]]
 echo again > more/a.o; ram more/a.o
 
+# one limit for all mounts; one that goes takes its own files only
+cd /; umount "$M"; mkdir "$D/l2" "$D/m2"
+mount -t pavofs -o "rules=$D/rules,size=64M" "$L" "$M"; mount -t pavofs -o "rules=$D/rules,nospill" "$D/l2" "$D/m2"
+if mount -t pavofs -o "rules=$D/rules,size=65M" "$D" "$D/m2" 2> /dev/null; then echo "two limits"; false; fi
+shmem() { awk '/^Shmem:/ { print int($2 / 1024) }' /proc/meminfo; }
+was=$(shmem); mkdir -p "$M/out" "$D/m2/out/deep/er"
+head -c 40M /dev/urandom > "$D/m2/out/deep/er/a"; echo mine > "$M/out/mine"
+[[ $(($(shmem) - was)) -ge 38 ]]
+used=$(below_used); head -c 40M /dev/urandom > "$M/out/b" # no room for both in 64
+[[ $(($(below_used) - used)) -gt 38000 && $(($(shmem) - was)) -lt 66 ]]
+umount "$D/m2"; [[ $(($(shmem) - was)) -lt 4 ]] # freed, though the store stays
+[[ $(< "$M/out/mine") == mine ]]; head -c 50M /dev/zero > "$M/out/c"; [[ $(($(shmem) - was)) -ge 48 ]]
+rm -r "$M/out"; cd "$M"
+
 # new rules
 echo '*.c' > "$D/rules"; mount -o "remount,rules=$D/rules" "$M"
 echo 1 > n.c; ram n.c; echo 1 > n.o; below n.o

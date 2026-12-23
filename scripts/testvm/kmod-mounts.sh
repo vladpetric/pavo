@@ -34,4 +34,27 @@ pids=()
 for i in 1 2 3 4 5 6; do one "$D/m$i" & pids+=($!); done
 for p in "${pids[@]}"; do wait "$p"; done
 [[ -z $(findmnt -n -t pavofs -o TARGET | grep "^$D" || true) ]]
+
+# Mounts of different directories share one RAM store, which comes and goes with
+# them: each has its own files in it, whatever the others do.
+echo '*.o' > "$D/rules"; end=$((SECONDS + ${1:-20})); shmem() { awk '/^Shmem:/ { print int($2 / 1024) }' /proc/meminfo; }; was=$(shmem)
+ram() {
+    local n=0 l="$D/r$1" m="$D/m$1"
+    mkdir "$l"
+    while ((SECONDS < end)); do
+        mount -t pavofs -o "rules=$D/rules,nospill" "$l" "$m" || return 1
+        [[ -z $(ls "$m") ]] || { echo "somebody else's files: $(ls "$m")"; return 1; }
+        mkdir "$m/d"; for i in 1 2 3 4 5; do echo "$1 $n $i" > "$m/$i.o"; echo "$1 $n $i" > "$m/d/$i.o"; done
+        head -c 1M /dev/zero > "$m/big.o"
+        [[ $(cat "$m"/?.o "$m"/d/?.o | sort -u | wc -l) == 5 && $(< "$m/d/3.o") == "$1 $n 3" ]] || return 1
+        umount "$m" || return 1
+        [[ $(ls "$l") == d ]] || return 1; rmdir "$l/d"
+        n=$((n + 1))
+    done
+    echo "$n mounts with files in RAM"
+}
+pids=()
+for i in 1 2 3 4 5 6; do ram "$i" & pids+=($!); done
+for p in "${pids[@]}"; do wait "$p"; done
+[[ $(($(shmem) - was)) -lt 4 ]] || { echo "RAM not given back"; exit 1; }
 echo ok

@@ -533,3 +533,16 @@ void rust_pavo_synchronize(void)
 {
 	synchronize_srcu_expedited(&pavo_reading);
 }
+
+/* lower.rs's: the one tmpfs that all PAVO's mounts keep files in */
+static DEFINE_MUTEX(pavo_store_lock);
+
+void rust_pavo_store_lock(void)
+{
+	mutex_lock(&pavo_store_lock);
+}
+
+void rust_pavo_store_unlock(void)
+{
+	mutex_unlock(&pavo_store_lock);
+}
