@@ -154,6 +154,12 @@ tmpfs brings the page cache, swap, and a size limit.
   name into place, so that a crash meanwhile leaves no half file. `nospill`
   skips it.
 
+Open: the limit is each mount's own. Two mounts at the default can fill the
+machine's RAM, and neither overflows because the machine is short, only because
+its own share is used up. The limit has to be one for all mounts, which one RAM
+store for all of them gives (below), and memory pressure has to move files
+below too. Until then, several mounts need a smaller `size=` each.
+
 Not possible, and EXDEV: a hard link between the two layers; moving a directory
 from one to the other, or a file that has several names; moving a file from below
 into a directory that is only in RAM. mv and ln -f's users copy then.
