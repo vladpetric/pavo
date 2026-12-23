@@ -14,10 +14,19 @@ while [[ $# -gt 0 ]]; do
 done
 # A remount (mount -o remount,ro ...) changes the existing mount in the
 # kernel; it must not start another daemon.
+if [[ ,$opts, == *,remount,* && -n ${PAVO_KMOD:-} ]]; then
+    exec /usr/bin/mount -i -o "$opts" "$name" "$mnt"
+fi
 if [[ ,$opts, == *,remount,* ]]; then
     exec /usr/bin/mount -i -t fuse.pavo -o "$opts" "$name" "$mnt"
 fi
 base=${PAVO_XFS_BASE:-/mnt/xfsbase}
+# PAVO_KMOD: the kernel module instead of the daemon. Its mounts are of the
+# lower directory, so that is their name in local.config, too.
+if [[ -n ${PAVO_KMOD:-} ]]; then
+    mkdir -p "$name"
+    exec /usr/bin/mount -i -t pavofs -o "dev,suid,$opts" "$name" "$mnt"
+fi
 # PAVO_BIN: the daemon to run (a build next to the installed one);
 # PAVO_EXTRA_OPTS: options added to every mount (ram=1,evict_idle=0, say).
 bin=${PAVO_BIN:-/usr/local/bin/pavo}

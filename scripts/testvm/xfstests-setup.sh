@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Runs inside the VM as root: configures xfstests to test PAVO.
+# Runs inside the VM as root: configures xfstests to test PAVO; with
+# PAVO_KMOD=1, its kernel module.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 install -m 755 "$here/mount.fuse.pavo" /sbin/mount.fuse.pavo
@@ -31,6 +32,14 @@ export TEST_DIR=/mnt/xt-test
 export SCRATCH_DEV=pavo-scratch
 export SCRATCH_MNT=/mnt/xt-scratch
 CFG
+if [[ -n ${PAVO_KMOD:-} ]]; then
+    # FSTYP stays fuse: what xfstests asks of a filesystem with no device.
+    sed -i 's|=pavo-|=/mnt/xfsbase/pavo-|' /var/lib/xfstests/local.config
+    echo 'export PAVO_KMOD=1' >> /var/lib/xfstests/local.config
+    sed -i "s|-e 's/fuse.ceph-fuse/ceph-fuse/'|-e 's/fuse.ceph-fuse/ceph-fuse/' -e 's/^pavofs\$/fuse/'|" /var/lib/xfstests/common/rc
+    grep -n "pavofs" /var/lib/xfstests/common/rc
+    exit
+fi
 # xfstests compares df's type ("fuse.pavo") with \$FSTYP ("fuse").
 sed -i "s|-e 's/fuse.ceph-fuse/ceph-fuse/'|-e 's/fuse.ceph-fuse/ceph-fuse/' -e 's/^fuse\\\\.pavo\$/fuse/'|" /var/lib/xfstests/common/rc
 grep -n "fuse..pavo" /var/lib/xfstests/common/rc

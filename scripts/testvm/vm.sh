@@ -80,6 +80,8 @@ start() {
         -device virtio-blk-pci,drive=scratch,serial=pavoscratch \
         -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22" \
         -device virtio-net-pci,netdev=net0
+    sleep 2 # QEMU's threads
+    pin
     echo "started $UNIT; waiting for ssh"
     for _ in $(seq 1 120); do
         if ssh "${ssh_opts[@]}" pavo@127.0.0.1 true 2>/dev/null; then
@@ -90,6 +92,28 @@ start() {
     done
     echo "ssh did not come up; see $VM_DIR/serial.log" >&2
     exit 1
+}
+
+# Each vCPU on a CPU of its own. On CPUs the host isolates (isolcpus) nothing
+# balances threads: left alone, all of them share the first CPU, and the guest
+# sees 95% steal. PAVO_VM_CPUS lists the cores' first threads, then their
+# second ones, in the same order; guest vCPUs 2n and 2n+1 are one core's.
+pin() {
+    local pid t n i=0 r all=() ranges
+    IFS=, read -r -a ranges <<< "$VCPU_CPUS"
+    for r in "${ranges[@]}"; do
+        for ((n = ${r%-*}; n <= ${r#*-}; n++)); do all+=("$n"); done
+    done
+    pid=$(systemctl show -p MainPID --value "$UNIT")
+    for t in /proc/"$pid"/task/*; do
+        case $(< "$t/comm") in
+            CPU\ *KVM)
+                n=$(< "$t/comm"); n=${n#CPU }; n=${n%/KVM}
+                i=$((n / 2 + n % 2 * ${#all[@]} / 2))
+                taskset -pc "${all[$i]:?PAVO_VM_CPUS has fewer CPUs than vCPUs}" "${t##*/}" > /dev/null ;;
+            *) taskset -pc "$EMU_CPUS" "${t##*/}" > /dev/null || true ;;
+        esac
+    done
 }
 
 qmp() {
@@ -119,8 +143,9 @@ case ${1:-} in
         sudo systemctl kill -s KILL "$UNIT" || true
         ;;
     reset) qmp system_reset ;;
+    pin) pin ;;
     status) systemctl status "$UNIT" --no-pager | head -5 ;;
     ssh) shift; exec ssh "${ssh_opts[@]}" pavo@127.0.0.1 "$@" ;;
     scp-in) shift; exec scp "${ssh_opts[@]/#-p/-P}" "$1" "pavo@127.0.0.1:$2" ;;
-    *) echo "usage: $0 create|start|stop|kill|reset|status|ssh [cmd...]|scp-in SRC DEST" >&2; exit 2 ;;
+    *) echo "usage: $0 create|start|stop|kill|reset|pin|status|ssh [cmd...]|scp-in SRC DEST" >&2; exit 2 ;;
 esac
