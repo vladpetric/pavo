@@ -3,8 +3,9 @@
 //! PAVO, the filesystem: stacked on a directory of another one, which is
 //! mounted privately and belongs to PAVO while it is.
 //!
-//! This is step 1 of kernel/DESIGN.md: every operation goes to the filesystem
-//! below. Nothing of PAVO's own is kept anywhere yet.
+//! These are steps 1 and 2 of kernel/DESIGN.md: a file that git ignores is in
+//! RAM, in a tmpfs of PAVO's own (ram.rs), and every operation on another goes
+//! to the filesystem below. "Below", of one of ours, is wherever it is.
 //!
 //! What stands for what:
 //! - An inode of ours (PavoInode) holds the inode below it, and copies its
@@ -25,8 +26,12 @@ mod dir;
 mod file;
 mod fs_type;
 mod inode;
+mod ram;
+mod rules;
 mod super_block;
 mod xattr;
+
+use core::pin::Pin;
 
 use kernel::str::CString;
 
@@ -34,10 +39,15 @@ use crate::c;
 use crate::os::lower::LowerMnt;
 use crate::os::module::{Quiesced, ThisModule};
 use crate::os::super_block::MountedOn;
+use crate::util::alloc::KBox;
 use crate::util::errno::Errno;
+
+use ram::Ram;
 
 pub(crate) struct PavoFs {
     lower:    LowerMnt,
+    /// Where ignored files are, if a table says which those are
+    ram:      Option<Pin<KBox<Ram>>>,
     /// "lowerdir", if it was given: for show_options().
     lowerdir: Option<CString>,
     vfs_sb:   MountedOn<PavoFs>,

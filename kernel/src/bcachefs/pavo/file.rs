@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 
-//! Open files. Each has one opened below, its private_data, for its whole
+//! Open files. Each has one opened below, its private_data's, for its whole
 //! life; data goes through that one, by the kernel's helpers for a file with
 //! a backing file (fs/backing-file.c), as overlayfs's does.
 //!
@@ -17,14 +17,16 @@ use core::ptr::NonNull;
 use cstruct_macros::vtable;
 
 use crate::c;
-use crate::os::lower::AsMounter;
+use crate::os::lower::{self, AsMounter, LowerFile, LowerMnt};
+use crate::util::alloc::{kbox_new, KBox};
 use crate::posix::mode::umode_t;
 use crate::types::CStatic;
 use crate::util::errno::{Errno, errptr_to_result, loff_to_result, ret_to_result_void};
-use crate::util::ffi::{c_long, c_void};
+use crate::util::ffi::{c_char, c_long, c_void};
 
-use super::inode::{refresh};
-use super::{fs_of, lower_dentry, PavoFs};
+use super::inode::refresh;
+use super::ram::{self, ram_dir};
+use super::{fs_of, lower_dentry};
 
 /// A file opened below: closed when it drops.
 pub(super) struct Real(NonNull<c::file>);
@@ -46,17 +48,33 @@ fn opened(real: *mut c::file) -> Result<Real, Errno> {
     errptr_to_result(NonNull::new(real).expect("a file, or an error")).map(Real)
 }
 
+/// An open file's private_data.
+struct Open {
+    real: Real,
+    /// A directory's RamDir, once a listing has got to it
+    ram:  Option<LowerFile>,
+}
+
 /// @file, being opened, has @real below it from here.
 ///
 /// # Safety
 /// @file is one of ours, being opened.
-unsafe fn give(file: *mut c::file, real: Real) {
+unsafe fn give(file: *mut c::file, real: Real) -> Result<(), Errno> {
     unsafe {
         // O_DIRECT is for the one below to allow: its page cache is the only
         // one
         (*file).f_mode |= (*real.0.as_ptr()).f_mode & c::FMODE_CAN_ODIRECT;
-        (*file).private_data = core::mem::ManuallyDrop::new(real).0.as_ptr().cast();
+        (*file).private_data = KBox::into_raw(kbox_new(Open { real, ram: None })?).cast();
     }
+    Ok(())
+}
+
+/// give() undone.
+///
+/// # Safety
+/// @file is one of ours that has been given one, and nobody uses it.
+unsafe fn take(file: *mut c::file) {
+    drop(unsafe { KBox::from_raw((*file).private_data.cast::<Open>()) })
 }
 
 /// The atime is ours to decide on, by our mount's flags: accessed().
@@ -68,10 +86,10 @@ fn flags_below(file: *mut c::file) -> i32 {
 ///
 /// # Safety
 /// @file is ours, being opened; @dir a dentry below, held.
-pub(super) unsafe fn open_tmpfile(fs: &PavoFs, file: *mut c::file, dir: *mut c::dentry, mode: umode_t)
+pub(super) unsafe fn open_tmpfile(mnt: &LowerMnt, file: *mut c::file, dir: *mut c::dentry, mode: umode_t)
     -> Result<Real, Errno>
 {
-    let path = fs.lower.path(dir);
+    let path = mnt.path(dir);
     // its owner is the caller
     unsafe { opened(c::backing_tmpfile_open(file, flags_below(file), &path, mode.0, c::rust_current_cred())) }
 }
@@ -87,11 +105,11 @@ pub(super) unsafe fn finish_tmpfile(file: *mut c::file, dentry: *mut c::dentry, 
     }
 
     unsafe {
-        give(file, real);
+        give(file, real)?;
         let ret = ret_to_result_void(c::finish_open(file, dentry, Some(is_open)));
         // release() is only for one that was opened
         if (*file).f_mode & c::FMODE_OPENED == 0 {
-            drop(Real(NonNull::new((*file).private_data.cast()).expect("give()'s")));
+            take(file);
             (*file).private_data = core::ptr::null_mut();
         }
         ret
@@ -105,7 +123,7 @@ pub(super) unsafe fn finish_tmpfile(file: *mut c::file, dentry: *mut c::dentry, 
 /// @file is an open file of ours.
 unsafe fn real(file: *mut c::file) -> Result<*mut c::file, Errno> {
     unsafe {
-        let real: *mut c::file = (*file).private_data.cast();
+        let real = (*(*file).private_data.cast::<Open>()).real.0.as_ptr();
         if ((*file).f_flags ^ (*real).f_flags) & !c::O_NOATIME != 0 {
             ret_to_result_void(c::rust_backing_file_setfl(real, (*file).f_flags))?;
         }
@@ -191,15 +209,15 @@ crate::vfs_ops! {
             // done with: the VFS has created and truncated
             (*file).f_flags &= !(c::O_CREAT | c::O_EXCL | c::O_NOCTTY | c::O_TRUNC);
             let fs = fs_of(inode);
-            let path = fs.lower.path(lower_dentry(crate::os::file::File::from_raw(file).dentry()));
+            let below = lower_dentry(crate::os::file::File::from_raw(file).dentry());
+            let path = fs.mnt_of(below).path(below);
             let real = opened(c::backing_file_open(file, flags_below(file), &path, fs.lower.cred()))?;
-            give(file, real);
+            give(file, real)
         }
-        Ok(())
     };
     fn release(_inode: *mut c::inode, file: *mut c::file) -> Result<(), Errno>
     {
-        drop(Real(NonNull::new(unsafe { (*file).private_data }.cast()).expect("an open file's")));
+        unsafe { take(file) };
         Ok(())
     };
     fn fsync(file: *mut c::file, start: i64, end: i64, datasync: i32) -> Result<(), Errno>
@@ -244,8 +262,16 @@ impl StackFileOps for DirFile {
     fn llseek(file: *mut c::file, offset: i64, whence: i32) -> Result<u64, Errno> {
         // the VFS holds our position, and nothing else moves the one below
         unsafe {
+            // in RAM, there's one place to go to: where a listing has been
+            if whence == c::SEEK_SET as i32 && offset < 0 && offset & POS != 0 {
+                (*file).f_pos = offset;
+                return Ok(offset as u64);
+            }
+            if whence == c::SEEK_CUR as i32 && offset == 0 {
+                return Ok((*file).f_pos as u64);
+            }
             let real = real(file)?;
-            (*real).f_pos = (*file).f_pos;
+            (*real).f_pos = (*file).f_pos.max(0);
             let pos = loff_to_result(c::vfs_llseek(real, offset, whence))?;
             (*file).f_pos = (*real).f_pos;
             Ok(pos)
@@ -255,11 +281,106 @@ impl StackFileOps for DirFile {
     fn iterate_shared(file: *mut c::file, ctx: *mut c::dir_context) -> Result<(), Errno> {
         unsafe {
             let real = real(file)?;
-            // iterate_dir() starts from its file's position, and leaves
-            // where it got to in both
-            (*real).f_pos = (*ctx).pos;
+            let fs = fs_of((*file).f_inode);
             let _mounter = as_mounter(file);
-            ret_to_result_void(c::iterate_dir(real, ctx))
+            let below = lower_dentry(crate::os::file::File::from_raw(file).dentry());
+            let (in_ram, part) = (fs.in_ram(below), ram_dir((*file).f_inode));
+            if !in_ram && part.is_none() && (*ctx).pos >= 0 {
+                // iterate_dir() starts from its file's position, and leaves
+                // where it got to in both
+                (*real).f_pos = (*ctx).pos;
+                return ret_to_result_void(c::iterate_dir(real, ctx));
+            }
+
+            if (*ctx).pos >= 0 {
+                // its end is when it has no more to say
+                loop {
+                    let l = Listing::run(file, ctx, real, in_ram, 0)?;
+                    if l.full || in_ram {
+                        return Ok(());
+                    }
+                    if !l.some {
+                        break;
+                    }
+                }
+                (*ctx).pos = RAM_POS | FIRST_POS;
+            }
+            let (Some(ram), Some(part)) = (&fs.ram, part) else { return Ok(()) };
+            let open = &mut *(*file).private_data.cast::<Open>();
+            // another one, if it was removed and made again
+            if !open.ram.as_ref().is_some_and(|f| crate::os::file::File::from_raw(f.as_ptr()).dentry() == part.dentry()) {
+                open.ram = Some(lower::open(&ram.mnt, part.dentry(), c::O_RDONLY | c::O_DIRECTORY)?);
+            }
+            let real = open.ram.as_ref().expect("opened").as_ptr();
+            Listing::run(file, ctx, real, true, RAM_POS).map(|_| ())
+        }
+    }
+}
+
+/// In a directory's position: it's in its RamDir. A file's position may be
+/// negative, but for the few that are errors.
+const RAM_POS: i64 = i64::MIN;
+const POS: i64 = i64::MAX;
+/// Where tmpfs's own names start, after "." and "..".
+const FIRST_POS: i64 = 2;
+
+/// A listing of a directory below, passed on to one of ours.
+#[repr(C)]
+struct Listing {
+    ctx:    c::dir_context,
+    to:     *mut c::dir_context,
+    /// The number of our directory's parent
+    parent: u64,
+    /// Set in what's passed on: the inodes' numbers, and the positions
+    ino:    u64,
+    pos:    i64,
+    /// The reader had no room for more
+    full:   bool,
+    /// There was something
+    some:   bool,
+}
+
+impl Listing {
+    /// @real listed for @file, from @to's position on.
+    ///
+    /// # Safety
+    /// iterate_shared()'s @file and @to; @real is a directory opened below.
+    unsafe fn run(file: *mut c::file, to: *mut c::dir_context, real: *mut c::file, in_ram: bool, pos: i64)
+        -> Result<Listing, Errno>
+    {
+        unsafe {
+            let dentry = crate::os::file::File::from_raw(file).dentry();
+            let mut l = Listing {
+                ctx: core::mem::zeroed(), to,
+                parent: (*(*(*dentry).d_parent).d_inode).i_ino as u64,
+                ino: if in_ram { ram::INO } else { 0 },
+                pos, full: false, some: false,
+            };
+            l.ctx.actor = Some(Self::add);
+            l.ctx.count = (*to).count;
+            l.ctx.dt_flags_mask = (*to).dt_flags_mask;
+            (*real).f_pos = (*to).pos & POS;
+            let ret = c::iterate_dir(real, (&raw mut l).cast());
+            (*to).pos = l.ctx.pos | pos;
+            ret_to_result_void(ret)?;
+            Ok(l)
+        }
+    }
+
+    unsafe extern "C" fn add(ctx: *mut c::dir_context, name: *const c_char, len: i32, pos: i64, ino: u64, ty: u32)
+        -> bool
+    {
+        // SAFETY: the head of run()'s
+        unsafe {
+            let l = &mut *ctx.cast::<Listing>();
+            let up = len == 2 && core::slice::from_raw_parts(name.cast::<u8>(), 2) == b"..";
+            let ino = if up { l.parent } else { ino | l.ino };
+            let to = (*l.to).actor.expect("a dir_context's actor");
+            (*l.to).pos = pos | l.pos;
+            let more = to(l.to, name, len, pos | l.pos, ino, ty);
+            l.some = true;
+            l.full |= !more;
+            more
         }
     }
 }

@@ -21,6 +21,7 @@ use crate::types::CStatic;
 use crate::util::errno::Errno;
 
 use super::inode::{refresh, PavoInode, StackInodeOps};
+use super::ram::{self, ram_dir, Home, PathBuf, Table};
 use super::{file, fs_of, lower_dentry, PavoFs};
 
 /// @lower put below @dentry, which is about to get its inode.
@@ -70,16 +71,36 @@ unsafe fn sb_of<'a>(inode: *mut c::inode) -> &'a SuperBlock<PavoFs> {
     unsafe { SuperBlock::from_raw((*inode).i_sb) }
 }
 
-/// @dentry, in @dir, made by @make below: given its inode, over the new one.
+/// @dentry, in @dir, made by @make below, where place() says: given its inode,
+/// over the new one.
 ///
 /// # Safety
 /// An op's: both ours, @dir locked, @dentry without an inode.
-unsafe fn make(dir: *mut c::inode, dentry: *mut c::dentry,
-               make: impl FnOnce(&mut Creating<'_>) -> Result<LowerRef, Errno>) -> Result<(), Errno>
+unsafe fn make(dir: *mut c::inode, dentry: *mut c::dentry, is_dir: bool,
+               make: impl Fn(&mut Creating<'_>) -> Result<LowerRef, Errno>) -> Result<(), Errno>
 {
     unsafe {
-        let mut new = Creating::start(&fs_of(dir).lower, lower_dentry((*dentry).d_parent), name_of(dentry))?;
-        let lower = make(&mut new)?;
+        let fs = fs_of(dir);
+        let table = fs.ram.as_ref().map(|ram| ram.table.read());
+        let home = fs.place(table.as_deref(), dentry, is_dir)?;
+        let make_in = |home: Home<'_>| make(&mut Creating::start(home.mnt, home.dir, name_of(dentry))?);
+
+        let below = fs.below((*dentry).d_parent);
+        let lower = match make_in(home) {
+            // the disk is behind the RAM
+            Err(e) if ram::is_full(e) && home.dir != below.dir => make_in(below)?,
+            r => r?,
+        };
+        finish(dir, dentry, lower)
+    }
+}
+
+/// @dentry, in @dir, given its inode, over @lower, which was just made.
+///
+/// # Safety
+/// As make()'s.
+unsafe fn finish(dir: *mut c::inode, dentry: *mut c::dentry, lower: LowerRef) -> Result<(), Errno> {
+    unsafe {
         // It's there now, whatever happens: the caller is told of an error,
         // and a later lookup finds it
         let inode = PavoInode::get(sb_of(dir), lower.inode())?;
@@ -100,11 +121,90 @@ fn vfs_ptr(inode: &PavoInode) -> *mut c::inode {
 /// An op's: both ours, @dir and @dentry's inode locked.
 unsafe fn remove(dir: *mut c::inode, dentry: *mut c::dentry, is_dir: bool) -> Result<(), Errno> {
     unsafe {
-        let ret = lower::remove(&fs_of(dir).lower, lower_dentry((*dentry).d_parent), lower_dentry(dentry), is_dir);
+        let (fs, victim) = (fs_of(dir), lower_dentry(dentry));
+        if is_dir {
+            ram::remove_dir(fs, (*dentry).d_inode)?;
+        }
+        let home = fs.home_of((*dentry).d_parent, victim)?;
+        let ret = lower::remove(home.mnt, home.dir, victim, is_dir);
         // what's below @dentry goes when the VFS takes its inode
         refresh((*dentry).d_inode);
         refresh(dir);
         ret
+    }
+}
+
+/// The file or directory @old given the name of @new, below: rename(2), but for
+/// our own dentries.
+///
+/// # Safety
+/// rename()'s: ours, locked as the VFS does.
+unsafe fn move_name(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentry, flags: u32) -> Result<(), Errno> {
+    unsafe {
+        let (from, onto) = (lower_dentry(old), (*new).d_inode);
+        let (is_dir, onto_dir) = (ram::is_dir(old), ram::is_dir(new));
+        let Some(ram) = &fs.ram else {
+            return lower::rename(&fs.lower, lower_dentry((*old).d_parent), from,
+                                 lower_dentry((*new).d_parent), name_of(new), flags);
+        };
+
+        // What's below a directory changes class with it, so nothing may be
+        // made there meanwhile
+        let exchange = flags & c::RENAME_EXCHANGE != 0;
+        let (shared, alone);
+        let table: &Table = if is_dir || exchange && onto_dir {
+            alone = ram.table.write();
+            for (d, to) in [(old, new), (new, old)] {
+                let moves = d == old || exchange;
+                if moves && ram::is_dir(d) && !fs.in_ram(lower_dentry(d)) &&
+                    ram.declassifies(&alone, lower_dentry(d), PathBuf::new()?.path(to)?)?
+                {
+                    return Err(Errno::EXDEV);
+                }
+            }
+            &alone
+        } else {
+            shared = ram.table.read();
+            &shared
+        };
+
+        let at = fs.home_of((*old).d_parent, from)?;
+        if exchange {
+            // each has to be able to be where the other is
+            let to = fs.home_of((*new).d_parent, lower_dentry(new))?;
+            let stays = |d, dir| {
+                fs.in_ram(lower_dentry(d)) == fs.in_ram(dir) &&
+                    (!fs.in_ram(dir) || fs.ignored_as(table, d, if d == old { new } else { old }))
+            };
+            if !stays(old, to.dir) || !stays(new, at.dir) {
+                return Err(Errno::EXDEV);
+            }
+            return lower::rename(at.mnt, at.dir, from, to.dir, name_of(new), flags);
+        }
+
+        // one below stays there, whatever its new name; one in RAM can only if
+        // the name is ignored
+        let in_ram = fs.in_ram(from);
+        let to = if in_ram { fs.place(Some(table), new, is_dir)? } else { fs.below((*new).d_parent) };
+        if in_ram != fs.in_ram(to.dir) {
+            return Err(Errno::EXDEV);
+        }
+
+        // What it replaces may be in the other one: gone first, then, so a
+        // crash between the two leaves none. It's a file, or a directory that
+        // has to be empty in both
+        if onto_dir {
+            ram::remove_dir(fs, onto)?;
+        }
+        if !onto.is_null() {
+            let victim = lower_dentry(new);
+            if fs.in_ram(victim) != in_ram {
+                let home = fs.home_of((*new).d_parent, victim)?;
+                lower::remove(home.mnt, home.dir, victim, onto_dir)?;
+            }
+        }
+        // the VFS has looked: there was nothing, if there mustn't be
+        lower::rename(at.mnt, at.dir, from, to.dir, name_of(new), flags & !c::RENAME_NOREPLACE)
     }
 }
 
@@ -114,7 +214,12 @@ pub(super) struct DirOps;
 impl StackInodeOps for DirOps {
     fn lookup(dir: *mut c::inode, dentry: *mut c::dentry, _flags: u32) -> *mut c::dentry {
         unsafe {
-            let lower = match LowerRef::lookup(lower_dentry((*dentry).d_parent), name_of(dentry)) {
+            let in_ram = ram_dir(dir).map_or(Ok(None), |d| LowerRef::cached(d.dentry(), name_of(dentry)));
+            let lower = in_ram.and_then(|found| match found {
+                Some(lower) => Ok(lower),
+                None        => LowerRef::lookup(lower_dentry((*dentry).d_parent), name_of(dentry)),
+            });
+            let lower = match lower {
                 Ok(lower) => lower,
                 Err(e)    => return err_ptr_of(e),
             };
@@ -138,25 +243,38 @@ impl StackInodeOps for DirOps {
     }
 
     fn create(_idmap: RawIdmap, dir: *mut c::inode, dentry: *mut c::dentry, mode: umode_t) -> Result<(), Errno> {
-        unsafe { make(dir, dentry, |new| new.create(mode)) }
+        unsafe { make(dir, dentry, false, |new| new.create(mode)) }
     }
 
     fn mkdir(_idmap: RawIdmap, dir: *mut c::inode, dentry: *mut c::dentry, mode: umode_t) -> Result<(), Errno> {
-        unsafe { make(dir, dentry, |new| new.mkdir(mode)) }
+        unsafe { make(dir, dentry, true, |new| new.mkdir(mode)) }
     }
 
     fn mknod(_idmap: RawIdmap, dir: *mut c::inode, dentry: *mut c::dentry, mode: umode_t, dev: dev_t)
         -> Result<(), Errno>
     {
-        unsafe { make(dir, dentry, |new| new.mknod(mode, crate::os::kernel::dev_to_kernel(dev))) }
+        unsafe { make(dir, dentry, false, |new| new.mknod(mode, crate::os::kernel::dev_to_kernel(dev))) }
     }
 
     fn symlink(_idmap: RawIdmap, dir: *mut c::inode, dentry: *mut c::dentry, target: &CStr) -> Result<(), Errno> {
-        unsafe { make(dir, dentry, |new| new.symlink(target)) }
+        unsafe { make(dir, dentry, false, |new| new.symlink(target)) }
     }
 
     fn link(old: *mut c::dentry, dir: *mut c::inode, dentry: *mut c::dentry) -> Result<(), Errno> {
-        unsafe { make(dir, dentry, |new| new.link(lower_dentry(old))) }
+        unsafe {
+            let fs = fs_of(dir);
+            let table = fs.ram.as_ref().map(|ram| ram.table.read());
+            // a link is where its file is: one below may have an ignored
+            // name, but one in RAM no other, nor one below a name in a
+            // directory that's only in RAM
+            let old = lower_dentry(old);
+            let home = if fs.in_ram(old) { fs.place(table.as_deref(), dentry, false)? } else { fs.below((*dentry).d_parent) };
+            if fs.in_ram(old) != fs.in_ram(home.dir) {
+                return Err(Errno::EXDEV);
+            }
+            let lower = Creating::start(home.mnt, home.dir, name_of(dentry))?.link(old)?;
+            finish(dir, dentry, lower)
+        }
     }
 
     fn unlink(dir: *mut c::inode, dentry: *mut c::dentry) -> Result<(), Errno> {
@@ -173,9 +291,7 @@ impl StackInodeOps for DirOps {
               new: *mut c::dentry, flags: u32) -> Result<(), Errno>
     {
         unsafe {
-            let ret = lower::rename(&fs_of(old_dir).lower,
-                                    lower_dentry((*old).d_parent), lower_dentry(old),
-                                    lower_dentry((*new).d_parent), name_of(new), flags);
+            let ret = move_name(fs_of(old_dir), old, new, flags);
             refresh(old_dir);
             refresh(new_dir);
             refresh((*old).d_inode);
@@ -189,9 +305,11 @@ impl StackInodeOps for DirOps {
     fn tmpfile(_idmap: RawIdmap, dir: *mut c::inode, file: *mut c::file, mode: umode_t) -> Result<(), Errno> {
         unsafe {
             let fs = fs_of(dir);
-            let _write = fs.lower.want_write()?;
             let dentry = crate::os::file::File::from_raw(file).dentry();
-            let real = file::open_tmpfile(fs, file, lower_dentry((*dentry).d_parent), mode)?;
+            // it has no name to say, so it's durable where that can be
+            let home = fs.below((*dentry).d_parent);
+            let _write = home.mnt.want_write()?;
+            let real = file::open_tmpfile(home.mnt, file, home.dir, mode)?;
 
             let lower = LowerRef::get(real.dentry());
             let inode = PavoInode::get(sb_of(dir), lower.inode())?;

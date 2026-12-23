@@ -260,6 +260,9 @@ const ALLOWLIST_FUNCTION: &[&str] = &[
     "get_inode_acl", "get_cached_acl_rcu", "vfs_set_acl", "vfs_remove_acl",
     "vfs_fileattr_get", "vfs_fileattr_set",
     "sb_start_write_trylock", "sb_end_write", "get_write_access", "put_write_access",
+    // and the private tmpfs beside it
+    "get_fs_type", "fs_context_for_mount", "put_fs_context", "vfs_parse_fs_qstr", "fc_mount_longterm",
+    "try_lookup_noperm", "dentry_path_raw", "is_subdir", "kernel_read_file_from_path", "dentry_open", "iterate_dir",
     // the C shim: os/linux_kernel's shim.c
     "rust_.*", "bch2_.*",
 ];

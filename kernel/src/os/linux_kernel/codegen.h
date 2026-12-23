@@ -395,6 +395,12 @@ static inline bool rust_is_idmapped_mnt(const struct vfsmount *mnt)
 	return is_idmapped_mnt(mnt);
 }
 
+/* get_fs_type()'s reference, on a module that may be none */
+static inline void rust_put_fs_type(struct file_system_type *type)
+{
+	module_put(type->owner);
+}
+
 /*
  * fcntl(F_SETFL)'s changes to a file, @flags, made to the one below it, @real:
  * as overlayfs's ovl_change_flags(), which isn't exported.

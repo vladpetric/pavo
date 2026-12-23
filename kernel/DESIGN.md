@@ -125,13 +125,18 @@ below, and reached by the same code: an inode of ours is over one in the tmpfs
 or one below, and data, attributes, xattrs and mmap already work for both.
 tmpfs brings the page cache, swap, and a size limit.
 
-- **Which layer** is decided when a name is made, by the rule table. A wholly
-  ignored directory is made in the tmpfs, and so is all in it, with no further
-  matching. An ignored file in a tracked directory needs that directory in the
-  tmpfs too: made there, with its parents, the first time.
-- **Lookup** asks below, then the tmpfs if the directory has a counterpart
-  there. A name is never in both: making it in one has found it in neither.
-  So there are no whiteouts, and readdir is one listing after the other.
+- **Which layer** is decided when a name is made, by the table of ignored names
+  (`rules.rs`; `rules=FILE` until pavod hands it over). A wholly ignored
+  directory is made in the tmpfs, and so is all in it, with no further matching.
+- **An ignored name in a directory below** goes to that directory's own one in
+  the tmpfs: made at its first such name, flat under the tmpfs's root, and held
+  by our inode, which it keeps in memory. So renaming a directory below moves
+  nothing in RAM.
+- **Lookup** asks that one, then below. A name is never in both: making it in one
+  has found it in neither. So there are no whiteouts, and readdir is one listing
+  after the other, the second's positions with the top bit set.
+- **A directory's rename** that would leave files in RAM under a name that isn't
+  ignored, or a directory's from one layer to the other, is EXDEV: mv copies.
 - **Rename** within a layer is that layer's. From the lower layer to an ignored
   name, the file stays where it is: durable is always allowed. From the tmpfs
   to a tracked name, it is copied below first, as it must now survive.
@@ -167,8 +172,37 @@ same outputs built in each, a branch checked out again. Two ways, not exclusive:
   there are any. An inode of ours then has to be able to change what is below
   it, which step 2's rename out of RAM needs as well.
 
-First to know (`scripts/testvm/reflink.sh`): whether reflinking many small files
-beats writing them.
+The RAM layer takes part: an object can be in RAM or below, and several inodes
+of ours can be over one in RAM, which shares its memory. For that to reach
+across work trees, where most of the copies are, the store has to be one for all
+mounts on the machine, not one for each. So step 2 must not tie an inode of ours
+to one inode for life, nor the RAM layer to one mount's names.
+
+An object's name is the SHA-256 that git gives a blob, of `blob SIZE\0` and the
+contents: git 3's default. One hash then finds copies, checks an object, and
+ties a tracked file to what the index says it is. Its limits:
+
+- It covers a whole file, so it can't check one block that is read, nor follow a
+  file being written. Changing files and the log keep a crc32c per block; a file
+  gets its hash once it has settled, off the write's path. (fs-verity's hash
+  tree could check single blocks of an object, if that is wanted.)
+- In a SHA-1 repository the index's ids can't be used as names: PAVO hashes for
+  itself. Nor where a filter or a line-ending rule makes the file differ from
+  its blob.
+
+Measured (`scripts/testvm/reflink.sh`; the bench tree, 82,000 files, 3 rounds,
+mean seconds to copy, then to sync):
+
+| | copy | sync | MiB on disk |
+|---|---|---|---|
+| XFS, data | 4.2 | 6.6 | 1529 |
+| XFS, reflinks | 4.5 | 0.1 | 51 |
+| ZFS, data | 6.4 | 0.5 | 685 |
+| ZFS, reflinks | 4.2 | 0.1 | 66 |
+
+A reflinked file still costs its inode, some 50 us; one object under many of our
+inodes would not. On XFS, unsharing has a price: after 4 KiB written to each of
+20,000 files, the sync took 3.2 s for reflinks, 0.2 s for copies.
 
 A bug here takes the machine down, so the module runs only in the test VM,
 with KASAN, lockdep and hung-task detection in a debug kernel beside the

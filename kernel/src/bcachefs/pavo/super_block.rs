@@ -35,7 +35,11 @@ impl SuperOps for PavoFs {
     }
 
     fn statfs(&self, dentry: Dentry<'_, PavoInode>, buf: &mut c::kstatfs) -> Result<(), Errno> {
-        let path = self.lower.path(unsafe { lower_dentry(dentry.as_ptr()) });
+        let path = {
+            let below = unsafe { lower_dentry(dentry.as_ptr()) };
+            // one size for all of it, the disk's
+            self.lower.path(if unsafe { self.in_ram(below) } { self.lower.root() } else { below })
+        };
         ret_to_result_void(unsafe { c::vfs_statfs(&path, core::ptr::from_mut(buf).cast()) })?;
         buf.f_type = MAGIC as _;
         Ok(())
@@ -45,6 +49,9 @@ impl SuperOps for PavoFs {
         if let Some(dir) = &self.lowerdir {
             m.write(b",lowerdir=");
             m.write_escaped(dir.to_bytes(), b", \t\n\\");
+        }
+        if self.ram.is_some() {
+            m.write(b",rules");
         }
         Ok(())
     }

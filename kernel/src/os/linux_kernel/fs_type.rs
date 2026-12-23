@@ -77,6 +77,10 @@ pub trait FsType: Sized + 'static {
     /// create_super().
     fn get_tree(fc: &mut FsContext<Self>) -> Result<Root<Self>, Self::Error>;
 
+    /// Before a superblock of its goes: nothing uses it any more, and it
+    /// still works. What pins its inodes lets go here.
+    fn unmounting(_sb: &SuperBlock<<Self::Data as SuperData>::Target>) {}
+
     fn reconfigure(fc: &mut FsContext<Self>,
                    sb: ReconfSuper<'_, <Self::Data as SuperData>::Target>) -> Result<(), Self::Error>;
 }
@@ -189,6 +193,10 @@ unsafe extern "C" fn kill_sb<T: FsType>(sb: *mut c::super_block) {
     // SAFETY: the superblock going away, s_umount held for writing; its
     // s_fs_info from create_super(), until here
     unsafe {
+        // one with no root was never mounted
+        if !(*sb).s_root.is_null() && !(*sb).s_fs_info.is_null() {
+            T::unmounting(SuperBlock::from_raw(sb));
+        }
         c::kill_anon_super(sb);
 
         if let Some(data) = NonNull::new((*sb).s_fs_info.cast()) {

@@ -23,8 +23,10 @@ use core::ptr::{null_mut, NonNull};
 
 use crate::c;
 use crate::os::caller::RawIdmap;
+use crate::os::posix_acl::PosixAcl;
 use crate::posix::mode::umode_t;
 use crate::util::errno::{Errno, errptr_to_result, ret_to_result_void};
+use crate::util::os_str::{OsStr, OsStrExt};
 
 /// The idmap everything below is reached with: none. LowerMnt::clone()
 /// refuses an idmapped mount.
@@ -89,6 +91,23 @@ impl Drop for LowerRef {
     }
 }
 
+impl LowerRef {
+    /// @name in @dir, of a filesystem whose names are all in the dentry
+    /// cache, as tmpfs's are: None if there's none. It neither blocks nor
+    /// allocates.
+    ///
+    /// # Safety
+    /// @dir is a directory's dentry, held, and nothing changes the names in it
+    /// meanwhile.
+    pub unsafe fn cached(dir: *mut c::dentry, name: &c::qstr) -> Result<Option<Self>, Errno> {
+        let mut name = own_qstr(name);
+        let d = unsafe { c::try_lookup_noperm(&mut name, dir) };
+        let Some(d) = NonNull::new(d) else { return Ok(None) };
+        let d = LowerRef(errptr_to_result(d)?);
+        Ok((!d.inode().is_null()).then_some(d))
+    }
+}
+
 /// @name, for a lookup that writes its hash there: in the directory below, not
 /// ours.
 fn own_qstr(name: &c::qstr) -> c::qstr {
@@ -139,11 +158,44 @@ impl LowerMnt {
         let atime = c::mount_flags_MNT_NOATIME | c::mount_flags_MNT_NODIRATIME | c::mount_flags_MNT_RELATIME;
         unsafe { (*mnt.as_ptr()).mnt_flags &= !(atime as i32) };
 
+        Self::owning(mnt)
+    }
+
+    /// A tmpfs of its own, mounted nowhere, empty, and the caller's
+    /// credentials. @size is its limit, as its size= option has it.
+    pub fn tmpfs(size: &CStr) -> Result<Self, Errno> {
+        let ty = NonNull::new(unsafe { c::get_fs_type(c"tmpfs".as_ptr().cast()) }).ok_or(Errno::ENODEV)?;
+        // which takes a reference of its own
+        let fc = or_err(unsafe { c::fs_context_for_mount(ty.as_ptr(), 0) });
+        unsafe { c::rust_put_fs_type(ty.as_ptr()) };
+        let fc = fc?.as_ptr();
+
+        let set = |key: &CStr, value: &CStr| {
+            let value = crate::os::dentry::qstr(OsStr::from_bytes(value.to_bytes()));
+            ret_to_result_void(unsafe { c::vfs_parse_fs_qstr(fc, key.as_ptr().cast(), &value) })
+        };
+        let mnt = set(c"source", c"pavofs")
+            .and_then(|()| set(c"size", size))
+            .and_then(|()| or_err(unsafe { c::fc_mount_longterm(fc) }));
+        unsafe { c::put_fs_context(fc) };
+        Self::owning(mnt?)
+    }
+
+    /// @mnt, which is given to it, and the caller's credentials.
+    fn owning(mnt: NonNull<c::vfsmount>) -> Result<Self, Errno> {
         let Some(cred) = NonNull::new(unsafe { c::prepare_creds() }) else {
             unsafe { c::kern_unmount(mnt.as_ptr()) };
             return Err(Errno::ENOMEM);
         };
         Ok(LowerMnt { mnt, cred })
+    }
+
+    /// Whether @dentry is on this one's filesystem.
+    ///
+    /// # Safety
+    /// @dentry is held.
+    pub unsafe fn has(&self, dentry: *mut c::dentry) -> bool {
+        unsafe { (*dentry).d_sb.cast() == self.sb() }
     }
 
     pub fn sb(&self) -> *mut c::super_block {
@@ -200,6 +252,29 @@ impl Drop for LowerMnt {
             c::put_cred(self.cred());
         }
     }
+}
+
+/// A file opened below by the module, for itself.
+pub struct LowerFile(NonNull<c::file>);
+
+impl LowerFile {
+    pub fn as_ptr(&self) -> *mut c::file {
+        self.0.as_ptr()
+    }
+}
+
+impl Drop for LowerFile {
+    fn drop(&mut self) {
+        unsafe { c::fput(self.as_ptr()) }
+    }
+}
+
+/// @dentry, on @mnt, opened with the mounter's credentials.
+///
+/// # Safety
+/// @dentry is held.
+pub unsafe fn open(mnt: &LowerMnt, dentry: *mut c::dentry, flags: u32) -> Result<LowerFile, Errno> {
+    or_err(unsafe { c::dentry_open(&mnt.path(dentry), flags as i32, mnt.cred()) }).map(LowerFile)
 }
 
 pub struct WantWrite<'a>(&'a LowerMnt);
@@ -364,19 +439,26 @@ const FLAGS: u32 = c::S_SYNC | c::S_NOATIME | c::S_APPEND | c::S_IMMUTABLE | c::
 /// getattr asks for.
 ///
 /// # Safety
-/// Both are inodes, held; @from is the one below @to.
-pub unsafe fn copy_attrs(to: *mut c::inode, from: *mut c::inode) {
+/// Both are inodes, held; @from is the one below @to. @with is NULL, or a
+/// directory's other half, held: its subdirectories and its times count too.
+pub unsafe fn copy_attrs(to: *mut c::inode, from: *mut c::inode, with: *mut c::inode) {
     unsafe {
         c::rust_spin_lock(&raw mut (*to).i_lock);
         (*to).i_mode = (*from).i_mode;
         (*to).i_uid  = (*from).i_uid;
         (*to).i_gid  = (*from).i_gid;
         c::inode_set_atime_to_ts(to, c::inode_get_atime(from));
-        c::inode_set_mtime_to_ts(to, c::inode_get_mtime(from));
-        c::inode_set_ctime_to_ts(to, c::inode_get_ctime(from));
+        let (mut mtime, mut ctime) = (c::inode_get_mtime(from), c::inode_get_ctime(from));
+        let mut nlink = (*from).__bindgen_anon_1.i_nlink;
+        if !with.is_null() {
+            mtime = later(mtime, c::inode_get_mtime(with));
+            ctime = later(ctime, c::inode_get_ctime(with));
+            nlink = both_nlink(nlink, (*with).__bindgen_anon_1.i_nlink);
+        }
+        c::inode_set_mtime_to_ts(to, mtime);
+        c::inode_set_ctime_to_ts(to, ctime);
         c::i_size_write(to, c::i_size_read(from));
         (*to).i_blocks = (*from).i_blocks;
-        let nlink = (*from).__bindgen_anon_1.i_nlink;
         if (*to).__bindgen_anon_1.i_nlink != nlink {
             c::set_nlink(to, nlink);
         }
@@ -385,6 +467,48 @@ pub unsafe fn copy_attrs(to: *mut c::inode, from: *mut c::inode) {
         }
         c::rust_spin_unlock(&raw mut (*to).i_lock);
     }
+}
+
+/// The later of two times.
+pub fn later(a: c::timespec64, b: c::timespec64) -> c::timespec64 {
+    if (b.tv_sec, b.tv_nsec) > (a.tv_sec, a.tv_nsec) { b } else { a }
+}
+
+/// The links of a directory with two halves, of @a and @b: each has two that
+/// aren't its subdirectories'. One that doesn't count them (1) still doesn't,
+/// nor does one that's gone (0) come back.
+pub fn both_nlink(a: u32, b: u32) -> u32 {
+    if a < 2 { a } else { a + b.saturating_sub(2) }
+}
+
+/// @attr's changes, made to @dentry, on @mnt, which isn't locked.
+///
+/// # Safety
+/// @dentry is held.
+pub unsafe fn change(mnt: &LowerMnt, dentry: *mut c::dentry, attr: &mut c::iattr) -> Result<(), Errno> {
+    let _write = mnt.want_write()?;
+    unsafe {
+        let inode = (*dentry).d_inode;
+        c::inode_lock(inode);
+        let ret = c::notify_change(no_idmap(), dentry, core::ptr::from_mut(attr).cast(), null_mut());
+        c::inode_unlock(inode);
+        ret_to_result_void(ret)
+    }
+}
+
+/// The default ACL of the directory @dentry, on @mnt, made @acl, or none.
+///
+/// # Safety
+/// @dentry is held.
+pub unsafe fn set_default_acl(mnt: &LowerMnt, dentry: *mut c::dentry, acl: Option<&PosixAcl>) -> Result<(), Errno> {
+    let name = c"system.posix_acl_default".as_ptr().cast();
+    let _write = mnt.want_write()?;
+    ret_to_result_void(unsafe {
+        match acl {
+            Some(acl) => c::vfs_set_acl(no_idmap(), dentry, name, acl.as_raw().cast()),
+            None      => c::vfs_remove_acl(no_idmap(), dentry, name),
+        }
+    })
 }
 
 /// @inode's atime updated: what touch_atime() does once it has decided to,

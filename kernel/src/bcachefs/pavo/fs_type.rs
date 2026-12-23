@@ -3,6 +3,10 @@
 //! The filesystem type: `mount -t pavofs DIR MOUNTPOINT`, DIR the directory
 //! below; or `mount -t pavofs -o lowerdir=DIR NAME MOUNTPOINT`, to be called
 //! NAME in /proc/mounts.
+//!
+//! With -o rules=FILE, what the table in FILE says is ignored is kept in RAM
+//! (ram.rs), at most size=SIZE of it, or half of the machine's. A remount with
+//! rules=FILE reads the table again; what's there stays where it is.
 
 use core::ffi::CStr;
 use core::ptr::NonNull;
@@ -15,11 +19,12 @@ use crate::c;
 use crate::os::fs_context::{FsContext, FsParam, ParamValue, SameSuper, Shared};
 use crate::os::fs_type::{FsType, FsTypeTable, SuperData};
 use crate::os::lower::{LowerMnt, LowerPath};
-use crate::os::super_block::{MountedOn, ReconfSuper, Root};
+use crate::os::super_block::{MountedOn, ReconfSuper, Root, SuperBlock};
 use crate::util::alloc::KBox;
 use crate::util::errno::Errno;
 
 use super::inode::PavoInode;
+use super::ram::{Ram, Table};
 use super::PavoFs;
 
 /// "PAVO", what statfs(2) says it is.
@@ -30,6 +35,10 @@ pub(super) struct Pavo;
 /// A mount's parameters.
 pub(super) struct Params {
     lowerdir: Option<CString>,
+    /// The file with the table of ignored names
+    rules:    Option<CString>,
+    /// The most that ignored files may take, as tmpfs's size= has it
+    size:     Option<CString>,
 }
 
 /// A directory mounted twice is one filesystem, as a disk is: two would each
@@ -75,20 +84,23 @@ impl FsType for Pavo {
     }
 
     fn new_context() -> impl Init<Params, Errno> {
-        init!(Params { lowerdir: None }? Errno)
+        init!(Params { lowerdir: None, rules: None, size: None }? Errno)
     }
 
     /// What isn't ours is the VFS's: it takes "source", and refuses the rest.
     fn parse_param(fc: &mut FsContext<Self>, param: &mut FsParam) -> Result<i32, Errno> {
         let (key, val) = param.key_value();
-        if key != c"lowerdir" {
-            return Ok(-(c::ENOPARAM as i32));
-        }
-        let ParamValue::Str(dir) = val else {
-            return Err(fc.invalf(format_args!("lowerdir: no directory given")));
+        let into: fn(&mut Params) -> &mut Option<CString> = match key.to_bytes() {
+            b"lowerdir" => |p| &mut p.lowerdir,
+            b"rules"    => |p| &mut p.rules,
+            b"size"     => |p| &mut p.size,
+            _           => return Ok(-(c::ENOPARAM as i32)),
         };
-        let dir = core::str::from_utf8(dir).map_err(|_| Errno::EINVAL)?;
-        fc.ctx().lowerdir = Some(CString::try_from_fmt(format_args!("{dir}"))?);
+        let ParamValue::Str(val) = val else {
+            return Err(fc.invalf(format_args!("an option without its value")));
+        };
+        let val = core::str::from_utf8(val).map_err(|_| Errno::EINVAL)?;
+        *into(fc.ctx()) = Some(CString::try_from_fmt(format_args!("{val}"))?);
         Ok(0)
     }
 
@@ -101,7 +113,11 @@ impl FsType for Pavo {
         if lower.rdonly() {
             fc.set_sb_flags(c::SB_RDONLY as u32);
         }
-        let fs = KBox::new(PavoFs { lower, lowerdir, vfs_sb: MountedOn::new() }, GFP_KERNEL)?;
+        let table = fc.ctx().rules.take().map(|f| Table::read(&f)).transpose()?;
+        let given = table.is_some();
+        let size = fc.ctx().size.take();
+        let ram = table.map(|t| Ram::new(size.as_deref().unwrap_or(c"50%"), t)).transpose()?;
+        let fs = KBox::new(PavoFs { lower, ram, lowerdir, vfs_sb: MountedOn::new() }, GFP_KERNEL)?;
 
         // SAFETY: the LowerMnt's kern_unmount() waits for one, before the
         // mount and then the box are freed
@@ -110,6 +126,10 @@ impl FsType for Pavo {
             Shared::Found(sb) => {
                 if fc.rdonly() != sb.sb().rdonly() {
                     fc.errorfc(format_args!("already mounted, but not the same as to read-only"));
+                    return Err(Errno::EBUSY);
+                }
+                if given {
+                    fc.errorfc(format_args!("already mounted: a remount changes its rules"));
                     return Err(Errno::EBUSY);
                 }
                 return Ok(sb.into_root());
@@ -133,7 +153,20 @@ impl FsType for Pavo {
         Ok(root)
     }
 
+    fn unmounting(sb: &SuperBlock<PavoFs>) {
+        if let Some(ram) = &sb.data().ram {
+            ram.release()
+        }
+    }
+
     fn reconfigure(fc: &mut FsContext<Self>, sb: ReconfSuper<'_, PavoFs>) -> Result<(), Errno> {
+        if let Some(file) = fc.ctx().rules.take() {
+            let Some(ram) = &sb.sb().data().ram else {
+                return Err(fc.invalf(format_args!("mounted without rules, so it has no place in RAM")));
+            };
+            let table = Table::read(&file)?;
+            *ram.table.write() = table;
+        }
         if !fc.rdonly() && sb.sb().data().lower.rdonly() {
             return Err(Errno::EROFS);
         }

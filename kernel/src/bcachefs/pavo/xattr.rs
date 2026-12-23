@@ -29,7 +29,7 @@ unsafe extern "C" fn set(_handler: *const c::xattr_handler, _idmap: RawIdmap, de
                          flags: i32) -> i32
 {
     unsafe {
-        let lower = &fs_of(inode).lower;
+        let lower = fs_of(inode).mnt_of(lower_dentry(dentry));
         let _write = match lower.want_write() {
             Ok(w)  => w,
             Err(e) => return e.to_errno(),
