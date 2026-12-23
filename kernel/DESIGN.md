@@ -145,6 +145,31 @@ tmpfs brings the page cache, swap, and a size limit.
 Open: an ignored file growing past the tmpfs's limit has to move below while it
 is open. That is step 4's eviction; until then the write fails with ENOSPC.
 
+## What is compared
+
+PAVO, from here on, is this module: ignored files in RAM, with NVMe behind it.
+The baselines are work trees on ext4, XFS and ZFS. What makes PAVO worth having
+is that ignored files need no storage in most cases; so a full RAM layer has to
+overflow to the disk, not fail, before its numbers count as PAVO's. That part of
+step 4 moves to step 2.
+
+## Sharing files by content (to be tried)
+
+Many copies of a file, one stored: clones and work trees of one repository, the
+same outputs built in each, a branch checked out again. Two ways, not exclusive:
+
+- **Reflinks**, where the filesystem below has them (XFS, ZFS, btrfs; not ext4).
+  They share disk blocks, but not page cache, which is per inode; and each file
+  still costs an inode and a transaction.
+- **One object below, many inodes of ours over it.** Clean files with the same
+  contents are opened on the same object, so they share its page cache too, on
+  any filesystem. The first write gives the file its own copy, by reflink where
+  there are any. An inode of ours then has to be able to change what is below
+  it, which step 2's rename out of RAM needs as well.
+
+First to know (`scripts/testvm/reflink.sh`): whether reflinking many small files
+beats writing them.
+
 A bug here takes the machine down, so the module runs only in the test VM,
 with KASAN, lockdep and hung-task detection in a debug kernel beside the
 normal one. FUSE PAVO stays: it is the reference the module is compared with,
