@@ -1,0 +1,409 @@
+// SPDX-License-Identifier: GPL-2.0
+
+//! Another filesystem, called from ours: what a stacking filesystem does to
+//! the one below it. PAVO's; the rest of os/ is for a filesystem that has its
+//! own storage.
+//!
+//! LowerMnt is a private mount of the directory below, and the credentials of
+//! whoever mounted us. Through it:
+//! - want_write(): write access to the mount, which everything that changes
+//!   something below is under - so a frozen or read-only filesystem below is
+//!   waited for, or EROFS.
+//! - as_mounter(): a scope that runs with the mounter's credentials.
+//!
+//! Creating, and removing() and rename(), are the VFS's own lookups and locks
+//! of a last component: the directory below locked, inside ours.
+//!
+//! A LowerRef is a reference on a dentry below.
+
+use core::ffi::CStr;
+use core::marker::PhantomData;
+use core::mem::{ManuallyDrop, MaybeUninit};
+use core::ptr::{null_mut, NonNull};
+
+use crate::c;
+use crate::os::caller::RawIdmap;
+use crate::posix::mode::umode_t;
+use crate::util::errno::{Errno, errptr_to_result, ret_to_result_void};
+
+/// The idmap everything below is reached with: none. LowerMnt::clone()
+/// refuses an idmapped mount.
+pub fn no_idmap() -> RawIdmap {
+    &raw mut c::nop_mnt_idmap
+}
+
+/// A pointer the VFS returned: it, or its ERR_PTR()'s error.
+fn or_err<T>(p: *mut T) -> Result<NonNull<T>, Errno> {
+    errptr_to_result(NonNull::new(p).expect("a pointer, or an error"))
+}
+
+// ── Dentries ─────────────────────────────────────────────────────────────
+
+/// A reference on a dentry of the filesystem below.
+pub struct LowerRef(NonNull<c::dentry>);
+
+unsafe impl Send for LowerRef {}
+unsafe impl Sync for LowerRef {}
+
+impl LowerRef {
+    /// # Safety
+    /// @d is a dentry the caller holds.
+    pub unsafe fn get(d: *mut c::dentry) -> Self {
+        unsafe { c::rust_dget(d) };
+        LowerRef(NonNull::new(d).expect("a dentry"))
+    }
+
+    /// # Safety
+    /// @d is a dentry, a reference on which the caller gives up.
+    pub unsafe fn adopt(d: NonNull<c::dentry>) -> Self {
+        LowerRef(d)
+    }
+
+    pub fn as_ptr(&self) -> *mut c::dentry {
+        self.0.as_ptr()
+    }
+
+    pub fn into_raw(self) -> *mut c::dentry {
+        ManuallyDrop::new(self).0.as_ptr()
+    }
+
+    /// Its inode, NULL if it's negative. Read once: a negative one can turn
+    /// positive while its directory isn't locked.
+    pub fn inode(&self) -> *mut c::inode {
+        unsafe { core::ptr::read_volatile(&raw const (*self.as_ptr()).d_inode) }
+    }
+
+    /// @name below @dir: negative if there's none. Neither locked.
+    ///
+    /// # Safety
+    /// @dir is a directory's dentry, held.
+    pub unsafe fn lookup(dir: *mut c::dentry, name: &c::qstr) -> Result<Self, Errno> {
+        let mut name = own_qstr(name);
+        or_err(unsafe { c::lookup_one_unlocked(no_idmap(), &mut name, dir) }).map(LowerRef)
+    }
+}
+
+impl Drop for LowerRef {
+    fn drop(&mut self) {
+        unsafe { c::dput(self.as_ptr()) }
+    }
+}
+
+/// @name, for a lookup that writes its hash there: in the directory below, not
+/// ours.
+fn own_qstr(name: &c::qstr) -> c::qstr {
+    crate::os::dentry::qstr(unsafe { crate::os::dentry::qstr_name(name) })
+}
+
+// ── The mount ────────────────────────────────────────────────────────────
+
+/// A path looked up: path_put() when it drops.
+pub struct LowerPath(c::path);
+
+impl LowerPath {
+    /// The directory @name.
+    pub fn directory(name: &CStr) -> Result<Self, Errno> {
+        let mut p = MaybeUninit::uninit();
+        let flags = c::LOOKUP_FOLLOW | c::LOOKUP_DIRECTORY;
+        ret_to_result_void(unsafe { c::kern_path(name.as_ptr().cast(), flags, p.as_mut_ptr()) })?;
+        // SAFETY: kern_path() filled it in
+        Ok(LowerPath(unsafe { p.assume_init() }))
+    }
+}
+
+impl Drop for LowerPath {
+    fn drop(&mut self) {
+        unsafe { c::path_put(&self.0) }
+    }
+}
+
+/// See the file comment.
+pub struct LowerMnt {
+    mnt:  NonNull<c::vfsmount>,
+    cred: NonNull<c::cred>,
+}
+
+unsafe impl Send for LowerMnt {}
+unsafe impl Sync for LowerMnt {}
+
+impl LowerMnt {
+    /// A private mount of @path, which nothing mounted or unmounted later
+    /// changes, and the caller's credentials. EINVAL if @path's is idmapped.
+    pub fn clone(path: &LowerPath) -> Result<Self, Errno> {
+        if unsafe { c::rust_is_idmapped_mnt(path.0.mnt) } {
+            return Err(Errno::EINVAL);
+        }
+
+        let mnt = or_err(unsafe { c::clone_private_mount(&path.0) })?;
+        // Whether a read touches the atime is our mount's to say
+        let atime = c::mount_flags_MNT_NOATIME | c::mount_flags_MNT_NODIRATIME | c::mount_flags_MNT_RELATIME;
+        unsafe { (*mnt.as_ptr()).mnt_flags &= !(atime as i32) };
+
+        let Some(cred) = NonNull::new(unsafe { c::prepare_creds() }) else {
+            unsafe { c::kern_unmount(mnt.as_ptr()) };
+            return Err(Errno::ENOMEM);
+        };
+        Ok(LowerMnt { mnt, cred })
+    }
+
+    pub fn sb(&self) -> *mut c::super_block {
+        unsafe { (*self.mnt.as_ptr()).mnt_sb }
+    }
+
+    /// The directory it's a mount of: held while this is.
+    pub fn root(&self) -> *mut c::dentry {
+        unsafe { (*self.mnt.as_ptr()).mnt_root }
+    }
+
+    pub fn cred(&self) -> *const c::cred {
+        self.cred.as_ptr()
+    }
+
+    pub fn rdonly(&self) -> bool {
+        unsafe {
+            (*self.mnt.as_ptr()).mnt_flags & c::mount_flags_MNT_READONLY as i32 != 0 ||
+                (*self.sb()).s_flags & c::SB_RDONLY as crate::util::ffi::c_ulong != 0
+        }
+    }
+
+    /// @dentry's path, borrowed: neither its mount nor its dentry is held by
+    /// it.
+    pub fn path(&self, dentry: *mut c::dentry) -> c::path {
+        c::path { mnt: self.mnt.as_ptr(), dentry }
+    }
+
+    pub fn want_write(&self) -> Result<WantWrite<'_>, Errno> {
+        ret_to_result_void(unsafe { c::mnt_want_write(self.mnt.as_ptr()) })?;
+        Ok(WantWrite(self))
+    }
+
+    pub fn as_mounter(&self) -> AsMounter<'_> {
+        AsMounter(unsafe { c::rust_override_creds(self.cred()) }, PhantomData)
+    }
+
+    /// sync_filesystem() of the whole filesystem it's on.
+    pub fn sync(&self) -> Result<(), Errno> {
+        let sb = self.sb();
+        ret_to_result_void(unsafe {
+            c::down_read(&raw mut (*sb).s_umount);
+            let ret = c::sync_filesystem(sb);
+            c::up_read(&raw mut (*sb).s_umount);
+            ret
+        })
+    }
+}
+
+impl Drop for LowerMnt {
+    fn drop(&mut self) {
+        unsafe {
+            c::kern_unmount(self.mnt.as_ptr());
+            c::put_cred(self.cred());
+        }
+    }
+}
+
+pub struct WantWrite<'a>(&'a LowerMnt);
+
+impl Drop for WantWrite<'_> {
+    fn drop(&mut self) {
+        unsafe { c::mnt_drop_write(self.0.mnt.as_ptr()) }
+    }
+}
+
+/// The current task, with the mounter's credentials till it's dropped. Not
+/// Send: they're the task's.
+pub struct AsMounter<'a>(*const c::cred, PhantomData<&'a LowerMnt>);
+
+impl Drop for AsMounter<'_> {
+    fn drop(&mut self) {
+        unsafe { c::rust_revert_creds(self.0) }
+    }
+}
+
+// ── Names ────────────────────────────────────────────────────────────────
+
+/// A name about to be made in a directory below, which is locked: negative,
+/// till one of the calls here makes it. EEXIST if it's there.
+pub struct Creating<'a> {
+    /// None once vfs_mkdir() failed, which unlocks and puts it
+    dentry: Option<NonNull<c::dentry>>,
+    _write: WantWrite<'a>,
+}
+
+impl<'a> Creating<'a> {
+    /// # Safety
+    /// @dir is a directory of @mnt's, held.
+    pub unsafe fn start(mnt: &'a LowerMnt, dir: *mut c::dentry, name: &c::qstr) -> Result<Self, Errno> {
+        let write = mnt.want_write()?;
+        let mut name = own_qstr(name);
+        let dentry = or_err(unsafe { c::start_creating(no_idmap(), dir, &mut name) })?;
+        let new = Creating { dentry: Some(dentry), _write: write };
+        // start_creating() finds what's there, too
+        if !unsafe { (*dentry.as_ptr()).d_inode }.is_null() {
+            return Err(Errno::EEXIST);
+        }
+        Ok(new)
+    }
+
+    fn dentry(&self) -> *mut c::dentry {
+        self.dentry.expect("a name being created").as_ptr()
+    }
+
+    /// The directory's inode: its dentry stays the parent while it's locked.
+    fn dir(&self) -> *mut c::inode {
+        unsafe { (*(*self.dentry()).d_parent).d_inode }
+    }
+
+    /// The dentry made, if it now has an inode - ESTALE if not: a filesystem
+    /// may drop what it was given for one to be looked up.
+    fn made(&self) -> Result<LowerRef, Errno> {
+        let d = unsafe { LowerRef::get(self.dentry()) };
+        if d.inode().is_null() { Err(Errno::ESTALE) } else { Ok(d) }
+    }
+
+    pub fn create(&mut self, mode: umode_t) -> Result<LowerRef, Errno> {
+        ret_to_result_void(unsafe { c::vfs_create(no_idmap(), self.dentry(), mode.0, null_mut()) })?;
+        self.made()
+    }
+
+    pub fn mkdir(&mut self, mode: umode_t) -> Result<LowerRef, Errno> {
+        let r = or_err(unsafe { c::vfs_mkdir(no_idmap(), self.dir(), self.dentry(), mode.0, null_mut()) });
+        // another dentry, maybe; none, if it failed
+        self.dentry = r.ok();
+        r?;
+        self.made()
+    }
+
+    pub fn mknod(&mut self, mode: umode_t, dev: c::dev_t) -> Result<LowerRef, Errno> {
+        ret_to_result_void(unsafe {
+            c::vfs_mknod(no_idmap(), self.dir(), self.dentry(), mode.0, dev, null_mut())
+        })?;
+        self.made()
+    }
+
+    pub fn symlink(&mut self, target: &CStr) -> Result<LowerRef, Errno> {
+        ret_to_result_void(unsafe {
+            c::vfs_symlink(no_idmap(), self.dir(), self.dentry(), target.as_ptr().cast(), null_mut())
+        })?;
+        self.made()
+    }
+
+    /// # Safety
+    /// @old is a dentry of the same filesystem, held.
+    pub unsafe fn link(&mut self, old: *mut c::dentry) -> Result<LowerRef, Errno> {
+        ret_to_result_void(unsafe {
+            c::vfs_link(old, no_idmap(), self.dir(), self.dentry(), null_mut())
+        })?;
+        self.made()
+    }
+}
+
+impl Drop for Creating<'_> {
+    fn drop(&mut self) {
+        // before _write's: the lock nests in the write access
+        if let Some(d) = self.dentry {
+            unsafe { c::end_creating(d.as_ptr()) }
+        }
+    }
+}
+
+/// @victim removed from @dir: vfs_rmdir() if it's a directory, else
+/// vfs_unlink(). EINVAL if it isn't there any more.
+///
+/// # Safety
+/// Both are dentries of @mnt's, held.
+pub unsafe fn remove(mnt: &LowerMnt, dir: *mut c::dentry, victim: *mut c::dentry, is_dir: bool)
+    -> Result<(), Errno>
+{
+    let _write = mnt.want_write()?;
+    unsafe {
+        let d = or_err(c::start_removing_dentry(dir, victim))?.as_ptr();
+        let inode = (*(*d).d_parent).d_inode;
+        let ret = if is_dir {
+            c::vfs_rmdir(no_idmap(), inode, d, null_mut())
+        } else {
+            c::vfs_unlink(no_idmap(), inode, d, null_mut())
+        };
+        c::end_removing(d);
+        ret_to_result_void(ret)
+    }
+}
+
+/// @old, in @old_dir, renamed to @name in @new_dir, as @flags - RENAME_* -
+/// say.
+///
+/// # Safety
+/// The dentries are @mnt's, held.
+pub unsafe fn rename(mnt: &LowerMnt, old_dir: *mut c::dentry, old: *mut c::dentry,
+                     new_dir: *mut c::dentry, name: &c::qstr, flags: u32) -> Result<(), Errno>
+{
+    let _write = mnt.want_write()?;
+    let mut name = own_qstr(name);
+    let mut rd: c::renamedata = unsafe { core::mem::zeroed() };
+    rd.mnt_idmap  = no_idmap();
+    rd.old_parent = old_dir;
+    rd.new_parent = new_dir;
+    rd.flags      = flags;
+    unsafe {
+        ret_to_result_void(c::start_renaming_dentry(&mut rd, 0, old, &mut name))?;
+        let ret = c::vfs_rename(&mut rd);
+        c::end_renaming(&mut rd);
+        ret_to_result_void(ret)
+    }
+}
+
+// ── Attributes ───────────────────────────────────────────────────────────
+
+/// What of i_flags an inode of ours has from the one below it.
+const FLAGS: u32 = c::S_SYNC | c::S_NOATIME | c::S_APPEND | c::S_IMMUTABLE | c::S_DIRSYNC;
+
+/// @from's attributes, on @to: all that stat and the VFS's permission checks
+/// read. Everything that changes the inode below goes through ours, which
+/// calls this after: so ours is as good as the one below, but for what
+/// changes by itself - blocks allocated late, a mapping's mtime - which
+/// getattr asks for.
+///
+/// # Safety
+/// Both are inodes, held; @from is the one below @to.
+pub unsafe fn copy_attrs(to: *mut c::inode, from: *mut c::inode) {
+    unsafe {
+        c::rust_spin_lock(&raw mut (*to).i_lock);
+        (*to).i_mode = (*from).i_mode;
+        (*to).i_uid  = (*from).i_uid;
+        (*to).i_gid  = (*from).i_gid;
+        c::inode_set_atime_to_ts(to, c::inode_get_atime(from));
+        c::inode_set_mtime_to_ts(to, c::inode_get_mtime(from));
+        c::inode_set_ctime_to_ts(to, c::inode_get_ctime(from));
+        c::i_size_write(to, c::i_size_read(from));
+        (*to).i_blocks = (*from).i_blocks;
+        let nlink = (*from).__bindgen_anon_1.i_nlink;
+        if (*to).__bindgen_anon_1.i_nlink != nlink {
+            c::set_nlink(to, nlink);
+        }
+        if ((*to).i_flags ^ (*from).i_flags) & FLAGS != 0 {
+            c::inode_set_flags(to, (*from).i_flags & FLAGS, FLAGS);
+        }
+        c::rust_spin_unlock(&raw mut (*to).i_lock);
+    }
+}
+
+/// @inode's atime updated: what touch_atime() does once it has decided to,
+/// which it did for the inode above.
+///
+/// # Safety
+/// @inode is held.
+pub unsafe fn update_atime(inode: *mut c::inode) {
+    unsafe {
+        let sb = (*inode).i_sb;
+        if (*sb).s_flags & c::SB_RDONLY as crate::util::ffi::c_ulong != 0 || !c::sb_start_write_trylock(sb) {
+            return;
+        }
+        let atime = c::fs_update_time_FS_UPD_ATIME;
+        // best effort, as the VFS's
+        match (*(*inode).i_op).update_time {
+            Some(f) => f(inode, atime, 0),
+            None    => c::generic_update_time(inode, atime, 0),
+        };
+        c::sb_end_write(sb);
+    }
+}

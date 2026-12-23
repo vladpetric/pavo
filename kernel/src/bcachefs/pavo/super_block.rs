@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: GPL-2.0
+
+//! The superblock's operations.
+
+use cstruct_macros::vtable;
+
+use crate::c;
+use crate::os::dentry::Dentry;
+use crate::os::super_block::{SuperBlock, SuperOps, SuperVTable};
+use crate::types::CStatic;
+use crate::util::errno::{Errno, ret_to_result_void};
+
+use super::inode::PavoInode;
+use super::{fs_type::MAGIC, lower_dentry, PavoFs};
+
+#[vtable]
+impl SuperOps for PavoFs {
+    type Error = Errno;
+    type Inode = PavoInode;
+
+    /// Never kept without a user: it's cheap to make again, and would hold the
+    /// one below, whose filesystem decides that better.
+    fn drop_inode(&self, _inode: &PavoInode) -> i32 {
+        1
+    }
+
+    fn evict_inode(&self, inode: &PavoInode) {
+        inode.evict()
+    }
+
+    /// syncfs(2)'s: sync(2) goes to the filesystem below by itself.
+    fn sync_fs(&self, _sb: &SuperBlock<Self>, wait: i32) -> Result<(), Errno> {
+        if wait == 0 { Ok(()) } else { self.lower.sync() }
+    }
+
+    fn statfs(&self, dentry: Dentry<'_, PavoInode>, buf: &mut c::kstatfs) -> Result<(), Errno> {
+        let path = self.lower.path(unsafe { lower_dentry(dentry.as_ptr()) });
+        ret_to_result_void(unsafe { c::vfs_statfs(&path, core::ptr::from_mut(buf).cast()) })?;
+        buf.f_type = MAGIC as _;
+        Ok(())
+    }
+}
+
+pub(super) static SUPER_OPS: CStatic<c::super_operations, PavoFs> = SuperVTable::<PavoFs>::STATIC;

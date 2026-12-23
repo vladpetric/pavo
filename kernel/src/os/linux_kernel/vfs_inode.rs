@@ -390,6 +390,35 @@ impl<S: SuperOps, St> VfsInode<S, St> {
     }
 }
 
+impl<S: SuperOps, St> VfsInode<S, St> {
+    /// set_ops() and set_fop(), for a stacking filesystem, whose tables are
+    /// T's own (vfs_ops!), not InodeOps' and FileOps'.
+    ///
+    /// # Safety
+    /// The tables' ops are for inodes of S::Inode's.
+    pub unsafe fn set_op_tables<T, F>(&mut self, iop: &'static CStatic<c::inode_operations, T>,
+                                      fop: &'static CStatic<c::file_operations, F>)
+    {
+        unsafe {
+            (*self.as_ptr()).i_op = core::ptr::from_ref(&**iop).cast();
+            (*self.as_ptr()).__bindgen_anon_3.i_fop = core::ptr::from_ref(&**fop).cast();
+        }
+    }
+
+    /// Its ACLs asked for each time, get_inode_acl()'s: another inode caches
+    /// them. ACL_DONT_CACHE.
+    pub fn dont_cache_acls(&mut self) {
+        let dont_cache = -3isize as *mut c::posix_acl;
+        unsafe {
+            (*self.as_ptr()).i_acl = dont_cache.cast();
+            (*self.as_ptr()).i_default_acl = dont_cache.cast();
+        }
+    }
+}
+
+/// inode_insert5()'s and ilookup5()'s test: under the hash's lock.
+pub type InodeTest = unsafe extern "C" fn(*mut c::inode, *mut core::ffi::c_void) -> core::ffi::c_int;
+
 /// A new inode, its creator's alone: its one reference the creator's, and on
 /// nothing yet - no hash, no list, no dentry - so what's set of it is set
 /// through &mut. It's an I::New, I in the New state, of which no reference
@@ -409,12 +438,32 @@ impl<I: IsInode> NewInode<I> {
     pub fn alloc<E>(sb: &SuperBlock<I::Super>, gfp: Flags, init: impl PinInit<I::New, E>) -> Option<Self>
         where I: FsMapping
     {
-        let p = I::cache().alloc_inode(sb, gfp, init)?;
+        let new = Self::alloc_uncached(sb, gfp, init)?;
         // over the empty ones inode_init_always() set: its page cache's ops,
         // FsMapping's, from the start. Codegen's address_space_operations,
         // a_ops the kernel crate's
-        unsafe { (*(*p.as_ptr().cast::<c::inode>()).i_mapping).a_ops = core::ptr::from_ref(&**I::aops()).cast() };
-        Some(NewInode(p))
+        unsafe { (*(*new.0.as_ptr().cast::<c::inode>()).i_mapping).a_ops = core::ptr::from_ref(&**I::aops()).cast() };
+        Some(new)
+    }
+
+    /// alloc(), of an inode with nothing in its own page cache: a stacking
+    /// filesystem's, whose data is cached below it.
+    pub fn alloc_uncached<E>(sb: &SuperBlock<I::Super>, gfp: Flags, init: impl PinInit<I::New, E>) -> Option<Self> {
+        I::cache().alloc_inode(sb, gfp, init).map(NewInode)
+    }
+
+    /// Published in the VFS's inode hash, at @hash - or the inode that's
+    /// there already, for which @test says true, given instead. @self is
+    /// filled in already: nothing waits on it.
+    pub fn insert(self, hash: u64, test: InodeTest, data: *mut core::ffi::c_void) -> Result<RefGuard<I>, Errno> {
+        let ours = self.0.as_ptr().cast::<c::inode>();
+        let got = unsafe { c::inode_insert5(ours, hash, Some(test), None, data) };
+        if got == ours {
+            unsafe { c::unlock_new_inode(got) };
+            let _ = ManuallyDrop::new(self);
+        }
+        let got = NonNull::new(got).ok_or(Errno::ESTALE)?;
+        Ok(unsafe { RefGuard::adopt(got.cast::<I>().as_ref()) })
     }
 
     /// Published by @f - put where others find it, from its address - and its

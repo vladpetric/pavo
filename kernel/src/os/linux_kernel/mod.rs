@@ -32,6 +32,7 @@ pub mod kiocb;
 pub mod kobject;
 pub mod kthread;
 pub mod lockdep;
+pub mod lower;
 pub mod module;
 #[path = "../module_param.rs"]
 pub mod module_param;

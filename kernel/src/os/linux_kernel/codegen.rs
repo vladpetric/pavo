@@ -51,6 +51,7 @@ const KERNEL_HEADERS: &[&str] = &[
     "linux/kthread.h",			// kthread_use_mm(): an async DIO write's continuation
     "linux/swap.h",			// mm_account_reclaimed_pages(): btree/cache.rs's node buffers
     "linux/vmalloc.h",			// __vmalloc_noprof(), vfree(): alloc.rs's Vmalloc before 7.0
+    "linux/backing-file.h",		// lower.rs's: a file of the filesystem below, for one of ours
     "linux/trace_events.h",		// struct trace_event_call and the rest: tracepoint.rs's
 					// tracepoints' events, and what their probes call
 ];
@@ -140,6 +141,7 @@ const UNBLOCKLISTED: &[&str] = &[
     "asm/cpufeature.h",
     "asm/fpu/api.h",
     "asm/neon.h",
+    "linux/backing-file.h",
 ];
 
 const ALLOWLIST_FUNCTION: &[&str] = &[
@@ -250,6 +252,14 @@ const ALLOWLIST_FUNCTION: &[&str] = &[
     "perf_trace_buf_alloc", "perf_trace_run_bpf_submit", "bpf_prog_array_valid", "bpf_trace_run2",
     "rust_srcu_read_lock_fast_notrace", "rust_srcu_read_unlock_fast_notrace",
     "rust_preempt_disable_notrace", "rust_preempt_enable_notrace", "rust_perf_fetch_caller_regs",
+    // os/linux_kernel/lower.rs: the filesystem below ours
+    "kern_path", "lookup_one_unlocked", "start_creating", "end_creating", "end_removing",
+    "start_renaming_dentry", "end_renaming",
+    "backing_file_open", "backing_tmpfile_open", "backing_file_read_iter", "backing_file_write_iter",
+    "backing_file_splice_read", "backing_file_splice_write", "backing_file_mmap",
+    "get_inode_acl", "get_cached_acl_rcu", "vfs_set_acl", "vfs_remove_acl",
+    "vfs_fileattr_get", "vfs_fileattr_set",
+    "sb_start_write_trylock", "sb_end_write", "get_write_access", "put_write_access",
     // the C shim: os/linux_kernel's shim.c
     "rust_.*", "bch2_.*",
 ];
@@ -257,7 +267,7 @@ const ALLOWLIST_TYPE: &[&str] = &["xattr_handler", "kstatfs", "export_operations
                                   "xxh64_state", "chacha_state", "poly1305_desc_ctx",
                                   // the kernel crate's fs_context and fs_parameter are opaque
                                   "fs_context", "fs_parameter", "fs_context_operations",
-                                  "readahead_control", "folio_batch",
+                                  "readahead_control", "folio_batch", "backing_file_ctx",
                                   // tracepoint.rs's statics
                                   "trace_event_call", "trace_event_class", "trace_event_fields",
                                   "trace_event_functions", "trace_entry", "trace_event_buffer"];
@@ -272,6 +282,7 @@ const BLOCKLIST_TYPE: &[&str] = &["inode", "file", "dir_context", "user_namespac
                                      "blk_holder_ops", "bio_set", "xarray", "writeback_control",
                                      "folio", "page", "mm_struct", "key", "key_type", "srcu_struct",
                                      "workqueue_struct", "work_struct", "delayed_work",
+                                     "renamedata", "vfsmount", "cred", "pipe_inode_info",
                                      // declared by numa.h's and mm.h's externs from 7.3
                                      "attribute_group",
                                      // trace_iterator's and trace_event_file's: declared in a

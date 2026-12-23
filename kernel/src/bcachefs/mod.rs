@@ -141,6 +141,8 @@ pub mod errcode;
 pub type InitError = errcode::BchError;
 pub mod posix { pub mod dev; pub mod inode; pub mod mode; }
 pub mod init { pub mod module; }
+#[cfg(kernel)]
+pub(crate) mod pavo;
 pub mod util;
 
 pub use paste::paste;

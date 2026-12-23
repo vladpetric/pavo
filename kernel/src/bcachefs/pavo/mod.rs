@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: GPL-2.0
+
+//! PAVO, the filesystem: stacked on a directory of another one, which is
+//! mounted privately and belongs to PAVO while it is.
+//!
+//! This is step 1 of kernel/DESIGN.md: every operation goes to the filesystem
+//! below. Nothing of PAVO's own is kept anywhere yet.
+//!
+//! What stands for what:
+//! - An inode of ours (PavoInode) holds the inode below it, and copies its
+//!   attributes, so that a path walk, with its permission checks, stays in
+//!   ours. There is one of ours for each below, found by its address.
+//! - A dentry of ours with an inode holds the dentry below it, in d_fsdata,
+//!   from before it gets its inode until d_iput(). One without an inode
+//!   holds nothing: what isn't there has no counterpart.
+//! - An open file of ours holds a file opened below, its private_data. Data is
+//!   read, written and mapped through that one, and cached only there.
+//!
+//! What the caller may do is checked here, by the VFS, as on any filesystem.
+//! Names are then made and removed below with the caller's credentials, which
+//! makes the caller the owner of what's new; files are opened below, and
+//! xattrs reached, with the mounter's.
+
+mod dir;
+mod file;
+mod fs_type;
+mod inode;
+mod super_block;
+mod xattr;
+
+use crate::c;
+use crate::os::lower::LowerMnt;
+use crate::os::module::{Quiesced, ThisModule};
+use crate::os::super_block::MountedOn;
+use crate::util::errno::Errno;
+
+pub(crate) struct PavoFs {
+    lower:  LowerMnt,
+    vfs_sb: MountedOn<PavoFs>,
+}
+
+/// An inode's filesystem.
+///
+/// # Safety
+/// @inode is one of ours, live.
+unsafe fn fs_of<'a>(inode: *mut c::inode) -> &'a PavoFs {
+    unsafe { &*(*(*inode).i_sb).s_fs_info.cast() }
+}
+
+/// The dentry below @d: borrowed, as @d is.
+///
+/// # Safety
+/// @d is a dentry of ours, held, with an inode.
+unsafe fn lower_dentry(d: *mut c::dentry) -> *mut c::dentry {
+    let lower = unsafe { (*d).d_fsdata };
+    debug_assert!(!lower.is_null(), "a dentry with an inode and nothing below it");
+    lower.cast()
+}
+
+pub(crate) fn init(m: &ThisModule) -> Result<(), Errno> {
+    inode::init(m)?;
+    fs_type::register()
+}
+
+/// init() undone: each a no-op if it wasn't done.
+pub(crate) fn unregister() {
+    fs_type::unregister()
+}
+
+pub(crate) fn exit(q: &Quiesced<'_>) {
+    inode::exit(q)
+}

@@ -37,7 +37,7 @@ use crate::os::xattr::XattrHandlers;
 use crate::os::slab::KmemCache;
 use crate::types::CStatic;
 use crate::util::ffi::Opaque;
-use kernel::error::{code::ENOMEM, to_result, Result};
+use kernel::error::{code::{EINVAL, ENOMEM}, to_result, Result};
 use crate::util::refcount::{RefGuard, TryRefcount};
 
 use super::fs_type::{FsType, SuperData};
@@ -213,6 +213,9 @@ crate::vfs_ops! {
             SelfOf::<T>::self_of(&inode).evict_inode(i)
         }
     };
+    /// i_lock held, its last reference put: 1 to evict it now, 0 to keep it on
+    /// the LRU.
+    fn drop_inode(&self = inode, inode: &Self::Inode) -> i32;
     fn sync_fs(&self = sb, sb: &SuperBlock<Self>, wait: i32) -> Result<(), Self::Error>;
     fn statfs(&self = dentry, dentry: Dentry<'_, Self::Inode>, buf: &mut c::kstatfs) -> Result<(), Self::Error>;
     fn show_devname(&self = root, m: &SeqFile, root: Dentry<'_, Self::Inode>) -> Result<(), Self::Error>;
@@ -435,6 +438,49 @@ impl<T: FsType> NewSuper<T> {
         where Data<T>: SuperOps
     {
         unsafe { (*self.raw()).s_op = &**ops };
+    }
+
+    /// Stacked on @lower, whose files its own are: @lower's limits and
+    /// timestamps, its ACLs and umask handling. EINVAL if @lower is as deep
+    /// a stack as there may be.
+    ///
+    /// SB_NOSEC as well, if @lower has it: a file's setuid bits and
+    /// capabilities change only through this superblock.
+    ///
+    /// # Safety
+    /// @lower is live, and held for as long as this superblock is.
+    pub unsafe fn stack_on(&self, lower: *mut c::super_block) -> Result {
+        let sb = self.raw();
+        unsafe {
+            if (*lower).s_stack_depth >= c::FILESYSTEM_MAX_STACK_DEPTH as i32 {
+                return Err(EINVAL);
+            }
+            (*sb).s_stack_depth    = (*lower).s_stack_depth + 1;
+            (*sb).s_maxbytes       = (*lower).s_maxbytes;
+            (*sb).s_blocksize      = (*lower).s_blocksize;
+            (*sb).s_blocksize_bits = (*lower).s_blocksize_bits;
+            (*sb).s_time_gran      = (*lower).s_time_gran;
+            (*sb).s_time_min       = (*lower).s_time_min;
+            (*sb).s_time_max       = (*lower).s_time_max;
+            (*sb).s_max_links      = (*lower).s_max_links;
+            (*sb).s_flags  |= (*lower).s_flags & (c::SB_POSIXACL as c_ulong | c::SB_NOSEC as c_ulong);
+            // the umask is @lower's to apply, which knows a default ACL; and
+            // sync(2) gets to @lower by itself
+            (*sb).s_iflags |= (c::SB_I_NOUMASK | c::SB_I_SKIP_SYNC) as c_ulong;
+        }
+        Ok(())
+    }
+
+    /// Its dentries' ops, before it has a dentry: set_default_d_op().
+    pub fn set_dentry_ops(&self, ops: &'static CStatic<c::dentry_operations>) {
+        unsafe { c::set_default_d_op(self.raw(), &**ops) }
+    }
+
+    /// Its xattr handlers, where XattrHandlers' don't do: a NULL-terminated
+    /// table.
+    pub fn set_xattr_table<const N: usize>(&self, h: &'static CStatic<[*const c::xattr_handler; N]>) {
+        assert!(h[N - 1].is_null());
+        unsafe { (*self.raw()).s_xattr = h.as_ptr().cast() };
     }
 
     /// Its exportfs ops: Data<T>'s, as its ops are.

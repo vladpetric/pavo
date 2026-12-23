@@ -1,0 +1,336 @@
+// SPDX-License-Identifier: GPL-2.0
+
+//! An inode, over the one below it; and what's done to one by itself: its
+//! attributes, ACLs, file attributes and symlink target. Names are dir.rs's,
+//! data file.rs's.
+
+use core::ffi::{c_int, c_void};
+use core::ptr::{null_mut, NonNull};
+
+use cstruct_macros::vtable;
+use pin_init::{pin_data, pin_init};
+
+use crate::c;
+use crate::os::caller::RawIdmap;
+use crate::os::lower::{self, no_idmap};
+use crate::os::module::{Quiesced, ThisModule};
+use crate::os::ops::err_ptr_of;
+use crate::os::posix_acl::AclType;
+use crate::os::slab::KmemCache;
+use crate::os::super_block::{IsInode, SuperBlock};
+use crate::os::vfs_inode::{Live, New, NewInode, VfsInode};
+use crate::posix::dev::dev_t;
+use crate::posix::mode::umode_t;
+use crate::types::CStatic;
+use crate::util::alloc::Flags;
+use crate::util::errno::{Errno, ret_to_result_void};
+use crate::util::ffi::c_char;
+use crate::util::refcount::RefGuard;
+
+use super::{dir, file, fs_of, lower_dentry, PavoFs};
+
+#[repr(C)]
+#[pin_data]
+pub(crate) struct PavoInode<St = Live> {
+    #[pin]
+    v:     VfsInode<PavoFs, St>,
+    /// The inode below: held from when this is made until it's evicted, and
+    /// the same throughout.
+    lower: NonNull<c::inode>,
+}
+
+unsafe impl<St> Send for PavoInode<St> {}
+unsafe impl<St> Sync for PavoInode<St> {}
+
+static INODE_CACHE: KmemCache<PavoInode<New>> = KmemCache::new();
+
+crate::is_inode!(PavoInode { v }: PavoFs, INODE_CACHE);
+
+pub(super) fn init(_: &ThisModule) -> Result<(), Errno> {
+    Ok(INODE_CACHE.create(c"pavofs_inode", c::SLAB_RECLAIM_ACCOUNT | c::SLAB_ACCOUNT)?)
+}
+
+pub(super) fn exit(q: &Quiesced<'_>) {
+    INODE_CACHE.destroy(q)
+}
+
+/// The inode below @inode.
+///
+/// # Safety
+/// @inode is one of ours: held, or read under RCU, which frees both.
+pub(super) unsafe fn lower_inode(inode: *mut c::inode) -> *mut c::inode {
+    unsafe { (*inode.cast::<PavoInode>()).lower.as_ptr() }
+}
+
+/// @inode's attributes, from the one below.
+///
+/// # Safety
+/// @inode is one of ours, held.
+pub(super) unsafe fn refresh(inode: *mut c::inode) {
+    unsafe { lower::copy_attrs(inode, lower_inode(inode)) }
+}
+
+impl PavoInode {
+    /// The inode over @lower, which the caller holds: there already, or made.
+    pub(super) fn get(sb: &SuperBlock<PavoFs>, lower: *mut c::inode) -> Result<RefGuard<Self>, Errno> {
+        /// The hash's test, of an inode of ours: whether it's over @lower.
+        unsafe extern "C" fn is_over(inode: *mut c::inode, lower: *mut c_void) -> c_int {
+            (unsafe { lower_inode(inode) } == lower.cast()) as c_int
+        }
+
+        // one mounted under ours has a superblock of its own, and isn't
+        // reached; and casefolding would need ours to fold names as it does
+        if unsafe { (*lower).i_flags } & c::S_CASEFOLD != 0 {
+            return Err(Errno::EREMOTE);
+        }
+
+        let hash = lower as usize as u64;
+        let found = unsafe { c::ilookup5(sb.as_ptr(), hash, Some(is_over), lower.cast()) };
+        if let Some(found) = NonNull::new(found) {
+            // SAFETY: ilookup5()'s reference
+            return Ok(unsafe { RefGuard::adopt(found.cast::<PavoInode>().as_ref()) });
+        }
+
+        // given back by evict(), whether or not this one is the one used
+        unsafe { c::ihold(lower) };
+        let held = NonNull::new(lower).expect("an inode");
+        let Some(mut new) = NewInode::<PavoInode>::alloc_uncached(sb, Flags::empty(), pin_init!(PavoInode::<New> {
+            v <- VfsInode::new(sb, Flags::empty()),
+            lower: held,
+        }? Errno)) else {
+            unsafe { c::iput(lower) };
+            return Err(Errno::ENOMEM);
+        };
+        new.fill(lower);
+        new.insert(hash, is_over, lower.cast())
+    }
+
+    /// The VFS's last use of it.
+    pub(super) fn evict(&self) {
+        self.vfs().truncate_pages_final();
+        self.vfs().clear();
+        unsafe { c::iput(self.lower.as_ptr()) }
+    }
+}
+
+impl PavoInode<New> {
+    /// Made what @lower is, before anything else can find it.
+    fn fill(&mut self, lower: *mut c::inode) {
+        let v = &mut self.v;
+        unsafe {
+            v.set_ino((*lower).i_ino as u64);
+            (*v.as_ptr()).i_blkbits = (*lower).i_blkbits;
+            (*v.as_ptr()).i_rdev = (*lower).i_rdev;
+            lower::copy_attrs(v.as_ptr(), lower);
+        }
+        v.dont_cache_acls();
+
+        let mode = v.mode();
+        // SAFETY: tables of ours, for inodes of ours
+        unsafe {
+            if mode.is_dir() {
+                v.set_op_tables(&DIR_INODE_OPS, &file::DIR_OPS);
+            } else if mode.0 as u32 & c::S_IFMT == c::S_IFLNK {
+                v.set_op_tables(&SYMLINK_INODE_OPS, &file::FILE_OPS);
+                // one short enough to be in the inode below, which is held,
+                // is followed without a call
+                (*v.as_ptr()).__bindgen_anon_5.i_link = (*lower).__bindgen_anon_5.i_link;
+            } else {
+                v.set_op_tables(&FILE_INODE_OPS, &file::FILE_OPS);
+                if !mode.is_reg() {
+                    v.init_special();
+                }
+            }
+        }
+    }
+}
+
+// ── The operations ───────────────────────────────────────────────────────
+
+crate::vfs_ops! {
+    /// inode_operations for an inode over another. The bodies here are for
+    /// every kind; a directory's are its table's.
+    pub(crate) trait StackInodeOps for c::inode_operations, StackInodeVTable<T: StackInodeOps> = T;
+
+    fn getattr(_idmap: RawIdmap, path: *const c::path, stat: &mut c::kstat, request_mask: u32, flags: u32)
+        -> Result<(), Errno>
+    {
+        unsafe { getattr((*path).dentry, stat, request_mask, flags) }
+    };
+    fn setattr(idmap: RawIdmap, dentry: *mut c::dentry, attr: *mut c::iattr) -> Result<(), Errno>
+    {
+        unsafe { setattr(idmap, dentry, &mut *attr) }
+    };
+    fn listxattr(dentry: *mut c::dentry, buf: *mut c_char, size: usize) -> isize
+    {
+        // as the caller, who may not be shown all there are
+        unsafe { c::vfs_listxattr(lower_dentry(dentry), buf, size) }
+    };
+    fn get_inode_acl(inode: *mut c::inode, ty: i32, rcu: bool) -> *mut c::posix_acl
+    {
+        // the one below has them cached
+        unsafe {
+            let lower = lower_inode(inode);
+            if rcu {
+                c::get_cached_acl_rcu(lower, ty).cast()
+            } else {
+                c::get_inode_acl(lower, ty).cast()
+            }
+        }
+    };
+    fn set_acl(_idmap: RawIdmap, dentry: *mut c::dentry, acl: *mut c::posix_acl, ty: i32) -> Result<(), Errno>
+    {
+        unsafe { set_acl(dentry, acl, ty) }
+    };
+    fn fileattr_get(dentry: *mut c::dentry, fa: &mut c::file_kattr) -> Result<(), Errno>
+    {
+        ret_to_result_void(unsafe { c::vfs_fileattr_get(lower_dentry(dentry), fa) })
+    };
+    fn fileattr_set(_idmap: RawIdmap, dentry: *mut c::dentry, fa: &mut c::file_kattr) -> Result<(), Errno>
+    {
+        unsafe {
+            let inode = (*dentry).d_inode;
+            let _write = fs_of(inode).lower.want_write()?;
+            let ret = c::vfs_fileattr_set(no_idmap(), lower_dentry(dentry), fa);
+            refresh(inode);
+            ret_to_result_void(ret)
+        }
+    };
+    fn update_time(inode: *mut c::inode, ty: u32, flags: u32) -> Result<(), Errno>
+    {
+        // ctime and mtime change below, with the data
+        if ty != c::fs_update_time_FS_UPD_ATIME {
+            return Ok(());
+        }
+        if flags & c::IOCB_NOWAIT as u32 != 0 {
+            return Err(Errno::EAGAIN);
+        }
+        unsafe {
+            lower::update_atime(lower_inode(inode));
+            refresh(inode);
+        }
+        Ok(())
+    };
+
+    fn fiemap(inode: *mut c::inode, info: *mut c::fiemap_extent_info, start: u64, len: u64)
+        -> Result<(), Errno>;
+    fn get_link(dentry: *mut c::dentry, inode: *mut c::inode, done: *mut c::delayed_call) -> *const c_char;
+
+    fn lookup(dir: *mut c::inode, dentry: *mut c::dentry, _flags: u32) -> *mut c::dentry;
+    fn create(_idmap: RawIdmap, dir: *mut c::inode, dentry: *mut c::dentry, mode: umode_t) -> Result<(), Errno>;
+    fn link(old: *mut c::dentry, dir: *mut c::inode, dentry: *mut c::dentry) -> Result<(), Errno>;
+    fn unlink(dir: *mut c::inode, dentry: *mut c::dentry) -> Result<(), Errno>;
+    fn symlink(_idmap: RawIdmap, dir: *mut c::inode, dentry: *mut c::dentry, target: &core::ffi::CStr)
+        -> Result<(), Errno>;
+    fn mkdir(_idmap: RawIdmap, dir: *mut c::inode, dentry: *mut c::dentry, mode: umode_t) -> Result<(), Errno>;
+    fn rmdir(dir: *mut c::inode, dentry: *mut c::dentry) -> Result<(), Errno>;
+    fn mknod(_idmap: RawIdmap, dir: *mut c::inode, dentry: *mut c::dentry, mode: umode_t, dev: dev_t)
+        -> Result<(), Errno>;
+    fn rename(_idmap: RawIdmap, old_dir: *mut c::inode, old: *mut c::dentry, new_dir: *mut c::inode,
+              new: *mut c::dentry, flags: u32) -> Result<(), Errno>;
+    fn tmpfile(_idmap: RawIdmap, dir: *mut c::inode, file: *mut c::file, mode: umode_t) -> Result<(), Errno>;
+}
+
+/// stat(2)'s, from below: it alone knows a creation time, its blocks once
+/// allocated, and what a mapping changed. The device is ours.
+///
+/// # Safety
+/// @dentry is one of ours, held.
+unsafe fn getattr(dentry: *mut c::dentry, stat: &mut c::kstat, request_mask: u32, flags: u32) -> Result<(), Errno> {
+    unsafe {
+        let inode = (*dentry).d_inode;
+        let path = fs_of(inode).lower.path(lower_dentry(dentry));
+        ret_to_result_void(c::vfs_getattr_nosec(&path, stat, request_mask, flags))?;
+        stat.dev = (*(*inode).i_sb).s_dev;
+    }
+    Ok(())
+}
+
+/// @attr's changes, checked here for the caller, made below.
+///
+/// # Safety
+/// @dentry is one of ours, held, its inode locked: the VFS's.
+unsafe fn setattr(idmap: RawIdmap, dentry: *mut c::dentry, attr: &mut c::iattr) -> Result<(), Errno> {
+    unsafe {
+        ret_to_result_void(c::setattr_prepare(idmap, dentry, core::ptr::from_mut(attr).cast()))?;
+
+        let inode = (*dentry).d_inode;
+        let lower = lower_inode(inode);
+        let mut attr = core::ptr::read(attr);
+        // the VFS has made a mode of these; below, it does again, and takes
+        // one or the other
+        if attr.ia_valid & (c::ATTR_KILL_SUID | c::ATTR_KILL_SGID) != 0 {
+            attr.ia_valid &= !c::ATTR_MODE;
+        }
+        // the file is ours; and no O_TRUNC goes below, which ATTR_OPEN would
+        // say had
+        attr.ia_valid &= !(c::ATTR_FILE | c::ATTR_OPEN);
+
+        let _write = fs_of(inode).lower.want_write()?;
+        let size = attr.ia_valid & c::ATTR_SIZE != 0;
+        if size {
+            // ETXTBSY for one that's being run from below
+            ret_to_result_void(c::get_write_access(lower))?;
+        }
+        c::inode_lock(lower);
+        let ret = c::notify_change(no_idmap(), lower_dentry(dentry), (&raw mut attr).cast(), null_mut());
+        c::inode_unlock(lower);
+        if size {
+            c::put_write_access(lower);
+        }
+        refresh(inode);
+        ret_to_result_void(ret)
+    }
+}
+
+/// # Safety
+/// @dentry is one of ours, held; @acl an ACL, or NULL.
+unsafe fn set_acl(dentry: *mut c::dentry, acl: *mut c::posix_acl, ty: i32) -> Result<(), Errno> {
+    let name = if ty == AclType::Access as i32 {
+        c"system.posix_acl_access"
+    } else {
+        c"system.posix_acl_default"
+    }.as_ptr().cast();
+
+    unsafe {
+        let inode = (*dentry).d_inode;
+        let lower = lower_dentry(dentry);
+        let _write = fs_of(inode).lower.want_write()?;
+        let ret = if acl.is_null() {
+            c::vfs_remove_acl(no_idmap(), lower, name)
+        } else {
+            c::vfs_set_acl(no_idmap(), lower, name, acl.cast())
+        };
+        refresh(inode);
+        ret_to_result_void(ret)
+    }
+}
+
+pub(super) struct FileInodeOps;
+pub(super) struct SymlinkOps;
+
+#[vtable]
+impl StackInodeOps for FileInodeOps {
+    fn fiemap(inode: *mut c::inode, info: *mut c::fiemap_extent_info, start: u64, len: u64) -> Result<(), Errno> {
+        unsafe {
+            let lower = lower_inode(inode);
+            let fiemap = (*(*lower).i_op).fiemap.ok_or(Errno::EOPNOTSUPP)?;
+            ret_to_result_void(fiemap(lower, info, start, len))
+        }
+    }
+}
+
+#[vtable]
+impl StackInodeOps for SymlinkOps {
+    fn get_link(dentry: *mut c::dentry, _inode: *mut c::inode, done: *mut c::delayed_call) -> *const c_char {
+        // an RCU walk, which mustn't block
+        if dentry.is_null() {
+            return err_ptr_of::<c_char, _>(Errno::ECHILD);
+        }
+        unsafe { c::vfs_get_link(lower_dentry(dentry), done) }
+    }
+}
+
+static DIR_INODE_OPS: CStatic<c::inode_operations, dir::DirOps> = StackInodeVTable::<dir::DirOps>::STATIC;
+static FILE_INODE_OPS: CStatic<c::inode_operations, FileInodeOps> = StackInodeVTable::<FileInodeOps>::STATIC;
+static SYMLINK_INODE_OPS: CStatic<c::inode_operations, SymlinkOps> = StackInodeVTable::<SymlinkOps>::STATIC;

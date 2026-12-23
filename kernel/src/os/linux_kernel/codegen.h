@@ -13,8 +13,10 @@
 #include <linux/blkdev.h>
 #include <linux/compat.h>
 #include <linux/cpumask.h>
+#include <linux/cred.h>
 #include <linux/delay.h>
 #include <linux/falloc.h>
+#include <linux/filelock.h>
 #include <linux/fs.h>
 #include <linux/highmem.h>
 #include <linux/kallsyms.h>
@@ -163,6 +165,8 @@ const size_t RUST_CONST_HELPER_KSYM_SYMBOL_LEN		= KSYM_SYMBOL_LEN;
 const fmode_t RUST_CONST_HELPER_FMODE_32BITHASH		= FMODE_32BITHASH;
 const fmode_t RUST_CONST_HELPER_FMODE_64BITHASH		= FMODE_64BITHASH;
 /* and a regular file's: vfs/file.rs's open */
+const int RUST_CONST_HELPER_IOCB_NOWAIT			= IOCB_NOWAIT;
+const fmode_t RUST_CONST_HELPER_FMODE_OPENED		= FMODE_OPENED;
 const fmode_t RUST_CONST_HELPER_FMODE_CAN_ODIRECT		= FMODE_CAN_ODIRECT;
 
 /* the VFS's own ioctl numbers, which vfs/ioctl.rs answers */
@@ -182,6 +186,7 @@ const unsigned int RUST_CONST_HELPER_DCACHE_OP_COMPARE	= DCACHE_OP_COMPARE;
 
 /* path lookups' flags, and a superblock's: vfs/ioctl.rs's subvolume create */
 const unsigned int RUST_CONST_HELPER_LOOKUP_FOLLOW	= LOOKUP_FOLLOW;
+const unsigned int RUST_CONST_HELPER_LOOKUP_DIRECTORY	= LOOKUP_DIRECTORY;
 const unsigned int RUST_CONST_HELPER_LOOKUP_NO_XDEV	= LOOKUP_NO_XDEV;
 const unsigned long RUST_CONST_HELPER_SB_POSIXACL	= SB_POSIXACL;
 const unsigned int RUST_CONST_HELPER__IOC_NONE		= _IOC_NONE;
@@ -338,6 +343,83 @@ static inline const void *rust_user_key_data(struct key *key, unsigned short *le
 
 	*len = ukp->datalen;
 	return ukp->data;
+}
+
+/*
+ * lower.rs's: cred.h, dcache.h and mount.h's inlines, in headers codegen
+ * doesn't bind
+ */
+static inline const struct cred *rust_override_creds(const struct cred *cred)
+{
+	return override_creds(cred);
+}
+
+static inline void rust_revert_creds(const struct cred *old)
+{
+	revert_creds(old);
+}
+
+static inline const struct cred *rust_current_cred(void)
+{
+	return current_cred();
+}
+
+/* a const union member, which bindgen names by number */
+static inline const struct path *rust_file_path(struct file *file)
+{
+	return &file->f_path;
+}
+
+static inline int rust_generic_setlease(struct file *file, int arg, struct file_lease **lease, void **priv)
+{
+	return generic_setlease(file, arg, lease, priv);
+}
+
+static inline void rust_spin_lock(spinlock_t *lock)
+{
+	spin_lock(lock);
+}
+
+static inline void rust_spin_unlock(spinlock_t *lock)
+{
+	spin_unlock(lock);
+}
+
+static inline struct dentry *rust_dget(struct dentry *dentry)
+{
+	return dget(dentry);
+}
+
+static inline bool rust_is_idmapped_mnt(const struct vfsmount *mnt)
+{
+	return is_idmapped_mnt(mnt);
+}
+
+/*
+ * fcntl(F_SETFL)'s changes to a file, @flags, made to the one below it, @real:
+ * as overlayfs's ovl_change_flags(), which isn't exported.
+ */
+static inline int rust_backing_file_setfl(struct file *real, unsigned int flags)
+{
+	const unsigned int mask = O_APPEND | O_NONBLOCK | O_NDELAY | O_DIRECT;
+	int ret;
+
+	flags &= mask;
+	if (((flags ^ real->f_flags) & O_APPEND) && IS_APPEND(file_inode(real)))
+		return -EPERM;
+	if ((flags & O_DIRECT) && !(real->f_mode & FMODE_CAN_ODIRECT))
+		return -EINVAL;
+	if (real->f_op->check_flags) {
+		ret = real->f_op->check_flags(flags);
+		if (ret)
+			return ret;
+	}
+
+	spin_lock(&real->f_lock);
+	real->f_flags = (real->f_flags & ~mask) | flags;
+	real->f_iocb_flags = iocb_flags(real);
+	spin_unlock(&real->f_lock);
+	return 0;
 }
 
 #endif /* _BCACHEFS_CODEGEN_H */

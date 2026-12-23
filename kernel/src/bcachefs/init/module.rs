@@ -10,7 +10,9 @@ use crate::util::log::Log;
 /// Undoes what of bcachefs_init() was done: each exit a no-op on what wasn't
 /// made.
 pub(crate) fn bcachefs_exit(m: &ModuleExit) {
+    crate::pavo::unregister();
     let q = m.quiesce();
+    crate::pavo::exit(&q);
     crate::util::maybe_rcu_alloc::free_exit(&q);
     crate::util::task::TASKS.exit(&q);
     Log::NO_FS.info(message!("unloaded"));
@@ -22,6 +24,7 @@ crate::init_fn! {
         crate::os::simd::init(|_isa| {});
         crate::util::maybe_rcu_alloc::free_init()?;
         crate::util::task::TASKS.init(m, crate::util::task::TaskList::new)?;
+        crate::pavo::init(m)?;
         Log::NO_FS.info(message!("loaded"));
         Ok(())
     }
