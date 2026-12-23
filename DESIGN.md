@@ -927,6 +927,18 @@ found real bugs; their messages in the git log name them.
   642/652 (the expected failures above; it found generic/080, 213, 215 and
   610). The crash test passes 300 rounds and power cuts 25 runs at `serve`
   with passthrough and eviction.
+- **RAM-tier files live on a private tmpfs** (2026-12-23). Linux 7.3 refuses
+  files on its internal mounts, where memfds live, as passthrough backing
+  files (`FUSE_DEV_IOC_BACKING_OPEN` fails with EINVAL), so ignored files had
+  silently gone through `pavod` since the test VM's kernel went to 7.3; only
+  a log line per file said so. `sys::ram_file` makes them with `O_TMPFILE` on
+  a tmpfs that is mounted nowhere. Run `passthrough.sh`, which catches this,
+  after every kernel change. A Linux build: 110.4 s, from 114.0. Validated:
+  pjdfstest 8798/8798, xfstests quick 642/652 (the expected failures), the
+  root tests, crash 300 rounds on ZFS and on ext4. The first ext4 crash run
+  stopped after 120 rounds because an unmount of the lower filesystem was
+  refused as busy, once; no data differed, 300 more rounds did not repeat it,
+  and the cause is not known. crashtest.py now prints why a command failed.
 - **Benchmarks** (`bench.sh`, in the test VM: 20 vCPUs, the lower an
   ext4 on a virtio disk). A Linux 6.6.60 tree (81,798 files) committed at
   the lower root; per arm, interleaved: `git status` with cold caches and
