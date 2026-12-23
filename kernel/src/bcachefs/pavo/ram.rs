@@ -94,6 +94,11 @@ impl Table {
         Rules { text: &self.text, rules: &self.rules }
     }
 
+    /// Whether it says what @other does.
+    pub(super) fn same(&self, other: &Table) -> bool {
+        self.text[..] == other.text[..]
+    }
+
     /// Anything known of a directory forgotten: it may be elsewhere now, or
     /// this table be @after another.
     pub(super) fn renumber(&mut self, after: u64) {

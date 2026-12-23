@@ -609,6 +609,11 @@ impl StackFileOps for DataFile {
         // a dedupe changes nothing that's in the file
         unsafe {
             write_range(file_in, file_out, !dedup, |real_in, real_out| {
+                // blocks can't be shared between RAM and below: to who asks,
+                // that's one filesystem that can't, not two
+                if (*(*real_in).f_inode).i_sb != (*(*real_out).f_inode).i_sb {
+                    return Err(Errno::EOPNOTSUPP);
+                }
                 loff_to_result(remap(real_in, pos_in, real_out, pos_out, len, flags))
             })
         }

@@ -162,8 +162,17 @@ A write through a shared mapping can't move the file it is of: if RAM may not
 have room for all of it, it goes below when it's mapped; one that finds no room
 later gets SIGBUS, as on a full disk.
 
+As on tmpfs, and not as on a disk: writing through a mapping doesn't change a
+file's mtime. And what is written below at unmount has new ctimes.
+
+xfstests quick, of 652: with every name in RAM, two fail, for these two reasons
+(generic/080, generic/003); with half of them, so do moves of symlinks and
+directories between the layers (023, 024).
+
 Tests: `kernel/tests/rules` (the table against `git check-ignore`),
-`kmod-ram.sh`, `kmod-spill.sh`, `kmod-pjd.sh none|ram|mixed`.
+`kmod-ram.sh`, `kmod-spill.sh`, `kmod-pjd.sh none|ram|mixed`, `kmod-race.py`, and
+`kmod-spill-crash.sh`: 100 crashes in an unmount, no file damaged, which without
+the sync some are within 13.
 
 ## What is compared
 

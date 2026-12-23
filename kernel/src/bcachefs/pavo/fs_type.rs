@@ -120,8 +120,8 @@ impl FsType for Pavo {
         if lower.rdonly() {
             fc.set_sb_flags(c::SB_RDONLY as u32);
         }
-        let table = fc.ctx().rules.take().map(|f| Table::read(&f)).transpose()?;
-        let given = table.is_some();
+        let rules = fc.ctx().rules.take();
+        let table = rules.as_deref().map(Table::read).transpose()?;
         let size = fc.ctx().size.take();
         let spill = !fc.ctx().nospill;
         let ram = table.map(|t| Ram::new(size.as_deref().unwrap_or(c"50%"), t, spill)).transpose()?;
@@ -136,9 +136,13 @@ impl FsType for Pavo {
                     fc.errorfc(format_args!("already mounted, but not the same as to read-only"));
                     return Err(Errno::EBUSY);
                 }
-                if given {
-                    fc.errorfc(format_args!("already mounted: a remount changes its rules"));
-                    return Err(Errno::EBUSY);
+                // none given is whatever it has
+                if let Some(rules) = &rules {
+                    let table = Table::read(rules)?;
+                    if !sb.sb().data().ram.as_ref().is_some_and(|ram| ram.table.read().same(&table)) {
+                        fc.errorfc(format_args!("already mounted, with other rules: a remount changes them"));
+                        return Err(Errno::EBUSY);
+                    }
                 }
                 return Ok(sb.into_root());
             }
