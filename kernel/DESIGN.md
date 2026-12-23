@@ -54,11 +54,26 @@ If pavod dies, the mount keeps working with the last table.
 
 ## Language
 
-C for everything that touches the VFS: 7.3 has no Rust abstractions for
-superblocks, inodes, dentries or address spaces. The log, the rule matcher and
-the checksums are self-contained and could be Rust, but then the module only
-loads into kernels built with CONFIG_RUST and the same rustc. The first steps
-are C either way; decide at step 3.
+Rust, on the wrappers bcachefs uses. Mainline has no Rust abstractions for
+superblocks, inodes, dentries or address spaces, but bcachefs (GPL-2.0,
+github.com/koverstreet/bcachefs-tools) is all Rust, module included, and its
+`os/linux_kernel` is what is missing: some 14,000 lines, with the VFS's tables
+as traits (`InodeOps`, `SuperOps`), folios, kiocbs, kthreads, shrinkers, and
+the differences between kernel versions handled.
+
+It also brings a patched copy of the kernel's own Rust (`vendor/`), linked
+into the module, so the module needs neither CONFIG_RUST nor the kernel's
+rustc. Tried on 2026-12-23: bcachefs at 8e19aa4, built with rustc 1.95.0 in
+the test VM, loads into 7.3.10 built without Rust.
+
+We take a copy at a fixed commit, with its history and authorship recorded
+and its GPL-2.0 headers kept, not a dependency: its interfaces change by the
+day. Those files import some of bcachefs's own (`util`, `types`, `locking`,
+`posix`); how much has to come along is the first thing step 1 finds out. If
+it is most of bcachefs, step 1 falls back to C for the VFS tables.
+
+pavo-core's log and record code is ours to relicense, so the module can share
+it once it builds without `std`.
 
 ## Steps
 
