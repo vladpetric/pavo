@@ -6,7 +6,7 @@ with files, from an open() that finds it in memory to a disk's flush.
 
 Always: seconds, CPU time, the time in which some or all of its tasks were stalled
 on I/O (PSI), and what the disk did meanwhile and in a sync after. These are the
-kernel's own counts, and cost nothing.
+kernel's own counts, and cost nothing. What the command prints is dropped.
 
 With --trace, for each kind of call: how many, their total time, how much of that
 the caller was waiting (off the CPU, not for want of one), and percentiles; and
@@ -147,7 +147,7 @@ def measure(a):
     # into the group before it is anything
     enter = lambda: open(f"{CG}/cgroup.procs", "w").write("0")
     t = time.monotonic()
-    rc = subprocess.run(a.command, preexec_fn=enter).returncode
+    rc = subprocess.run(a.command, preexec_fn=enter, stdout=subprocess.DEVNULL).returncode
     m = {"seconds": time.monotonic() - t, "command": a.command, "exit": rc, "traced": bool(a.trace), **cgroup_counts()}
     if dev:
         m["disk"] = {k: v - before[k] for k, v in disk_counts(dev).items()}
@@ -171,7 +171,7 @@ def measure(a):
             time.sleep(0.1)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     json.dump(m, open(a.out, "w"), indent=1)
-    print(f"{m['seconds']:.3f}")
+    print(f"{m['seconds']:.3f}\t{m.get('sync_after_s', 0):.3f}")
     sys.exit(rc)
 
 

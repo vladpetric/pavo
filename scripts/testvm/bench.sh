@@ -19,7 +19,8 @@
 #   bench.sh ops [REPS]       results to /var/tmp/bench/ops.tsv
 #   copy the tree in a git-ignored directory, stat it all, read it all, append
 #   to every file, delete it; 5,000 files each written and fsynced, 1 and 16 at
-#   a time. "sync" is a syncfs after the copy: what the copy left to write.
+#   a time. "sync" is the one after the copy: what the copy left to write.
+#   There is one after every step, which isn't in its time.
 # ARMS picks the arms, CK_WORKERS git's checkout.workers. What is compared is
 # PAVO, the kernel module over ext4, with a work tree on ext4, XFS and ZFS, each
 # with its defaults. Every arm gets a new filesystem on the scratch disk and the
@@ -98,7 +99,10 @@ step() { # NAME COMMAND...
     local out=$B/metrics/$bench-$arm-$rep-$name${TRACE:+-traced}.json
     (cd "$dir" && "$here/io-metrics.py" ${TRACE:+--trace} --disk "$S" --out "$out" -- "$@" > "$B/step.out" 2> "$B/step.err") ||
         { echo "bench: $name failed on $arm" >&2; tail -5 "$B/step.err" >&2; exit 1; }
-    row+="\t$(tail -1 "$B/step.out")"
+    local seconds synced
+    read -r seconds synced < "$B/step.out"
+    row+="\t$seconds"
+    [[ $name != copy ]] || row+="\t$synced"
 }
 
 case ${1:-} in
@@ -193,7 +197,6 @@ PY
                 drop; tar -c -C "$src" . | cat > /dev/null # the source cached: tar reads nothing for /dev/null
                 mkdir "$dir/ops"; row="$rep\t$arm"
                 step copy cp -r "$src" "$dir/ops/t"
-                step sync sync -f "$dir/ops"
                 step stat find "$dir/ops/t" -printf '%s'
                 step read bash -c 'find "$0" -type f -print0 | xargs -0 -P "$1" -n 500 cat' "$dir/ops/t" "$JOBS"
                 step append bash -c 'find "$0" -type f -print0 | xargs -0 -n 500 sh -c "echo x | tee -a \"\$@\"" sh' "$dir/ops/t"
