@@ -147,13 +147,14 @@ PY
                 (cd "$L" && git clean -xdfq -e /.pavo/ -e /lost+found/ && git checkout -q .)
                 grep -qx /ops/ "$L/.git/info/exclude" || echo /ops/ >> "$L/.git/info/exclude"
                 arm_mount
-                drop; tar -c -C "$src" . > /dev/null # the source cached
+                drop; tar -c -C "$src" . | cat > /dev/null # the source cached: tar reads nothing for /dev/null
                 mkdir "$dir/ops"; row="$rep\t$arm"
                 timed cp -r "$src" "$dir/ops/t"
                 timed sync -f "$dir/ops"
                 timed find "$dir/ops/t" -printf '%s'
                 timed bash -c 'find "$0" -type f -print0 | xargs -0 -P "$1" -n 500 cat' "$dir/ops/t" "$JOBS"
-                timed bash -c 'find "$0" -type f -print0 | xargs -0 -n 500 tee -a <<< x' "$dir/ops/t"
+                timed bash -c 'find "$0" -type f -print0 | xargs -0 -n 500 sh -c "echo x | tee -a \"\$@\"" sh' "$dir/ops/t"
+                [[ $(tail -qc 2 "$dir/ops/t/Makefile" "$dir/ops/t/mm/slub.c" | tr -d '\n') == xx ]] || { echo "ops: nothing appended" >&2; exit 1; }
                 timed rm -rf "$dir/ops/t"
                 timed fsyncs "$dir/ops/f1" 1
                 timed fsyncs "$dir/ops/f16" 16
