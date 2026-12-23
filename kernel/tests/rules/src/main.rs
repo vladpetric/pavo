@@ -15,17 +15,20 @@ use rules::{parse_line, Rules, TEXT_MAX};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-fn parse(text: &[u8]) -> Vec<rules::Rule> {
+fn parse(text: &[u8]) -> (Vec<rules::Rule>, Vec<u32>) {
     assert!(text.len() <= TEXT_MAX);
     let (mut pos, mut rules) = (0, vec![]);
     while pos < text.len() {
         rules.extend(parse_line(text, &mut pos));
     }
-    rules
+    let mut order = vec![0; rules.len()];
+    rules::sort(text, &rules, &mut order);
+    (rules, order)
 }
 
 fn is_ignored(text: &[u8], path: &[u8], is_dir: bool) -> bool {
-    Rules { text, rules: &parse(text) }.ignored(path, is_dir)
+    let (rules, order) = parse(text);
+    Rules { text, rules: &rules, order: &order }.ignored(path, is_dir)
 }
 
 struct Rng(u64);
@@ -70,12 +73,12 @@ fn path(r: &mut Rng) -> String {
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--table") {
         let table = std::fs::read(std::env::args().nth(2).expect("a table")).unwrap();
-        let rules = parse(&table);
+        let (rules, order) = parse(&table);
         let mut paths = vec![];
         std::io::Read::read_to_end(&mut std::io::stdin(), &mut paths).unwrap();
         for p in paths.split(|c| *c == 0).filter(|p| !p.is_empty()) {
             let is_dir = p.ends_with(b"/");
-            if (Rules { text: &table, rules: &rules }).ignored(p.strip_suffix(b"/").unwrap_or(p), is_dir) {
+            if (Rules { text: &table, rules: &rules, order: &order }).ignored(p.strip_suffix(b"/").unwrap_or(p), is_dir) {
                 std::io::stdout().write_all(&[p, b"\0"].concat()).unwrap();
             }
         }

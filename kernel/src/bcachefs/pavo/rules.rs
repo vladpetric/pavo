@@ -19,6 +19,8 @@ pub(super) struct Rule {
     len:      u32,
     /// Its first bytes that aren't wildcards: what it matches begins so
     literal:  u32,
+    /// Of those, up to the last slash: the directory all that it matches is in
+    dir:      u32,
     kind:     Kind,
     negated:  bool,
     dir_only: bool,
@@ -47,7 +49,7 @@ pub(super) fn parse_line(text: &[u8], pos: &mut usize) -> Option<Rule> {
     *pos = end + 1;
 
     let rule = |start: usize, end: usize, kind| Rule {
-        start: start as u32, len: (end - start) as u32, literal: 0, kind, negated: false, dir_only: false, path: true,
+        start: start as u32, len: (end - start) as u32, literal: 0, dir: 0, kind, negated: false, dir_only: false, path: true,
     };
     if start < end && text[start] == b'=' {
         return (start + 1 < end).then(|| rule(start + 1, end, Kind::Tracked));
@@ -86,7 +88,28 @@ pub(super) fn parse_line(text: &[u8], pos: &mut usize) -> Option<Rule> {
     } else {
         Kind::Glob
     };
-    Some(Rule { literal: literal.unwrap_or(pattern.len()) as u32, negated, dir_only, path, ..rule(start, end, kind) })
+    let literal = literal.unwrap_or(pattern.len());
+    let dir = pattern[..literal].iter().rposition(|c| *c == b'/').map_or(0, |slash| slash + 1);
+    Some(Rule { literal: literal as u32, dir: dir as u32, negated, dir_only, path, ..rule(start, end, kind) })
+}
+
+/// @order, as long as @rules, made the order that a table finds them in: by
+/// directory, and in one, the last first. A tree has a thousand rules, and a
+/// path few that could be its.
+pub(super) fn sort(text: &[u8], rules: &[Rule], order: &mut [u32]) {
+    for (i, o) in order.iter_mut().enumerate() {
+        *o = i as u32;
+    }
+    order.sort_unstable_by(|a, b| {
+        let dir = |i: u32| rules[i as usize].dir(text);
+        dir(*a).cmp(dir(*b)).then(b.cmp(a))
+    });
+}
+
+impl Rule {
+    fn dir<'a>(&self, text: &'a [u8]) -> &'a [u8] {
+        &text[self.start as usize..][..self.dir as usize]
+    }
 }
 
 /// @line's length without the spaces at its end, unless they're escaped.
@@ -127,6 +150,8 @@ fn never(name: &[u8], top: bool) -> bool {
 pub(super) struct Rules<'a> {
     pub(super) text:  &'a [u8],
     pub(super) rules: &'a [Rule],
+    /// sort()'s
+    pub(super) order: &'a [u32],
 }
 
 impl Rules<'_> {
@@ -171,22 +196,41 @@ impl Rules<'_> {
         all
     }
 
-    /// By a pattern that matches @path itself, whose last component is @name.
+    /// By a pattern that matches @path itself, whose last component is @name:
+    /// the last one that does says.
     fn excluded(&self, path: &[u8], name: &[u8], is_dir: bool) -> bool {
-        self.rules.iter().rev()
-            .find(|r| {
-                if r.kind == Kind::Tracked || r.dir_only && !is_dir {
-                    return false;
+        let mut last: Option<u32> = None;
+        // those of the root, then of each directory it's in
+        let mut dir = 0;
+        loop {
+            let first = self.order.partition_point(|i| self.rules[*i as usize].dir(self.text) < &path[..dir]);
+            for i in &self.order[first..] {
+                let r = &self.rules[*i as usize];
+                if r.dir(self.text) != &path[..dir] || last.is_some_and(|last| last > *i) {
+                    break;
                 }
-                let (pattern, text) = (self.pattern(r), if r.path { path } else { name });
-                match r.kind {
-                    Kind::Exact  => pattern == text,
-                    Kind::Suffix => text.ends_with(&pattern[1..]),
-                    // most rules are of another directory
-                    _ => text.starts_with(&pattern[..r.literal as usize]) && glob(pattern, text),
+                if self.matches(r, path, name, is_dir) {
+                    last = Some(*i);
+                    break;
                 }
-            })
-            .is_some_and(|r| !r.negated)
+            }
+            match path[dir..].iter().position(|c| *c == b'/') {
+                Some(slash) => dir += slash + 1,
+                None => return last.is_some_and(|i| !self.rules[i as usize].negated),
+            }
+        }
+    }
+
+    fn matches(&self, r: &Rule, path: &[u8], name: &[u8], is_dir: bool) -> bool {
+        if r.kind == Kind::Tracked || r.dir_only && !is_dir {
+            return false;
+        }
+        let (pattern, text) = (self.pattern(r), if r.path { path } else { name });
+        match r.kind {
+            Kind::Exact  => pattern == text,
+            Kind::Suffix => text.ends_with(&pattern[1..]),
+            _ => text.starts_with(&pattern[..r.literal as usize]) && glob(pattern, text),
+        }
     }
 
     /// Whether git tracks @path, or something in it.

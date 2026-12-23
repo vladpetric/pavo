@@ -36,7 +36,7 @@ use crate::util::alloc::{kbox_new, kbox_pin_init, KBox, KVmalloc, Vec};
 use crate::util::errno::{errptr_to_result, ret_to_result_void, Errno};
 
 use super::inode::{class_of, content_slot, pin_of, ram_dir_slot};
-use super::rules::{parse_line, Dir, Rule, Rules, TEXT_MAX};
+use super::rules::{parse_line, sort, Dir, Rule, Rules, TEXT_MAX};
 use super::{lower_dentry, PavoFs};
 
 /// In the inode number of what's in RAM: the two filesystems number theirs
@@ -53,6 +53,7 @@ pub(super) struct Table {
     number: u64,
     text:  Vec<u8, KVmalloc>,
     rules: Vec<Rule, KVmalloc>,
+    order: Vec<u32, KVmalloc>,
 }
 
 impl Table {
@@ -77,7 +78,8 @@ impl Table {
             unsafe { core::slice::from_raw_parts(buf.0.cast(), len as usize) }
         };
 
-        let mut t = Table { number: 1, text: Vec::with_capacity_in(bytes.len(), KVmalloc)?, rules: Vec::new_in(KVmalloc) };
+        let mut t = Table { number: 1, text: Vec::with_capacity_in(bytes.len(), KVmalloc)?, rules: Vec::new_in(KVmalloc),
+                            order: Vec::new_in(KVmalloc) };
         for b in bytes {
             t.text.push(*b)?;
         }
@@ -87,11 +89,15 @@ impl Table {
                 t.rules.push(r)?;
             }
         }
+        for _ in 0..t.rules.len() {
+            t.order.push(0)?;
+        }
+        sort(&t.text, &t.rules, &mut t.order);
         Ok(t)
     }
 
     fn rules(&self) -> Rules<'_> {
-        Rules { text: &self.text, rules: &self.rules }
+        Rules { text: &self.text, rules: &self.rules, order: &self.order }
     }
 
     /// Whether it says what @other does.
