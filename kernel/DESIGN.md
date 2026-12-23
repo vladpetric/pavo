@@ -180,6 +180,45 @@ Tests: `kernel/tests/rules` (the table against `git check-ignore`),
 `kmod-spill-crash.sh`: 100 crashes in an unmount, no file damaged, which without
 the sync some are within 13.
 
+## Step 2, measured
+
+VM 1, 20 CPUs, NVMe, each filesystem new and with its defaults, PAVO over ext4;
+`bench.sh`, mean seconds of 3 interleaved rounds (2026-12-23). The file work is
+in an ignored directory. `io-metrics.py` has the rest, for each step.
+
+| | ext4 | XFS | ZFS | PAVO |
+|---|---|---|---|---|
+| Linux build | 99.1 | 99.1 | 101.9 | 99.2 |
+| the same from a warm compiler cache | 16.4 | 16.4 | 18.8 | 16.3 |
+| ... MiB written by it, and the sync after | 653 | 709 | 328 | 56 |
+| ... unmount, which writes the outputs | | | | 1.3 |
+| copy 82,000 files, and sync | 5.3 | 10.9 | 6.3 | 2.9 |
+| append to each | 2.1 | 2.0 | 3.5 | 1.8 |
+| delete them | 1.7 | 4.9 | 3.2 | 1.3 |
+| 5,000 files, each fsynced | 2.1 | 1.8 | 1.9 | 0.14 |
+| stat them all | 0.29 | 0.28 | 0.39 | 0.30 |
+| read them all | 0.25 | 0.24 | 0.31 | 0.24 |
+| git checkout, there | 4.0 | 9.5 | 6.8 | 4.8 |
+| git checkout, back | 4.2 | 10.1 | 5.7 | 4.8 |
+
+From one traced round (its own times are longer), microseconds, p50 / p99:
+
+| | ext4 | XFS | ZFS | PAVO |
+|---|---|---|---|---|
+| cached build: open | 2.8 / 14 | 3.1 / 15 | 3.3 / 16 | 3.6 / 15 |
+| cached build: read | 1.3 / 10 | 1.4 / 10 | 5.6 / 23 | 1.3 / 10 |
+| cached build: all file calls and faults, s | 52.8 | 55.0 | 87.3 | 56.4 |
+| ... of it waiting, s | 4.4 | 4.7 | 6.4 | 4.3 |
+| delete: unlink | 16 / 49 | 29 / 295 | 33 / 74 | 8 / 41 |
+| fsync | 246 / 721 | 295 / 655 | 360 / 459 | 0.8 / 2.3 |
+| checkout: open | 4.6 / 18 | 11 / 98 | 6.7 / 45 | 5.6 / 41 |
+
+So the disk is not what a build waits for, on any of them: what counts is the CPU
+time of a call, and PAVO's extra is in open. Its checkout is slower than ext4's in
+open (0.89 s against 0.46), unlink and stat, each done in two layers. XFS's
+checkout takes twice ext4's CPU time in user space too, in all rounds: not
+explained.
+
 ## What is compared
 
 PAVO, from here on, is this module: ignored files in RAM, with NVMe behind it.
