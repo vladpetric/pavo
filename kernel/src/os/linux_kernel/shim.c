@@ -769,6 +769,12 @@ void rust_pavo_got_on(void)
 	WRITE_ONCE(pavo_got_on, jiffies);
 }
 
+/* @dir locked before what's in it is, for lockdep to know which is which */
+void rust_inode_lock_parent(struct inode *dir)
+{
+	inode_lock_nested(dir, I_MUTEX_PARENT);
+}
+
 /* The worker waits for others, till it says that it doesn't */
 void rust_pavo_waits(bool waits)
 {

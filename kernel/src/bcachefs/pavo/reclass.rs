@@ -47,6 +47,15 @@ impl Lock {
         unsafe { c::inode_lock(inode) };
         Lock(inode)
     }
+
+    /// Of a directory something in which is locked next.
+    ///
+    /// # Safety
+    /// As new()'s.
+    unsafe fn parent(dir: *mut c::inode) -> Self {
+        unsafe { c::rust_inode_lock_parent(dir) };
+        Lock(dir)
+    }
 }
 
 impl Drop for Lock {
@@ -131,7 +140,7 @@ unsafe fn one(sb: &SuperBlock<PavoFs>, fs: &PavoFs, ram: &Ram, dir: *mut c::inod
             return Ok(None);
         }
 
-        let _dir_lock = Lock::new(dir);
+        let _dir_lock = Lock::parent(dir);
         let _lock = Lock::new(inode);
         let c = child.as_ptr();
         // another may have moved or removed it, before the locks

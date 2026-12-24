@@ -16,7 +16,7 @@ if [ "$(findmnt -nro MAJ:MIN | grep -cx "$dev")" -gt 1 ]; then exec umount -i "$
 tries=0
 until why=$(mount -i -o remount,ro "$at" 2>&1); do
     case $why in *busy*) ;; *) break ;; esac
-    tries=$((tries + 1)); [ $tries -lt 10 ] || break
+    tries=$((tries + 1)); [ $tries -lt 30 ] || break
     sleep .1
 done
 case ,$(findmnt -nro FS-OPTIONS -M "$at"), in *,ro,*) ;; *)

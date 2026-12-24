@@ -21,7 +21,7 @@ def in_ram(p):
     finally: os.close(fd)
 def attrs(p): s = os.stat(p); return s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns, s.st_nlink
 def until(what, f, seconds=20):
-    end = time.time() + seconds
+    end = time.time() + seconds * float(os.environ.get("KMOD_SLOW", 1))
     while not f():
         assert time.time() < end, what() if callable(what) else what
         time.sleep(.2)

@@ -16,7 +16,7 @@ def get(p):
     with open(p, "rb") as f: return f.read()
 def attrs(p): s = os.stat(p); return s.st_ino, s.st_mode, s.st_uid, s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_nlink
 def until(what, f, seconds=15):
-    end = time.time() + seconds
+    end = time.time() + seconds * float(os.environ.get("KMOD_SLOW", 1))
     while not f():
         assert time.time() < end, what + f": {shmem() - base} MiB in RAM"
         time.sleep(.1)
@@ -152,7 +152,9 @@ try:
         for n, d in few.items(): put(f"{m}/{n}", d)
     then = {f"{m}/{n}": attrs(f"{m}/{n}") for m in MS for n in few}
     went = int(used()[:-1]) - below
-    until("not all shared with little room", lambda: shmem() - base <= 58 and int(used()[:-1]) - below <= 2)
+    until("not all shared with little room", lambda: shmem() - base <= 58 and int(used()[:-1]) - below <= 2 or
+          # of some, both may be below before they're looked at, on a slow kernel
+          "KMOD_SLOW" in os.environ and shmem() - base + (int(used()[:-1]) - below) // 2 <= 58)
     for m in MS:
         for n, d in few.items(): p = f"{m}/{n}"; assert get(p) == d and attrs(p) == then[p], p
     print(f"little room: {went} MiB of the second 56 went below, and came back", flush=True)

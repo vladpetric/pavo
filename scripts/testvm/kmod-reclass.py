@@ -112,7 +112,7 @@ try:
     sh(tools + "/mount.pavofs", L, M, "-o", "size=64M"); watch = True; took = []
     def soon(what, *ps):
         t = time.time()
-        while not all(below(p) for p in ps): assert time.time() - t < 10, (what, subprocess.run(["journalctl", "-u", "pavo-rules", "-n", "5", "-o", "cat"], capture_output=True, text=True).stdout); time.sleep(.005)
+        while not all(below(p) for p in ps): assert time.time() - t < 10 * float(os.environ.get("KMOD_SLOW", 1)), (what, subprocess.run(["journalctl", "-u", "pavo-rules", "-n", "5", "-o", "cat"], capture_output=True, text=True).stdout); time.sleep(.005)
         took.append(time.time() - t)
     put(M + "/notes.dat", b"work"); put(M + "/forced.dat", b"work"); put(M + "/x.dat", b"x"); time.sleep(.5); assert not below("notes.dat")
     git("add", "-f", "forced.dat"); soon("git add -f", "forced.dat"); assert not below("notes.dat")

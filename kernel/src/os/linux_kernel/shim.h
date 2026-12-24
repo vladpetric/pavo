@@ -113,6 +113,7 @@ void rust_pavo_room(bool none);
 void rust_pavo_got_on(void);
 bool rust_pavo_short(void);
 void rust_pavo_waits(bool waits);
+void rust_inode_lock_parent(struct inode *dir);
 struct pavo_touched;
 struct pavo_touched *rust_pavo_touched_new(dev_t dev);
 void rust_pavo_touched_free(struct pavo_touched *t);

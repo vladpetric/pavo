@@ -37,10 +37,10 @@ PY
     # the first of each size isn't cut, but timed
     began=$(date +%s%N)
     if [[ -z ${took[$size]:-} ]]; then
-        umount "$D/m"; took[$size]=$(($(date +%s%N) - began))
+        umount -i "$D/m"; took[$size]=$(($(date +%s%N) - began))
         u=
     else
-        umount "$D/m" & u=$!
+        umount -i "$D/m" & u=$!
         sleep "$(awk -v r=$RANDOM -v t="${took[$size]}" 'BEGIN { print r / 32768 * t / 1e9 }')"
     fi
     dmsetup suspend --noflush --nolockfs "$N"; cp --sparse=always "$D/img" "$D/crash"; dmsetup resume "$N"
