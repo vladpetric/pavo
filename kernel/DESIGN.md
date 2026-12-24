@@ -274,6 +274,18 @@ both; it was 3.6. The build took 17.4 s before, 16.9 after, and 16.6 on ext4. Th
 checkouts hardly change (4.6 and 4.7 s, to ext4's 3.9 and 4.1): theirs is the
 creating and deleting, in two layers.
 
+### Folios
+
+The tmpfs is mounted with huge=within_size: its folios are as large as the file
+has room for, as those of the disk filesystems are. With tmpfs's default, 4 KiB,
+microseconds, VM 2:
+
+| | ext4 | 4 KiB | now |
+|---|---|---|---|
+| write 1 MiB | 168 | 394 | 54 |
+| read 1 MiB | 78 | 155 | 76 |
+| fault in each page of a map | 0.04 | 0.23 | 0.04 |
+
 ### With little RAM
 
 `kmod-overflow.py`: threads that change files four times as big as the RAM layer

@@ -257,6 +257,10 @@ impl LowerMnt {
             // names aren't limited: what doesn't fit is contents, which can go
             // elsewhere
             .and_then(|()| set(c"nr_inodes", c"0"))
+            // in folios as large as a file has room for, as disk filesystems do: with
+            // 4 KiB ones, tmpfs's default, reading, writing and faulting in take
+            // two to seven times as long. A kernel without them has no option
+            .map(|()| { let _ = set(c"huge", c"within_size"); })
             .and_then(|()| or_err(unsafe { c::fc_mount_longterm(fc) }));
         unsafe { c::put_fs_context(fc) };
         mnt
