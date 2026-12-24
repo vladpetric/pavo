@@ -1,4 +1,4 @@
-# shellcheck shell=bash
+# shellcheck shell=bash disable=SC2086 # $TRIPLE
 # Plasma and all that it needs, in the order they build; for build.sh.
 
 kde_environment() {
@@ -84,8 +84,8 @@ gcc_specs() {
     "$T/bin/gcc" -dumpspecs |
         sed "/^\*link:/{n;s|^|-rpath $P/lib/. -rpath $T/lib64/. |}" > "$T/lib/gcc/$TRIPLE/16.2.0/specs"
     # LIBRARY_PATH comes before this distribution's libraries only by this name
-    mkdir -p "$P/lib"
-    ln -s lib "$P/lib64"
+    mkdir -p "$P"/{bin,include,lib,share}
+    ln -sfn lib "$P/lib64"
 }
 tool() { local n=$1; shift; "$S/$n/configure" -q --build=$TRIPLE --prefix="$T" --disable-nls "$@"; make; make_install; }
 ninja_() {
@@ -305,7 +305,7 @@ build_libraries() {
 
 build_qt() {
     local s=(); local f
-    for f in zlib png jpeg freetype harfbuzz pcre2 sqlite doubleconversion textmarkdownreader; do s+=(-DQT_FEATURE_system_$f=ON); done
+    for f in zlib png jpeg freetype harfbuzz pcre2 sqlite doubleconversion textmarkdownreader; do s+=("-DQT_FEATURE_system_$f=ON"); done
     qt qtbase "${s[@]}" -DQT_FEATURE_openssl_linked=ON -DQT_FEATURE_xcb=ON -DQT_FEATURE_xcb_xlib=ON -DQT_FEATURE_icu=ON \
         -DQT_FEATURE_glib=ON -DQT_FEATURE_dbus_linked=ON -DQT_FEATURE_eglfs=ON -DQT_FEATURE_libinput=ON \
         -DQT_FEATURE_vulkan=ON -DQT_FEATURE_journald=OFF -DQT_FEATURE_cups=ON -DQT_FEATURE_gtk3=OFF

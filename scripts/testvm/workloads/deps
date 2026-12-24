@@ -111,7 +111,7 @@ libinput: mtdev libwacom
 libei: libxkbcommon libevdev
 xkbcomp: libxkbfile
 libtirpc:
-xwayland: libgcrypt pixman libXfont2 libxkbfile libxcvt xkeyboard-config libepoxy
+xwayland: libgcrypt pixman libXfont2 libxkbfile libxcvt libepoxy libei
 alsa-lib:
 libogg:
 libvorbis: libogg
@@ -218,7 +218,7 @@ kded: kdbusaddons kcrash kservice
 kfilemetadata: taglib exiv2 karchive kcodecs kconfig kcoreaddons ki18n
 baloo: lmdb kidletime kio kfilemetadata
 prison: qrencode libdmtx zxing-cpp qtvirtualkeyboard extra-cmake-modules
-purpose: kio kirigami
+purpose: prison kcmutils kirigami
 qqc2-desktop-style: kiconthemes kirigami
 ktexteditor: editorconfig sonnet syntax-highlighting kauth kparts
 kimageformats: qtvirtualkeyboard karchive

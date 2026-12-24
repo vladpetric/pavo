@@ -66,7 +66,7 @@ tree() { # SET DIR
         [[ -e $f ]] || die "no $f: fetch first"
         mkdir -p "$2/src/$name"
         # shellcheck disable=SC2086
-        tar -C "$2/src/$name" --no-same-owner -xf "$f" --strip-components=1 ${only:+--wildcards "*/$only"}
+        tar -C "$2/src/$name" --no-same-owner -xf "$f" --strip-components=1 ${only:+--wildcards --no-wildcards-match-slash "*/$only"}
         # what cargo wants beside a crate that it doesn't download
         [[ $name != vendor/* ]] || printf '{"files":{},"package":"%s"}' "$sha" > "$2/src/$name/.cargo-checksum.json"
         for patch in "$data/patches/$name"-*.patch; do
@@ -112,7 +112,10 @@ case ${1:-} in
         [[ -z ${VCACHE_DIR:-} ]] || { mkdir -p "$VCACHE_DIR"; VCACHE_DIR=$(realpath "$VCACHE_DIR"); }
         inside "$2" build "$1" "${3:-$(nproc)}" ;;
     check) inside "$2" check-inside ;;
-    build | one | check-inside | run) . "$data/build.sh"; "do_${1%-inside}" "${@:2}" ;;
+    build | one | check-inside | run)
+        # shellcheck source=workloads/build.sh
+        . "$data/build.sh"
+        "do_${1%-inside}" "${@:2}" ;;
     sh) d=$2; shift 2; inside "$d" run "$@" ;; # a command as the build runs them
     clean) rm -rf "${2:?}/build" "$2/prefix" "$2/log" ;;
     *) sed -n '2,/^set /p' "$0" | sed '/^set /d; s/^# \{0,1\}//' >&2; exit 2 ;;

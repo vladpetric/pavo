@@ -4,8 +4,9 @@
 deps.py DIR, where DIR has been built with SERIAL set. A file in DIR/prefix is
 from the module during whose build it was made (its ctime). A module needs those
 whose files are in what its build has written down: make's and ninja's
-dependencies, CMake's inputs, configure's and meson's results. The compiler's and
-the other tools' are not here (they are written by hand): all else needs them all.
+dependencies, CMake's inputs and what it said that it found, configure's and
+meson's results. The compiler's and the other tools' are not here (they are
+written by hand): all else needs them all.
 """
 import bisect
 import os
@@ -59,6 +60,10 @@ for m in order:
                 found.add(owners.get(p) or (owner(os.path.realpath(p)) if os.path.isfile(p) else None))
             if f != "config.log":  # there, what was only tried, too
                 found |= {libs.get(x) for x in re.findall(rb"(?<![\w-])-l([\w+.-]+)", data)}
+    # QML modules: looked for, but in no file that is a target's input
+    with open(f"{root}/log/{m}.log", encoding="utf-8", errors="replace") as h:
+        for q in re.findall(r"^-- Found (\S+)-QMLModule: TRUE", h.read(), re.M):
+            found.add(owner(f"{prefix}/usr/qml/{q.replace('.', '/')}/qmldir"))
     needs[m] = found - {None, m}
 
 # without what comes with another one's

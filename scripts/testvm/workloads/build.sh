@@ -1,10 +1,12 @@
 # shellcheck shell=bash
 # The builds themselves, for workloads.sh, which sources this in the namespace
 # where the work tree is at $W.
+# shellcheck disable=SC2154 # self, data: its variables
 S=$W/src B=$W/build L=$W/log
 T=$W/prefix/tools # the compiler, and other programs that build
 P=$W/prefix/usr   # what they build
 TRIPLE=x86_64-pc-linux-gnu
+# shellcheck source=workloads/kde.sh
 . "$data/kde.sh"
 
 environment() {
@@ -58,7 +60,7 @@ run_module() {
 # With SERIAL, one after the other.
 makefile() {
     local -A deps
-    local m d prev= tools=
+    local m d prev='' tools=''
     while IFS=: read -r m d; do deps[$m]=$d; done < <(grep -v '^#' "$data/deps")
     echo "all:$(printf ' .done/%s' "${modules[@]}")"
     for m in "${modules[@]}"; do
@@ -111,7 +113,7 @@ build_gcc() {
 }
 
 # make install, one thing at a time: many can't do it otherwise
-make_install() { env -u MAKEFLAGS -u MFLAGS make install "$@"; }
+make_install() { env -u MAKEFLAGS -u MFLAGS make install; }
 
 each_module() { # SET
     modules=()
