@@ -237,6 +237,15 @@ open (0.89 s against 0.46), unlink and stat, each done in two layers. XFS's
 checkout takes twice ext4's CPU time in user space too, in all rounds: not
 explained.
 
+### Not safe yet: rules that change
+
+The table is made at the mount, by `ignore-rules.py`: nothing makes a new one when a
+.gitignore or the index changes. Till then a new file goes where the old rules say. And
+a remount with a new table leaves what's in RAM there, a file that isn't ignored any
+more, or that `git add -f` has made a tracked one, till the unmount: a crash loses it,
+though git cares about it. Before PAVO is used for work, a new table has to come by
+itself, and what it says is persistent has to go below, durably.
+
 ### Big builds
 
 GCC 16.2 (15,000 files, 2.1 GiB) and KDE Plasma 6.8 with Qt 6.12 and all below it,
