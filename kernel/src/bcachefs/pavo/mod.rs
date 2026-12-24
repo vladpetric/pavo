@@ -24,6 +24,7 @@
 
 mod content;
 mod dir;
+mod evict;
 mod file;
 mod fs_type;
 mod inode;

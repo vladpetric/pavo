@@ -31,7 +31,7 @@ use crate::util::errno::{Errno, errptr_to_result, loff_to_result, ret_to_result_
 use crate::util::ffi::{c_char, c_long, c_void};
 
 use super::content::{self, content, content_inode, Reading};
-use super::inode::refresh;
+use super::inode::{maps_of, refresh};
 use super::ram::{self, ram_dir};
 use super::{fs_of, lower_dentry, share};
 
@@ -249,7 +249,7 @@ unsafe fn overflowed(file: *mut c::file, e: Errno) -> bool {
     if ram::is_full(e) {
         share::full();
     }
-    ram::is_full(e) && unsafe { content::overflow(fs_of((*file).f_inode), dentry_of(file), false) }.is_ok()
+    ram::is_full(e) && unsafe { content::overflow(fs_of((*file).f_inode), (*file).f_inode, lower_dentry(dentry_of(file)), false) }.is_ok()
 }
 
 /// The file below @file, which has any flags fcntl(2) has changed in @file
@@ -668,7 +668,7 @@ impl StackFileOps for DataFile {
                 // its lock comes before mmap's elsewhere, so it's not waited for
                 if ram.mnt.has(content(dentry)) && holes + SPARE > content::room(&ram.mnt) && c::rust_inode_trylock(inode)
                 {
-                    let _ = content::overflow(fs_of(inode), dentry, true);
+                    let _ = content::overflow(fs_of(inode), inode, lower_dentry(dentry), true);
                     c::inode_unlock(inode);
                 }
             }
@@ -686,16 +686,20 @@ impl StackFileOps for DataFile {
                     c::rust_pavo_nap();
                 }
             }
-            let _reading = Reading::start();
-            if let Some(o) = share::object(inode) {
-                let fs = fs_of(inode);
-                let mnt = fs.mnt_of(o.dentry());
-                // the mapping holds it
-                let real = opened(c::backing_file_open(file, flags_below(file), &mnt.path(o.dentry()), fs.lower.cred()))?;
-                return ret_to_result_void(c::backing_file_mmap(real.0.as_ptr(), vma, &mut ctx(file)));
-            }
-            let real = real(file)?;
-            ret_to_result_void(c::backing_file_mmap(real, vma, &mut ctx(file)))
+            // it's Reading only once it needn't wait: who it would wait for waits
+            // for readers
+            let map = || {
+                let _reading = Reading::start();
+                if let Some(o) = share::object(inode) {
+                    let fs = fs_of(inode);
+                    let mnt = fs.mnt_of(o.dentry());
+                    // the mapping holds it
+                    let real = opened(c::backing_file_open(file, flags_below(file), &mnt.path(o.dentry()), fs.lower.cred()))?;
+                    return ret_to_result_void(c::backing_file_mmap(real.0.as_ptr(), vma, &mut ctx(file)));
+                }
+                ret_to_result_void(c::backing_file_mmap(real(file)?, vma, &mut ctx(file)))
+            };
+            if c::rust_vma_may_write_shared(vma) { maps_of(inode).make(map) } else { map() }
         }
     }
 

@@ -292,7 +292,7 @@ impl<'a> Spill<'a> {
     }
 }
 
-fn name(of: &[u8]) -> c::qstr {
+pub(super) fn name(of: &[u8]) -> c::qstr {
     qstr(OsStr::from_bytes(of))
 }
 

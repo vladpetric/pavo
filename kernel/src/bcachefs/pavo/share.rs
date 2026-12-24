@@ -43,7 +43,7 @@ use super::content::{self, content_inode, Reading};
 use super::fs_of;
 use super::inode::{content_slot, lower_inode, refresh, share_of};
 use super::ram::{self, Ram};
-use super::{reflink, PavoFs};
+use super::{evict, lower_dentry, reflink, PavoFs};
 
 pub(super) type Id = [u8; 32];
 
@@ -172,6 +172,8 @@ struct Table {
     below: [Vec<(Id, *mut c::super_block, Handle)>; BUCKETS],
     /// The filesystems below, and how many mounts are over each
     disks: Vec<(*mut c::super_block, usize)>,
+    /// Our mounts with a RAM layer
+    rams:  Vec<*mut c::super_block>,
     /// Files to look at, held, the oldest first: from @next on, and None for
     /// one that's been deleted since
     late:  Vec<Option<Late>>,
@@ -182,13 +184,15 @@ const BUCKETS: usize = 4096;
 /// How long a file is left alone after its last writer is gone: but not if
 /// there's LITTLE room.
 const WAIT_MS: u64 = 2000;
+/// How often there's a look at how much room and memory is left, at least.
+const TICK_MS: u32 = 1000;
 /// Less than an eighth of RAM's limit is left, or was a moment ago.
 static LITTLE: AtomicBool = AtomicBool::new(false);
 
 struct Global(UnsafeCell<Table>);
 // SAFETY: used by with_table() alone, under its lock
 unsafe impl Sync for Global {}
-static TABLE: Global = Global(UnsafeCell::new(Table { names: [const { Vec::new() }; BUCKETS], below: [const { Vec::new() }; BUCKETS], disks: Vec::new(), late: Vec::new(), next: 0 }));
+static TABLE: Global = Global(UnsafeCell::new(Table { names: [const { Vec::new() }; BUCKETS], below: [const { Vec::new() }; BUCKETS], disks: Vec::new(), rams: Vec::new(), late: Vec::new(), next: 0 }));
 
 fn with_table<R>(f: impl FnOnce(&mut Table) -> R) -> R {
     unsafe {
@@ -362,7 +366,7 @@ pub(super) unsafe fn own_locked(inode: *mut c::inode, dentry: *mut c::dentry) ->
             if !last(o) {
                 // who has it mapped would see what's written
                 if c::rust_mapping_mapped((*content_inode(inode)).i_mapping) || rehouse(ram, o).is_err() {
-                    return content::overflow(fs, dentry, false);
+                    return content::overflow(fs, inode, lower_dentry(dentry), false);
                 }
                 share.object.store(null_mut(), Release);
                 c::rust_pavo_synchronize();
@@ -389,7 +393,7 @@ pub(super) unsafe fn own_locked(inode: *mut c::inode, dentry: *mut c::dentry) ->
             // it goes on below, then, from the object
             Err(e) if ram::is_full(e) && content_slot(inode).load(Acquire).is_null() => {
                 punch(fs, inode);
-                return content::overflow(fs, dentry, false);
+                return content::overflow(fs, inode, lower_dentry(dentry), false);
             }
             Err(e) => return Err(e),
         }
@@ -437,6 +441,14 @@ unsafe fn rehouse(ram: &Ram, object: NonNull<Object>) -> Result<(), Errno> {
         c::fput(was);
         Ok(())
     }
+}
+
+/// Whether files other than @inode have the object that it has.
+///
+/// # Safety
+/// @inode is ours, and locked.
+pub(super) unsafe fn has_others(inode: *mut c::inode) -> bool {
+    unsafe { share_of(inode).object.load(Acquire).as_ref() }.is_some_and(|o| o.users.load(Relaxed) > 1)
 }
 
 /// @f, which changes the data of the file below that's @inode's own, but not
@@ -593,6 +605,7 @@ pub(super) unsafe fn unwanted(inode: *mut c::inode) {
 /// Its run: what's due looked at.
 unsafe extern "C" fn work() {
     unsafe {
+        let mut looked = 0u32;
         loop {
             c::rust_pavo_sharing_lock();
             let next = with_table(|t| t.next());
@@ -604,15 +617,46 @@ unsafe extern "C" fn work() {
                 }
                 c::iput(inode.as_ptr());
             }
+            // now and then, too, if files come faster than they're looked at
+            looked += 1;
+            let more = (next.is_err() || looked % 64 == 0) && make_room() || next.is_ok();
             c::rust_pavo_sharing_unlock();
-            if let Err(wait) = next {
-                if wait > 0 {
-                    c::rust_pavo_share_later(Some(work), wait as u32);
+            if let (Err(wait), false) = (next, more) {
+                let mounted = with_table(|t| !t.rams.is_empty());
+                if wait > 0 || mounted {
+                    c::rust_pavo_share_later(Some(work), if wait == 0 { TICK_MS } else { TICK_MS.min(wait as u32) });
                 }
                 return;
             }
             c::bch2_cond_resched();
         }
+    }
+}
+
+/// What sharing hasn't made room for goes below, if there's too little. Whether
+/// something did.
+///
+/// # Safety
+/// The worker's lock is held.
+unsafe fn make_room() -> bool {
+    unsafe {
+        // nobody is unmounted while they are used
+        let mut mounts: Vec<*mut c::super_block> = Vec::new();
+        with_table(|t| for sb in t.rams.iter() {
+            // one left out is looked at next time
+            let _ = mounts.push(*sb);
+        });
+        let Some(ram) = mounts.first().and_then(|sb| {
+            crate::os::super_block::SuperBlock::<PavoFs>::from_raw(*sb).data().ram.as_ref()
+        }) else { return false };
+        let bytes = evict::wanted(ram);
+        if bytes == 0 {
+            return false;
+        }
+        // if all of it is in use, not again till the next tick
+        let moved = evict::evict(&mounts, bytes).unwrap_or(0);
+        LITTLE.store(content::little_room(&ram.mnt), Relaxed);
+        moved >= bytes / 2
     }
 }
 
@@ -808,21 +852,28 @@ impl Drop for Paused {
     }
 }
 
-/// A mount is made over @below.
-pub(super) fn mounting(below: *mut c::super_block) -> Result<(), Errno> {
-    with_table(|t| match t.disks.iter_mut().find(|(s, _)| *s == below) {
+/// @sb is mounted over @below.
+pub(super) fn mounting(sb: *mut c::super_block, below: *mut c::super_block, in_ram: bool) -> Result<(), Errno> {
+    let counted: Result<(), Errno> = with_table(|t| match t.disks.iter_mut().find(|(s, _)| *s == below) {
         Some((_, n)) => {
             *n += 1;
             Ok(())
         }
         None => Ok(t.disks.push((below, 1))?),
-    })
+    });
+    counted?;
+    if in_ram {
+        with_table(|t| t.rams.push(sb))?;
+        unsafe { c::rust_pavo_share_later(Some(work), TICK_MS) };
+    }
+    Ok(())
 }
 
 /// @sb is being unmounted: nothing here holds an inode of it any more, or finds
 /// one, nor a file on @below, which it was over, if no other mount is.
 pub(super) fn unmounting(sb: *mut c::super_block, below: *mut c::super_block) {
     let _paused = pause();
+    with_table(|t| t.rams.retain(|s| *s != sb));
     let mut at = 0;
     loop {
         // iput() evicts, which takes the lock

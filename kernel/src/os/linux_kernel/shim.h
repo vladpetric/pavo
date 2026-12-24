@@ -109,6 +109,7 @@ void rust_pavo_share_later(void (*fn)(void), unsigned int ms);
 void rust_pavo_share_now(void (*fn)(void));
 void rust_pavo_share_stop(void);
 void rust_pavo_nap(void);
+void rust_pavo_memory(u64 *available, u64 *all);
 void rust_inode_has_no_xattr(struct inode *inode);
 void rust_mark_inode_dirty(struct inode *inode);
 u64 rust_ms(void);

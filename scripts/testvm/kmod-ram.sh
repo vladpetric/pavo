@@ -176,7 +176,10 @@ def reader():
         got = os.pread(early, 5, 0)
         if got != b"start": bad.append(got)
         end = os.fstat(early).st_size
-        if end > 65536 and os.pread(early, 65536, end - 65536) != block: bad.append("end")
+        # a write can be seen half done; before the first is, there's the hole
+        if end >= 131072:
+            got = os.pread(early, 65536, end - 65536)
+            if got != block: bad.append((end, len(got), got[:4], got[-4:]))
 ts = [threading.Thread(target=reader) for _ in range(4)]
 for t in ts: t.start()
 os.lseek(fd, 65536, 0) # a hole first

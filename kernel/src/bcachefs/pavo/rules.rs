@@ -100,10 +100,36 @@ pub(super) fn sort(text: &[u8], rules: &[Rule], order: &mut [u32]) {
     for (i, o) in order.iter_mut().enumerate() {
         *o = i as u32;
     }
-    order.sort_unstable_by(|a, b| {
+    heapsort(order, |a, b| {
         let dir = |i: u32| rules[i as usize].dir(text);
-        dir(*a).cmp(dir(*b)).then(b.cmp(a))
+        dir(*a).cmp(dir(*b)).then(b.cmp(a)).is_lt()
     });
+}
+
+/// @v sorted, by whether one is @less than another. core's own sort recurses,
+/// with frames that a kernel's stack has no room for.
+pub(super) fn heapsort<T>(v: &mut [T], less: impl Fn(&T, &T) -> bool) {
+    let sift = |v: &mut [T], mut at: usize, len: usize| loop {
+        let mut max = at;
+        for child in [2 * at + 1, 2 * at + 2] {
+            if child < len && less(&v[max], &v[child]) {
+                max = child;
+            }
+        }
+        if max == at {
+            return;
+        }
+        v.swap(at, max);
+        at = max;
+    };
+    let len = v.len();
+    for at in (0..len / 2).rev() {
+        sift(v, at, len);
+    }
+    for end in (1..len).rev() {
+        v.swap(0, end);
+        sift(v, 0, end);
+    }
 }
 
 impl Rule {

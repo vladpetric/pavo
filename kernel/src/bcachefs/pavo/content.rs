@@ -13,7 +13,7 @@
 //! so a file with one can't be moved.
 
 use core::ptr::{null_mut, NonNull};
-use core::sync::atomic::{AtomicPtr, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::*};
 
 use crate::c;
 use crate::os::lower::{self, no_idmap, Creating, LowerFile, LowerMnt, LowerRef};
@@ -21,7 +21,7 @@ use crate::os::posix_acl::{AclType, PosixAcl};
 use crate::util::alloc::{kbox_new, KBox, Vec};
 use crate::util::errno::{errptr_to_result, loff_to_result, ret_to_result_void, Errno};
 
-use super::inode::{content_slot, lower_inode, refresh};
+use super::inode::{content_slot, lower_inode, maps_of, refresh};
 use super::ram::{self, Home};
 use super::{lower_dentry, share, PavoFs};
 
@@ -104,22 +104,72 @@ impl Drop for Reading {
     }
 }
 
-/// The contents of @dentry's file, in RAM, moved below. EXDEV if a mapping
+/// Keeps shared mappings that can be written to off a file that's being moved:
+/// they'd be of the old one, and what's written through them lost. The kernel's
+/// own way, mapping_deny_writable(), is only good for those there are: it's our
+/// file that's asked when another is made, and not the one below.
+pub(super) struct Maps {
+    /// Being made
+    making: AtomicU32,
+    moving: AtomicBool,
+}
+
+impl Maps {
+    pub(super) fn new() -> Self {
+        Maps { making: AtomicU32::new(0), moving: AtomicBool::new(false) }
+    }
+
+    /// @f, which makes one, when the file isn't being moved: that takes no lock
+    /// that the caller has, as mmap's.
+    pub(super) fn make<R>(&self, f: impl FnOnce() -> R) -> R {
+        loop {
+            self.making.fetch_add(1, SeqCst);
+            if !self.moving.load(SeqCst) {
+                break;
+            }
+            self.making.fetch_sub(1, SeqCst);
+            unsafe { c::rust_pavo_nap() };
+        }
+        let r = f();
+        self.making.fetch_sub(1, SeqCst);
+        r
+    }
+
+    /// None is being made till this drops.
+    fn hold(&self) -> Held<'_> {
+        self.moving.store(true, SeqCst);
+        while self.making.load(SeqCst) != 0 {
+            unsafe { c::rust_pavo_nap() };
+        }
+        Held(self)
+    }
+}
+
+struct Held<'a>(&'a Maps);
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.0.moving.store(false, SeqCst);
+    }
+}
+
+/// The contents of the file @inode, in RAM, moved below. EXDEV if a mapping
 /// keeps them where they are; ENOSPC if there's no room there either.
 ///
 /// # Safety
-/// @dentry is ours, held, its inode locked. The caller isn't Reading; if it
+/// @inode is ours, held and locked, and @from what's below it, by its name in
+/// RAM. The caller isn't Reading; if it
 /// holds a lock that one who is may want, as mmap's is, it says it @cant_wait,
 /// and the RAM is freed later.
-pub(super) unsafe fn overflow(fs: &PavoFs, dentry: *mut c::dentry, cant_wait: bool) -> Result<(), Errno> {
+pub(super) unsafe fn overflow(fs: &PavoFs, inode: *mut c::inode, from: *mut c::dentry, cant_wait: bool) -> Result<(), Errno> {
     unsafe {
-        let inode = (*dentry).d_inode;
-        let from = lower_dentry(dentry);
         let Some(ram) = &fs.ram else { return Err(Errno::ENOSPC) };
-        if !fs.in_ram(content(dentry)) || (*inode).i_mode as u32 & c::S_IFMT != c::S_IFREG {
+        if !content_slot(inode).load(Acquire).is_null() || !fs.in_ram(from) || (*inode).i_mode as u32 & c::S_IFMT != c::S_IFREG {
             return Err(Errno::ENOSPC);
         }
-        // from here on nobody can make a mapping to write to, if nobody has
+        // from here on nobody can make a mapping to write to, if nobody has, till
+        // it would be of the new one
+        let _held = maps_of(inode).hold();
         let mapping = (*(*from).d_inode).i_mapping;
         if c::rust_mapping_deny_writable(mapping) != 0 {
             return Err(Errno::EXDEV);
@@ -185,7 +235,7 @@ pub(super) unsafe fn settle(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentr
             return Err(Errno::EXDEV);
         }
         if fs.in_ram(content(old)) {
-            overflow(fs, old, false)?;
+            overflow(fs, inode, lower_dentry(old), false)?;
         } else {
             share::own_locked(inode, old)?;
         }
@@ -381,7 +431,7 @@ pub(super) fn little_room(mnt: &LowerMnt) -> bool {
     left < all / 8
 }
 
-fn room_of(mnt: &LowerMnt) -> (u64, u64) {
+pub(super) fn room_of(mnt: &LowerMnt) -> (u64, u64) {
     let mut st: c::kstatfs = unsafe { core::mem::zeroed() };
     let ret = unsafe { c::vfs_statfs(&mnt.path(mnt.root()), (&raw mut st).cast()) };
     if ret != 0 { (0, 0) } else { (st.f_bavail as u64 * st.f_bsize as u64, st.f_blocks as u64 * st.f_bsize as u64) }

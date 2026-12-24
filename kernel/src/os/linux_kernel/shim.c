@@ -623,6 +623,13 @@ void rust_pavo_nap(void)
 	usleep_range(50, 200);
 }
 
+/* What could be had without swapping, and all there is: bytes */
+void rust_pavo_memory(u64 *available, u64 *all)
+{
+	*available = (u64)max(si_mem_available(), 0L) << PAGE_SHIFT;
+	*all = (u64)totalram_pages() << PAGE_SHIFT;
+}
+
 /* @inode is new */
 void rust_inode_has_no_xattr(struct inode *inode)
 {

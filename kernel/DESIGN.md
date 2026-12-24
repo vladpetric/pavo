@@ -91,7 +91,7 @@ PAVO, and with the suites that apply to it.
 3. **Persistent changes.** RAM copy, log, fsync, writeback, checkpoints,
    recovery rules 1-4. The crash and power-cut tests, with their mutants, on
    ext4 and ZFS; the class checker.
-4. **The rest.** Eviction, integrity levels, fsmonitor feed, scrubbing.
+4. **The rest.** Eviction (done, 2026-12-24), integrity levels, fsmonitor feed, scrubbing.
 
 ## Step 1, measured
 
@@ -148,8 +148,13 @@ tmpfs brings the page cache, swap, and a size limit.
   exists in RAM, so a crash leaves no output rather than an old one.
 - **When RAM is full** (`size=`, half of the machine's by default), a file that
   has no room to grow goes on below: its contents move to a file there that has
-  no name (O_TMPFILE), its name stays in RAM. A crash frees it. The file moved
-  is the one being written, not the one longest unused: that is step 4.
+  no name (O_TMPFILE), its name stays in RAM. A crash frees it.
+- **Before it's full**, room is made (`evict.rs`): with a sixteenth left, the
+  files that nobody has used for longest go below in the same way, until an
+  eighth is. The same if less than a sixteenth of the machine's memory is
+  available, as nothing else gets a tmpfs's pages back without swap. What's
+  mapped, open for writing, or shared by several files stays. It's found by a
+  walk through the tmpfs, so that a file costs nothing until then.
 - **Unmount** copies what is in RAM to `.pavo/spill`, syncs, and renames each
   name into place, so that a crash meanwhile leaves no half file. `nospill`
   skips it.
@@ -165,8 +170,12 @@ All mounts keep their files in one tmpfs, so one limit is for all of them: the
 first mount's `size=`, and another's that differs is refused. It goes with the
 last of them; a mount that goes before removes its own files from it.
 
-Open: files move below when the store is full, not when the machine is short of
-memory for other reasons. That needs eviction (step 4), or swap.
+A file mapped to be written to can't be moved, and one that's being moved can't be
+mapped so till that's done: `content.rs`'s Maps. The kernel's own means for that,
+mapping_deny_writable(), doesn't hold for a file mapped by one stacked on it.
+
+core's sort isn't for the kernel: it recurses, and overflowed the stack with some
+thousands of files. `rules.rs` has a heapsort.
 
 Not possible, and EXDEV: a hard link between the two layers; moving a directory
 from one to the other, or a file that has several names; moving a file from below
@@ -269,7 +278,9 @@ creating and deleting, in two layers.
 
 `kmod-overflow.py`: threads that change files four times as big as the RAM layer
 in every way there is, while others read them; at 512 MiB, 620,000 changes a
-minute, on ext4 and XFS, and with the disk full too. It found that a file deleted
+minute, on ext4 and XFS, and with the disk full too. `kmod-evict.py`: with 16 GiB
+of files in RAM on a machine of 32, a process gets 22 GiB, and they go to 6; and
+files are mapped and written to just as they are moved. It found that a file deleted
 while open, and then moved below, was kept until the unmount.
 
 VM 1, 3 rounds, seconds:

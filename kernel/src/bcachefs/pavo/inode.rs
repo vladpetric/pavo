@@ -51,6 +51,8 @@ pub(crate) struct PavoInode<St = Live> {
     /// Of a directory, what the table of ignored names says of its path, and
     /// that table's number: ram.rs's
     class:   AtomicU64,
+    /// Shared mappings to write to, being made or kept from it: content.rs's
+    maps:    content::Maps,
     /// Its data, if other files have the same: share.rs's
     share:   Share,
 }
@@ -84,6 +86,14 @@ pub(super) unsafe fn lower_inode(inode: *mut c::inode) -> *mut c::inode {
 /// @inode is one of ours, live for 'a.
 pub(super) unsafe fn class_of<'a>(inode: *mut c::inode) -> &'a AtomicU64 {
     unsafe { &(*inode.cast::<PavoInode>()).class }
+}
+
+/// PavoInode's maps.
+///
+/// # Safety
+/// @inode is one of ours, live for 'a.
+pub(super) unsafe fn maps_of<'a>(inode: *mut c::inode) -> &'a content::Maps {
+    unsafe { &(*inode.cast::<PavoInode>()).maps }
 }
 
 /// PavoInode's share.
@@ -187,6 +197,7 @@ impl PavoInode {
             content: content::Slot::new(null_mut()),
             pin: AtomicUsize::new(ram::NOWHERE),
             class: AtomicU64::new(0),
+            maps: content::Maps::new(),
             share: Share::new(),
         }? Errno)) else {
             unsafe { c::iput(lower) };

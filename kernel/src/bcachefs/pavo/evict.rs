@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: GPL-2.0
+
+//! Room made in RAM: contents that nobody has used for longest moved below,
+//! before there is none. It's done when the RAM layer is nearly full, for what's
+//! being written to stay there rather than what was written long ago; and when
+//! the machine is short of memory for others, as nothing else gets a tmpfs's
+//! pages back where there's no swap.
+//!
+//! It's the worker's of share.rs. It walks the tmpfs, by our mounts' RamDirs: a
+//! file there costs nothing for being a candidate till then.
+
+use core::ptr::NonNull;
+
+use crate::c;
+use crate::os::lower::LowerRef;
+use crate::os::super_block::SuperBlock;
+use crate::util::alloc::Vec;
+use crate::util::errno::Errno;
+
+use super::content;
+use super::inode::{content_slot, lower_inode, PavoInode};
+use super::ram::{names, Ram};
+use super::rules::heapsort;
+use super::{share, PavoFs};
+
+/// How much of all there is has to be left, one in: of the RAM layer, and of
+/// memory; and how much there should be after.
+const LAYER:  u64 = 16;
+const MEMORY: u64 = 16;
+
+struct Cold {
+    used: i64,
+    size: u64,
+    sb:   *mut c::super_block,
+    file: LowerRef,
+}
+
+/// How many bytes have to go below, for want of room in the RAM layer or of
+/// memory.
+pub(super) fn wanted(ram: &Ram) -> u64 {
+    let (left, all) = content::room_of(&ram.mnt);
+    let layer = if left < all / LAYER { all / LAYER * 2 - left } else { 0 };
+    let (mut free, mut total) = (0, 0);
+    unsafe { c::rust_pavo_memory(&mut free, &mut total) };
+    let memory = if free < total / MEMORY { total / MEMORY * 2 - free } else { 0 };
+    layer.max(memory)
+}
+
+/// @bytes of the least recently used contents in RAM moved below, of any of
+/// @mounts, if there are that many.
+///
+/// # Safety
+/// The worker's lock is held, so that none of @mounts is unmounted meanwhile.
+pub(super) unsafe fn evict(mounts: &[*mut c::super_block], bytes: u64) -> Result<u64, Errno> {
+    let mut cold: Vec<Cold> = Vec::new();
+    for sb in mounts {
+        let fs = unsafe { &*SuperBlock::<PavoFs>::from_raw(*sb).data() };
+        let Some(ram) = &fs.ram else { continue };
+        for (dir, _) in ram.dirs()?.iter() {
+            let mut left: Vec<LowerRef> = Vec::new();
+            left.push(unsafe { LowerRef::get(dir.as_ptr()) })?;
+            while let Some(dir) = left.pop() {
+                for e in unsafe { names(&ram.mnt, dir.as_ptr())? } {
+                    // gone meanwhile, or being made
+                    let Ok(Some(d)) = (unsafe { LowerRef::cached(dir.as_ptr(), &super::spill::name(&e.name)) }) else { continue };
+                    let Some(inode) = NonNull::new(d.inode()) else { continue };
+                    if e.is_dir {
+                        left.push(d)?;
+                        continue;
+                    }
+                    let inode = unsafe { inode.as_ref() };
+                    if inode.i_mode as u32 & c::S_IFMT == c::S_IFREG && inode.i_blocks != 0 {
+                        let used = unsafe { c::inode_get_atime(inode).tv_sec.max(c::inode_get_mtime(inode).tv_sec) };
+                        cold.push(Cold { used, size: inode.i_blocks as u64 * 512, sb: *sb, file: d })?;
+                    }
+                }
+                unsafe { c::bch2_cond_resched() };
+            }
+        }
+    }
+    // larger ones first, of the same second: fewer to move
+    heapsort(&mut cold, |a, b| (a.used, u64::MAX - a.size) < (b.used, u64::MAX - b.size));
+
+    let mut moved = 0;
+    for f in cold.iter() {
+        if moved >= bytes {
+            break;
+        }
+        // one that can't go stays
+        if unsafe { one(f) }.unwrap_or(false) {
+            moved += f.size;
+        }
+        unsafe { c::bch2_cond_resched() };
+    }
+    Ok(moved)
+}
+
+/// @f moved below, if that gives back its room: not if other files share its
+/// data, nor if it's in use in a way that keeps it.
+unsafe fn one(f: &Cold) -> Result<bool, Errno> {
+    unsafe {
+        let sb = SuperBlock::<PavoFs>::from_raw(f.sb);
+        let fs = sb.data();
+        let ours = PavoInode::get(sb, f.file.inode())?;
+        let inode: *mut c::inode = core::ptr::from_ref(&*ours).cast_mut().cast();
+        c::inode_lock(inode);
+        let still = lower_inode(inode) == f.file.inode() && (*inode).__bindgen_anon_1.i_nlink != 0 &&
+            content_slot(inode).load(core::sync::atomic::Ordering::Acquire).is_null() &&
+            !c::rust_open_for_write(inode) && !c::rust_mapping_mapped((*f.file.inode()).i_mapping) && !share::has_others(inode);
+        let r = if still { content::overflow(fs, inode, f.file.as_ptr(), false).map(|()| true) } else { Ok(false) };
+        if let Ok(true) = r {
+            // for its memory to be free soon, too
+            c::filemap_flush((*super::content::content_inode(inode)).i_mapping);
+        }
+        c::inode_unlock(inode);
+        r
+    }
+}

@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""The kernel module, in a test VM as root: room made in RAM (pavo/evict.rs).
+What goes below is what nobody has used for longest, when the RAM layer is
+nearly full and when the machine is short of memory; never what's in use, and
+nothing changes by it. Stops at the first failure.
+    kmod-evict.py          in $KMOD_TMP, which needs 20 GiB, or /var/tmp"""
+import array, errno, fcntl, mmap, os, random, shutil, subprocess, tempfile, time
+
+top = tempfile.mkdtemp(prefix="kmod-evict.", dir=os.environ.get("KMOD_TMP", "/var/tmp")); L, M = top + "/l", top + "/m"
+def sh(*a): subprocess.run(a, check=True)
+def info(k): return int(next(l for l in open("/proc/meminfo") if l.startswith(k + ":")).split()[1]) >> 10
+def put(p, d):
+    with open(p, "wb") as f: f.write(d)
+def get(p):
+    with open(p, "rb") as f: return f.read()
+def in_ram(p):
+    """A file below has a map of its blocks, and one in RAM none."""
+    fd = os.open(p, os.O_RDONLY)
+    try: fcntl.ioctl(fd, 0xC020660B, array.array("Q", [0, (1 << 63) - 1, 0, 4] + [0] * 28)); return False
+    except OSError as e: assert e.errno in (errno.EOPNOTSUPP, errno.EBADR), e; return True
+    finally: os.close(fd)
+def attrs(p): s = os.stat(p); return s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns, s.st_nlink
+def until(what, f, seconds=20):
+    end = time.time() + seconds
+    while not f():
+        assert time.time() < end, what() if callable(what) else what
+        time.sleep(.2)
+MB = 1 << 20; hog = None
+try:
+    os.mkdir(L); os.mkdir(M); open(top + "/rules", "w").write("*.o\nout/\n")
+    sh("truncate", "-s", "20G", top + "/img"); sh("mkfs.ext4", "-q", top + "/img"); sh("mount", "-o", "loop", top + "/img", L)
+    open("/dev/kmsg", "w").write("kmod-evict: start\n"); r = random.Random(6)
+    sh("mount", "-t", "pavofs", "-o", f"rules={top}/rules,size=256M", L, M); os.makedirs(M + "/out/deep"); base = info("Shmem")
+
+    # many, which have to be sorted
+    for i in range(30000): put(f"{M}/s{i}.o", b"s" * 100 + b"%d" % i)
+    big = r.randbytes(150 * MB)
+    with open(M + "/big1.o", "wb") as f:
+        for i in range(150): f.write(big[i * MB:(i + 1) * MB]); time.sleep(.05)
+    time.sleep(3)
+    for i in range(0, 30000, 97): assert get(f"{M}/s{i}.o") == b"s" * 100 + b"%d" % i
+    # written faster than room can be made, it may be below itself
+    assert get(M + "/big1.o") == big; gone = 30000 - sum(in_ram(f"{M}/s{i}.o") for i in range(30000))
+    assert gone > 1000, gone; print(f"{gone} of 30000 small files went for a large one", flush=True)
+    sh("find", M, "-name", "*.o", "-delete"); until(lambda: f"{info('Shmem') - base} MiB kept", lambda: info("Shmem") - base <= 3)
+
+    # 160 MiB, then some of it used again, and then more than there's room for
+    data = {f"{M}/{'out/deep/' if i % 2 else ''}old{i}.o": r.randbytes(MB) for i in range(160)}; old = list(data)
+    for p, d in data.items(): put(p, d); os.utime(p, ns=(10**18, 10**18))
+    before = {p: attrs(p) for p in old}
+    again = old[:20]; [get(p) for p in again]
+    held = os.open(old[20], os.O_RDWR); os.utime(old[20], ns=(10**18, 10**18))
+    fd = os.open(old[21], os.O_RDONLY); view = mmap.mmap(fd, 0, prot=mmap.PROT_READ); os.utime(old[21], ns=(10**18, 10**18))
+    time.sleep(1.1); new = []
+    for i in range(140):
+        p = f"{M}/new{i}.o"; new.append(p); data[p] = r.randbytes(MB); put(p, data[p]); time.sleep(.02)
+    time.sleep(2)
+    where = {p: in_ram(p) for p in data}
+    kept = [sum(where[p] for p in ps) for ps in (old[22:], again, new)]
+    print(f"in RAM: {kept[0]} of 138 not used since, {kept[1]} of 20 that were, {kept[2]} of 140 new", flush=True)
+    assert where[old[20]] and where[old[21]], "one in use went below"
+    assert kept[1] == 20 and kept[2] >= 136 and 60 <= kept[0] <= 90, kept
+    assert 16 <= 256 - (info("Shmem") - base) <= 48, "room left: " + str(256 - info("Shmem") + base)
+    for p, d in data.items(): assert get(p) == d, p
+    for p, a in before.items(): assert attrs(p) == a, (p, attrs(p), a)
+    assert view[:] == data[old[21]]; view.close(); os.close(fd); os.close(held)
+    # and what went is written to, renamed and deleted as ever
+    gone = [p for p in old if not where[p]]
+    with open(gone[0], "ab") as f: f.write(b"more")
+    assert get(gone[0]) == data[gone[0]] + b"more"; os.rename(gone[1], M + "/kept.c"); assert get(M + "/kept.c") == data[gone[1]]
+    [os.unlink(p) for p in data if p not in gone[:2]]; sh("umount", M)
+
+    # mapped to be written to just as they are moved
+    sh("mount", "-t", "pavofs", "-o", f"rules={top}/rules,size=64M", L, M)
+    def mapper(k):
+        q = random.Random(k); n = 0; end = time.time() + 25
+        while time.time() < end:
+            p = f"{M}/w{q.randrange(6)}.o"
+            try: fd = os.open(p, os.O_RDWR)
+            except FileNotFoundError: continue
+            with mmap.mmap(fd, 4096, offset=4096 * k) as m:
+                stamp = b"%d-%d;" % (k, n); n += 1; time.sleep(q.random() * .001); m[:len(stamp)] = stamp
+                assert os.pread(fd, len(stamp), 4096 * k) == stamp, (p, stamp, os.pread(fd, len(stamp), 4096 * k))
+            os.close(fd); time.sleep(q.random() * .01)
+    pids = []
+    for k in range(4):
+        pid = os.fork()
+        if pid == 0:
+            try: mapper(k); os._exit(0)
+            except BaseException as e: print(f"{e!r}"[:300], flush=True); os._exit(1)
+        pids.append(pid)
+    end = time.time() + 24; went = 0; block = r.randbytes(8 * MB)
+    while time.time() < end:
+        for i in range(6): put(f"{M}/w{i}.t.o", block); os.utime(f"{M}/w{i}.t.o", ns=(10**18, 10**18)); os.rename(f"{M}/w{i}.t.o", f"{M}/w{i}.o")
+        for i in range(12): put(f"{M}/more{i}.o", r.randbytes(MB)); time.sleep(.01)
+        time.sleep(.1); went += 6 - sum(in_ram(f"{M}/w{i}.o") for i in range(6))
+    assert not any(os.waitpid(pid, 0)[1] for pid in pids), "what was written by a mapping isn't there"
+    assert went > 20, went; print(f"mapped while {went} were moved ok", flush=True); sh("umount", M)
+
+    # the machine: a process that needs nearly all of it gets it
+    total = info("MemTotal"); sh("mount", "-t", "pavofs", "-o", f"rules={top}/rules,size={total * 6 // 10}M", L, M); base = info("Shmem")
+    n = total * 5 // 10 // 64; block = [r.randbytes(MB) for _ in range(8)]
+    for i in range(n):
+        with open(f"{M}/m{i}.o", "wb") as f:
+            for j in range(64): f.write(i.to_bytes(4, "little") + bytes([j]) + block[(i + j) % 8][5:])
+    had = info("Shmem") - base
+    hog = subprocess.Popen(["python3", "-c", f"""
+import mmap, sys, time
+m = mmap.mmap(-1, {total * 7 // 10} << 20, flags=mmap.MAP_PRIVATE)
+for at in range(0, len(m), 1 << 20):
+    m[at:at + (1 << 20)] = b"h" * (1 << 20); time.sleep(.0004)
+print("got it", flush=True); sys.stdin.read()"""], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    assert hog.stdout.readline() == "got it\n", "the hog was killed"
+    print(f"{had} MiB of files in RAM, of {total}, went to {info('Shmem') - base} for a process that took {total * 7 // 10}", flush=True)
+    for i in range(0, n, 7):
+        with open(f"{M}/m{i}.o", "rb") as f:
+            for j in range(64): assert f.read(MB) == i.to_bytes(4, "little") + bytes([j]) + block[(i + j) % 8][5:], (i, j)
+    hog.kill(); hog.wait(); [os.unlink(f"{M}/m{i}.o") for i in range(n)]
+    sh("umount", M)
+    log = subprocess.run(["dmesg"], capture_output=True, text=True).stdout.split("kmod-evict: start")[-1]
+    assert not any(w in log for w in ("WARNING", "BUG", "Oops", "Busy inodes", "Out of memory", "oom-kill")), log[-3000:]
+    print("ok")
+finally:
+    if hog: hog.kill()
+    [subprocess.run(["umount", "-l", d], check=False, stderr=subprocess.DEVNULL) for d in (M, L)]; shutil.rmtree(top, ignore_errors=True)

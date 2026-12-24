@@ -158,9 +158,6 @@ impl FsType for Pavo {
             }
         };
         let fs = sb.sb().data();
-        // one that isn't mounted after all leaves the count too high: then some
-        // hints are kept for nothing
-        super::share::mounting(fs.lower.sb())?;
         if fs.ram.is_some() && !fc.rdonly() {
             super::spill::clean(&fs.lower)?;
         }
@@ -178,6 +175,10 @@ impl FsType for Pavo {
         let root = sb.into_root();
         // SAFETY: the new root's dentry, which nothing else has yet
         unsafe { super::dir::attach(root.dentry().as_ptr(), crate::os::lower::LowerRef::get(lower_root)) };
+        // last: an error from here on is an unmount, which takes it back
+        let sb = unsafe { (*root.dentry().as_ptr()).d_sb };
+        let fs = unsafe { SuperBlock::<PavoFs>::from_raw(sb) }.data();
+        super::share::mounting(sb, fs.lower.sb(), fs.ram.is_some())?;
         Ok(root)
     }
 
