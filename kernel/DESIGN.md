@@ -326,6 +326,17 @@ depends on the build (`same-files.py`): with the build's time in the outputs, as
 is the kernel's default, one copy of each saves 26% of two trees' and not 50. In
 one tree there's 1% to save; of tracked files in two trees, 50%.
 
+Sharing comes after the write, so it doesn't bound what a build needs at its
+peak; and a file that's gone below isn't shared again. Both trees built at once
+(`twoatonce.sh`, VM 1, mean of 2; MiB below include 53 that aren't outputs):
+
+| size= | most in RAM, shared / not | below at the end, shared / not | seconds |
+|---|---|---|---|
+| 2G | 828 / 1224 | 53 / 53 | 23.8 / 22.9 |
+| 900M | 837 / 900 | 53 / 320 | 23.1 / 22.8 |
+| 650M | 649 / 650 | 302 / 572 | 23.8 / 23.4 |
+| 512M | 511 / 512 | 476 / 711 | 23.7 / 23.5 |
+
 Tests: `kmod-share.py`, which changes a file in every way while three more have
 its contents, and writes to and reads files just as they are shared;
 `kmod-overflow.py --same`.
