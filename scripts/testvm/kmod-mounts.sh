@@ -18,14 +18,17 @@ mkdir "$D/m1/a" "$D/m1/b"; echo x > "$D/m1/a/f"
 cat "$D/m2/a/f" > /dev/null; mv "$D/m2/a/f" "$D/m2/b/f"
 [[ ! -e $D/m1/a/f && $(< "$D/m1/b/f") == x ]] || { echo "a rename the other mount doesn't show"; exit 1; }
 if mount -i -t pavofs -o ro "$D/lower" "$D/m4" 2> /dev/null; then echo "read-only and not, both"; exit 1; fi
-umount "$D"/m1 "$D"/m2 "$D"/m3
+# by umount.pavofs, if it's installed, which makes the last one read-only first
+umount "$D"/m1; echo y > "$D/m2/b/g" || { echo "read-only, as the other mount is gone"; exit 1; }
+umount "$D"/m2 "$D"/m3
 
-# Mounts racing each other's unmount: found, made, or dying when looked for.
+# Mounts racing each other's unmount: found, made, or dying when looked for. Not
+# by umount.pavofs, while which a mount can't be another of what's read-only then.
 end=$((SECONDS + ${1:-20}))
 one() {
     local n=0
     while ((SECONDS < end)); do
-        mount -i -t pavofs "$D/lower" "$1" && [[ $(< "$1/b/f") == x ]] && umount "$1" || return 1
+        mount -i -t pavofs "$D/lower" "$1" && [[ $(< "$1/b/f") == x ]] && umount -i "$1" || return 1
         n=$((n + 1))
     done
     echo "$n mounts"

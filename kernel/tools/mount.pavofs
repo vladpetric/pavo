@@ -72,6 +72,14 @@ def main():
     r = subprocess.run(["mount", "-i", "-t", "pavofs", *flags, *(["-o", ",".join(opts)] if opts else []), source, at], check=False)
     if path:
         os.unlink(path)
+    if r.returncode == 0 and not given & {"remount", "bind", "move"}:
+        dev = os.stat(at).st_dev
+        auto = f"{RUN}/{os.major(dev)}-{os.minor(dev)}.auto"
+        # pavo-rules sees to it if there's this. The number may have been another's
+        if path:
+            open(auto, "w").close()
+        elif os.path.exists(auto):
+            os.unlink(auto)
     sys.exit(r.returncode)
 
 

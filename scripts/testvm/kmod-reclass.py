@@ -25,7 +25,8 @@ def pavo(*o): sh("mount", "-t", "pavofs", "-o", ",".join([f"rules={top}/rules", 
 def crash():
     """The disk as it is now, and no more: ext4's EXT4_IOC_SHUTDOWN, without its log."""
     fd = os.open(L, os.O_RDONLY); fcntl.ioctl(fd, 0x8004587D, struct.pack("I", 2)); os.close(fd)
-    sh("umount", M, stderr=subprocess.DEVNULL); sh("umount", L); sh("mount", "-o", "loop", top + "/img", L)
+    # umount.pavofs wouldn't: what's in RAM can't be saved
+    sh("umount", "-i", M, stderr=subprocess.DEVNULL); sh("umount", L); sh("mount", "-o", "loop", top + "/img", L)
 watch = None
 try:
     os.mkdir(L); os.mkdir(M); open("/dev/kmsg", "w").write("kmod-reclass: start\n"); r = random.Random(5)

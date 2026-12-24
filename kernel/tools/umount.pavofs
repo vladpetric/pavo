@@ -9,13 +9,23 @@ for o in "$@"; do case $o in -*l*) lazy=1 ;; esac; done
 # pavo-rules uses the mount while it gives it a new table: not now
 if [ -d /run/pavofs ] && exec 9>> /run/pavofs/updating; then flock -w 10 9; fi
 case ,$(findmnt -nro FS-OPTIONS -M "$at"), in *,ro,*) exec umount -i "$@" "$at" ;; esac
-if ! why=$(mount -i -o remount,ro "$at" 2>&1); then
+# mounted elsewhere too: it stays, with all that's in RAM, and mustn't be read-only
+dev=$(findmnt -nro MAJ:MIN -M "$at")
+if [ "$(findmnt -nro MAJ:MIN | grep -cx "$dev")" -gt 1 ]; then exec umount -i "$@" "$at"; fi
+# a file that was deleted and closed just now may still be on its way out
+tries=0
+until why=$(mount -i -o remount,ro "$at" 2>&1); do
+    case $why in *busy*) ;; *) break ;; esac
+    tries=$((tries + 1)); [ $tries -lt 10 ] || break
+    sleep .1
+done
+case ,$(findmnt -nro FS-OPTIONS -M "$at"), in *,ro,*) ;; *)
     case $why in
         *busy*) [ -n "$lazy" ] || { echo "umount: $at: target is busy." >&2; exit 32; } ;;
         *) echo "umount: $at: not unmounted, or the ignored files in RAM would be lost: they can't be written below. $why" >&2
            exit 32 ;;
     esac
-fi
+esac
 umount -i "$@" "$at" && exit 0
 rc=$?
 mount -i -o remount,rw "$at"
