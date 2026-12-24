@@ -259,13 +259,16 @@ impl<'a> Spill<'a> {
                     let moved = ours.as_ref().and_then(|i| {
                         content_slot(core::ptr::from_ref(&**i).cast_mut().cast()).load(Acquire).as_ref()
                     });
+                    let raw = ours.as_ref().map_or(core::ptr::null_mut(), |i| core::ptr::from_ref(&**i).cast_mut().cast());
                     match moved {
-                        // it's below already, but for its name
-                        Some(moved) => start()?.link(moved.dentry())?,
+                        // it's below already, but for its name, and its data, if
+                        // that's shared
+                        Some(moved) => {
+                            share::own_locked(raw, from.as_ptr())?;
+                            start()?.link(moved.dentry())?
+                        }
                         None => {
-                            let shared = ours.as_ref().and_then(|i| share::object(core::ptr::from_ref(&**i).cast_mut().cast()));
-                            let data = shared.map_or(from.as_ptr(), |o| o.dentry());
-                            let (_, file) = content::copy(self.ram, from.as_ptr(), data, self.lower)?;
+                            let (_, file) = content::copy(self.ram, from.as_ptr(), raw, self.lower)?;
                             let file = crate::os::file::File::from_raw(file.as_ptr());
                             start()?.link(file.dentry())?
                         }

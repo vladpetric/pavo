@@ -4,11 +4,18 @@
 //! file of the tmpfs's with no name, that nobody writes to. Two builds of one
 //! tree make mostly the same files.
 //!
-//! Only data is shared. All else that a file has stays in the inode below ours,
-//! which has its size, and a hole in place of its data; Shared says which object
-//! has that. An object is found by its contents' name, git's SHA-256 of a blob.
-//! It's made for the second file with its contents: of the first, only the name
-//! is kept.
+//! Only data is shared. All else that a file has stays in the inode below that's
+//! its own, which has its size, and a hole in place of its data; Share says which
+//! object has that. An object is found by its contents' name, git's SHA-256 of a
+//! blob. It's made for the second file with its contents: of the first, only the
+//! name is kept.
+//!
+//! Making one takes no room: it's a file in RAM that has the data already, one of
+//! the two, its host. When a host changes, its data has to be copied, if others
+//! have the object still; with no room for that in RAM the host goes on below,
+//! and leaves the object what it had. A file whose contents went below for want
+//! of room can have an object, but not be its host: that would keep a disk busy
+//! that's another mount's.
 //!
 //! A file is looked at once nobody has had it open for writing for a while, by
 //! one worker for all mounts. It's given its own data back when it's opened for
@@ -25,30 +32,40 @@
 
 use core::cell::UnsafeCell;
 use core::ptr::{null_mut, NonNull};
-use core::sync::atomic::{fence, AtomicPtr, AtomicU32, AtomicUsize, Ordering::*};
+use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering::*};
 
 use crate::c;
-use crate::os::lower::{self, LowerFile};
+use crate::os::lower::{self, LowerFile, LowerMnt};
 use crate::util::alloc::{kbox_new, KBox, Vec};
 use crate::util::errno::{ret_to_result_void, Errno};
 
-use super::content;
+use super::content::{self, content_inode, Reading};
 use super::fs_of;
 use super::inode::{content_slot, lower_inode, refresh, share_of};
 use super::ram::{self, Ram};
+use super::PavoFs;
 
 type Id = [u8; 32];
 
 pub(super) struct Object {
-    file:  LowerFile,
+    /// Held open. It's one of the files that have it, that one's own below, till
+    /// it changes: then another is made, but for the last user
+    file:  AtomicPtr<c::file>,
     id:    Id,
     /// The files that have it: under the table's lock
     users: AtomicUsize,
 }
 
+impl Drop for Object {
+    fn drop(&mut self) {
+        unsafe { c::fput(*self.file.get_mut()) }
+    }
+}
+
+/// These are true as long as the caller is Reading.
 impl Object {
     pub(super) fn file(&self) -> *mut c::file {
-        self.file.as_ptr()
+        self.file.load(Acquire)
     }
 
     pub(super) fn dentry(&self) -> *mut c::dentry {
@@ -57,6 +74,12 @@ impl Object {
 
     pub(super) fn inode(&self) -> *mut c::inode {
         unsafe { (*self.dentry()).d_inode }
+    }
+
+    /// Whether its data is @inode's own, below: @inode is its host.
+    unsafe fn is_in(&self, inode: *mut c::inode) -> bool {
+        let _reading = Reading::start();
+        self.inode() == unsafe { content_inode(inode) }
     }
 }
 
@@ -145,8 +168,11 @@ struct Table {
 }
 
 const BUCKETS: usize = 4096;
-/// How long a file is left alone after its last writer is gone.
+/// How long a file is left alone after its last writer is gone: but not if
+/// there's LITTLE room.
 const WAIT_MS: u64 = 2000;
+/// Less than an eighth of RAM's limit is left, or was a moment ago.
+static LITTLE: AtomicBool = AtomicBool::new(false);
 
 struct Global(UnsafeCell<Table>);
 // SAFETY: used by with_table() alone, under its lock
@@ -240,7 +266,7 @@ impl Table {
         while let Some(l) = self.late.get(self.next) {
             if let Some(l) = l {
                 let (inode, now) = (l.inode, unsafe { c::rust_ms() });
-                if l.due > now {
+                if l.due > now && !LITTLE.load(Relaxed) {
                     return Err(l.due - now);
                 }
                 self.unlist(inode);
@@ -288,23 +314,48 @@ pub(super) unsafe fn own(inode: *mut c::inode, dentry: *mut c::dentry, locked: b
     }
 }
 
-unsafe fn own_locked(inode: *mut c::inode, dentry: *mut c::dentry) -> Result<(), Errno> {
+/// own(), of an inode that's locked, or that nobody else uses.
+///
+/// # Safety
+/// As own()'s; the caller isn't Reading.
+pub(super) unsafe fn own_locked(inode: *mut c::inode, dentry: *mut c::dentry) -> Result<(), Errno> {
     unsafe {
         let share = share_of(inode);
         let Some(o) = NonNull::new(share.object.load(Acquire)) else { return Ok(()) };
         let fs = fs_of(inode);
         let ram = fs.ram.as_ref().expect("what's shared is in RAM");
-        // nobody wants it any more, but who has it open
-        let back = in_place(ram, inode, |file| content::copy_data(o.as_ref().file(), file, c::i_size_read(lower_inode(inode))));
+
+        if o.as_ref().is_in(inode) {
+            if !last(o) {
+                // who has it mapped would see what's written
+                if c::rust_mapping_mapped((*content_inode(inode)).i_mapping) || rehouse(ram, o).is_err() {
+                    return content::overflow(fs, dentry, false);
+                }
+                share.object.store(null_mut(), Release);
+                c::rust_pavo_synchronize();
+                put(o);
+            } else {
+                share.object.store(null_mut(), Release);
+                c::rust_pavo_synchronize();
+                drop(KBox::from_raw(o.as_ptr()));
+            }
+            unpin(ram, inode);
+            return Ok(());
+        }
+
+        let back = in_place(fs, inode, |file| {
+            let _reading = Reading::start();
+            content::copy_data(o.as_ref().file(), file, c::i_size_read(content_inode(inode)))
+        });
         match back {
             Ok(()) => {
                 share.object.store(null_mut(), Release);
                 refresh(inode);
-                ram.unpin(inode);
+                unpin(ram, inode);
             }
             // it goes on below, then, from the object
-            Err(e) if ram::is_full(e) => {
-                punch(ram, inode);
+            Err(e) if ram::is_full(e) && content_slot(inode).load(Acquire).is_null() => {
+                punch(fs, inode);
                 return content::overflow(fs, dentry, false);
             }
             Err(e) => return Err(e),
@@ -315,17 +366,57 @@ unsafe fn own_locked(inode: *mut c::inode, dentry: *mut c::dentry) -> Result<(),
     }
 }
 
-/// @f, which changes the data below @inode, but not what's in the file: so
-/// nobody sees its times change.
+/// @inode needn't be kept in memory for its data, unless that's below.
+unsafe fn unpin(ram: &Ram, inode: *mut c::inode) {
+    unsafe {
+        if content_slot(inode).load(Acquire).is_null() {
+            ram.unpin(inode)
+        }
+    }
+}
+
+/// Whether the caller's use of @object was the only one: then nobody finds it
+/// any more, and it's the caller's to free.
+fn last(object: NonNull<Object>) -> bool {
+    with_table(|t| {
+        let o = unsafe { object.as_ref() };
+        if o.users.load(Relaxed) != 1 {
+            return false;
+        }
+        o.users.store(0, Relaxed);
+        t.names[bucket(&o.id)].retain(|(_, has)| !matches!(has, Has::Many(p) if *p == object));
+        true
+    })
+}
+
+/// @object's data copied out of its host, which nobody but the caller, who has
+/// that locked, can do.
+unsafe fn rehouse(ram: &Ram, object: NonNull<Object>) -> Result<(), Errno> {
+    unsafe {
+        let o = object.as_ref();
+        let _mounter = ram.mnt.as_mounter();
+        let file = lower::tmpfile(&ram.mnt)?;
+        let size = c::i_size_read(o.inode());
+        content::copy_data(o.file(), file.as_ptr(), size)?;
+        lower::set_size(&ram.mnt, &file, size)?;
+        let was = o.file.swap(file.into_raw(), AcqRel);
+        c::rust_pavo_synchronize();
+        c::fput(was);
+        Ok(())
+    }
+}
+
+/// @f, which changes the data of the file below that's @inode's own, but not
+/// what's in @inode: so nobody sees its times change.
 ///
 /// # Safety
-/// @inode is ours, in RAM, and locked.
-unsafe fn in_place(ram: &Ram, inode: *mut c::inode, f: impl FnOnce(*mut c::file) -> Result<(), Errno>) -> Result<(), Errno> {
+/// @inode is ours, its name in RAM, and locked.
+unsafe fn in_place(fs: &PavoFs, inode: *mut c::inode, f: impl FnOnce(*mut c::file) -> Result<(), Errno>) -> Result<(), Errno> {
     unsafe {
         let share = share_of(inode);
-        let below = lower_inode(inode);
-        let _mounter = ram.mnt.as_mounter();
-        let file = lower::open_inode(&ram.mnt, below, c::O_RDWR | c::O_LARGEFILE | c::O_NOATIME)?;
+        let (mnt, below) = home(fs, inode);
+        let _mounter = mnt.as_mounter();
+        let file = lower::open_inode(mnt, below, c::O_RDWR | c::O_LARGEFILE | c::O_NOATIME)?;
         let (mtime, ctime) = (c::inode_get_mtime(below), c::inode_get_ctime(below));
         share.moving.fetch_add(1, SeqCst);
         fence(SeqCst);
@@ -334,32 +425,65 @@ unsafe fn in_place(ram: &Ram, inode: *mut c::inode, f: impl FnOnce(*mut c::file)
         c::inode_set_mtime_to_ts(below, mtime);
         c::inode_set_ctime_to_ts(below, ctime);
         c::inode_unlock(below);
+        c::rust_mark_inode_dirty(below);
         share.moving.fetch_add(1, Release);
         ret
     }
 }
 
-/// @inode's data is elsewhere, and its own: content.rs's overflow().
-///
-/// # Safety
-/// @inode is ours, and locked; nobody is Reading here.
-pub(super) unsafe fn disown(inode: *mut c::inode) {
+/// The inode below that's @inode's own, for all but its name, and where it is.
+unsafe fn home(fs: &PavoFs, inode: *mut c::inode) -> (&LowerMnt, *mut c::inode) {
     unsafe {
-        if let Some(o) = NonNull::new(share_of(inode).object.swap(null_mut(), AcqRel)) {
-            c::rust_pavo_synchronize();
-            put(o);
+        let below = content_inode(inode);
+        match &fs.ram {
+            Some(ram) if (*below).i_sb == ram.mnt.sb() => (&ram.mnt, below),
+            _ => (&fs.lower, below),
         }
     }
 }
 
-unsafe fn punch(ram: &Ram, inode: *mut c::inode) {
+/// @inode's data is elsewhere now, and its own: content.rs's overflow(). True if
+/// what's in the file it had is nobody's.
+///
+/// # Safety
+/// @inode is ours, and locked, and over @from; nobody is Reading here.
+pub(super) unsafe fn disown(inode: *mut c::inode, from: *mut c::inode) -> bool {
+    unsafe {
+        let Some(o) = NonNull::new(share_of(inode).object.swap(null_mut(), AcqRel)) else { return true };
+        let hosted = {
+            let _reading = Reading::start();
+            o.as_ref().inode() == from
+        };
+        c::rust_pavo_synchronize();
+        let alone = last(o);
+        if alone {
+            drop(KBox::from_raw(o.as_ptr()));
+        } else {
+            put(o);
+        }
+        // else it had none
+        hosted && alone
+    }
+}
+
+unsafe fn punch(fs: &PavoFs, inode: *mut c::inode) {
     let mode = c::FALLOC_FL_PUNCH_HOLE | c::FALLOC_FL_KEEP_SIZE;
     // if it fails, there are two copies
     let _ = unsafe {
-        in_place(ram, inode, |file| {
-            ret_to_result_void(c::vfs_fallocate(file, mode as i32, 0, i64::MAX & !(c::PAGE_SIZE as i64 - 1)))
+        in_place(fs, inode, |file| {
+            // all of the last page, or it's zeroed and kept
+            let page = c::PAGE_SIZE as i64;
+            let size = (c::i_size_read(content_inode(inode)) + page - 1) & !(page - 1);
+            ret_to_result_void(c::vfs_fallocate(file, mode as i32, 0, size))
         })
     };
+}
+
+/// RAM is full: what's waiting to be looked at is, at once.
+pub(super) fn full() {
+    if !LITTLE.swap(true, Relaxed) {
+        unsafe { c::rust_pavo_share_now(Some(work)) }
+    }
 }
 
 // ── The worker ───────────────────────────────────────────────────────────
@@ -374,7 +498,7 @@ pub(super) unsafe fn written(inode: *mut c::inode) {
         let Some(ram) = &fs.ram else { return };
         let share = share_of(inode);
         if !ram.share || (*lower_inode(inode)).i_sb != ram.mnt.sb() || (*inode).__bindgen_anon_1.i_nlink == 0 ||
-            !content_slot(inode).load(Acquire).is_null() || share.state.load(Relaxed) & LISTED != 0
+            share.state.load(Relaxed) & LISTED != 0
         {
             return;
         }
@@ -392,7 +516,16 @@ pub(super) unsafe fn written(inode: *mut c::inode) {
             true
         });
         if listed {
-            c::rust_pavo_share_later(Some(work), WAIT_MS as u32);
+            // looked at now and then: it costs more than the rest of this
+            static WRITTEN: AtomicU32 = AtomicU32::new(0);
+            if WRITTEN.fetch_add(1, Relaxed) % 32 == 0 && content::little_room(&ram.mnt) {
+                full();
+            }
+            if LITTLE.load(Relaxed) {
+                c::rust_pavo_share_now(Some(work));
+            } else {
+                c::rust_pavo_share_later(Some(work), WAIT_MS as u32);
+            }
         }
     }
 }
@@ -427,6 +560,10 @@ unsafe extern "C" fn work() {
             if let Ok(inode) = next {
                 // an error leaves a file as it is
                 let _ = look(inode.as_ptr());
+                if LITTLE.load(Relaxed) {
+                    let ram = fs_of(inode.as_ptr()).ram.as_ref().expect("it's in RAM");
+                    LITTLE.store(content::little_room(&ram.mnt), Relaxed);
+                }
                 c::iput(inode.as_ptr());
             }
             c::rust_pavo_sharing_unlock();
@@ -445,12 +582,17 @@ unsafe extern "C" fn work() {
 unsafe fn fit(inode: *mut c::inode, changes: u32) -> bool {
     unsafe {
         let share = share_of(inode);
-        let below = lower_inode(inode);
-        fs_of(inode).ram.as_ref().is_some_and(|ram| (*below).i_sb == ram.mnt.sb()) &&
-            share.changes.load(SeqCst) == changes && !c::rust_open_for_write(inode) && (*inode).__bindgen_anon_1.i_nlink != 0 &&
-            share.object.load(Acquire).is_null() && content_slot(inode).load(Acquire).is_null() &&
-            !c::rust_mapping_mapped((*below).i_mapping) && (*below).i_blocks != 0 && c::i_size_read(below) > 0
+        let below = content_inode(inode);
+        // only what's in RAM by its name: the rest is durable
+        named_in_ram(inode) && share.changes.load(SeqCst) == changes && !c::rust_open_for_write(inode) &&
+            (*inode).__bindgen_anon_1.i_nlink != 0 && share.object.load(Acquire).is_null() &&
+            !c::rust_mapping_mapped((*below).i_mapping) && c::i_size_read(below) > 0 &&
+            (below != lower_inode(inode) || (*below).i_blocks != 0)
     }
+}
+
+unsafe fn named_in_ram(inode: *mut c::inode) -> bool {
+    unsafe { fs_of(inode).ram.as_ref().is_some_and(|ram| (*lower_inode(inode)).i_sb == ram.mnt.sb()) }
 }
 
 /// # Safety
@@ -467,8 +609,9 @@ unsafe fn look(inode: *mut c::inode) -> Result<(), Errno> {
 
         let mut id: Id = [0; 32];
         {
-            let _mounter = ram.mnt.as_mounter();
-            let file = lower::open_inode(&ram.mnt, lower_inode(inode), c::O_RDONLY | c::O_LARGEFILE | c::O_NOATIME)?;
+            let (mnt, below) = home(fs_of(inode), inode);
+            let _mounter = mnt.as_mounter();
+            let file = lower::open_inode(mnt, below, c::O_RDONLY | c::O_LARGEFILE | c::O_NOATIME)?;
             ret_to_result_void(c::rust_pavo_blob_id(file.as_ptr(), id.as_mut_ptr()))?;
         }
 
@@ -501,17 +644,20 @@ unsafe fn look(inode: *mut c::inode) -> Result<(), Errno> {
         let (object, twin) = match found {
             Found::Nothing => return Ok(()),
             Found::Object(o) => (o, None),
-            Found::Twin(twin, at) => match object_of(ram, inode, changes, &id) {
-                Ok(o) => (o, Some((twin, at))),
-                Err(e) => {
-                    c::iput(twin.as_ptr());
-                    return Err(e);
+            Found::Twin(twin, at) => {
+                // one that's in RAM is the host: this, or the twin
+                let made = host(inode, changes, &id).or_else(|e| {
+                    if e == Errno::EXDEV { host(twin.as_ptr(), at, &id) } else { Err(e) }
+                });
+                match made {
+                    Ok(o) => (o, Some((twin, at))),
+                    Err(e) => {
+                        c::iput(twin.as_ptr());
+                        return Err(e);
+                    }
                 }
-            },
+            }
         };
-        if twin.is_some() {
-            object.as_ref().users.fetch_add(1, Relaxed);
-        }
         give(inode, changes, object);
         if let Some((twin, at)) = twin {
             give(twin.as_ptr(), at, object);
@@ -521,24 +667,33 @@ unsafe fn look(inode: *mut c::inode) -> Result<(), Errno> {
     }
 }
 
-/// A new object, with what's in @inode, in the table in place of its twin: with
-/// one user, the caller.
-unsafe fn object_of(ram: &Ram, inode: *mut c::inode, changes: u32, id: &Id) -> Result<NonNull<Object>, Errno> {
+/// A new object in @inode, its host from here on, in the table in place of the
+/// twin: with two users more, for the caller to give() to each. EXDEV if @inode's data isn't in RAM.
+unsafe fn host(inode: *mut c::inode, changes: u32, id: &Id) -> Result<NonNull<Object>, Errno> {
     unsafe {
+        // its own mount's, which keeps it in memory: the twin's may be another
+        let ram = fs_of(inode).ram.as_ref().expect("it's in RAM");
+        let below = content_inode(inode);
+        if (*below).i_sb != ram.mnt.sb() {
+            return Err(Errno::EXDEV);
+        }
         let _mounter = ram.mnt.as_mounter();
-        let from = lower::open_inode(&ram.mnt, lower_inode(inode), c::O_RDONLY | c::O_LARGEFILE | c::O_NOATIME)?;
-        let file = lower::tmpfile(&ram.mnt)?;
+        let file = lower::open_inode(&ram.mnt, below, c::O_RDONLY | c::O_LARGEFILE | c::O_NOATIME)?;
+        let o = NonNull::new(KBox::into_raw(kbox_new(Object {
+            file: AtomicPtr::new(file.into_raw()), id: *id, users: AtomicUsize::new(3),
+        })?)).expect("a box");
+        let share = share_of(inode);
         c::inode_lock(inode);
-        let copied = if fit(inode, changes) {
-            let size = c::i_size_read(lower_inode(inode));
-            content::copy_data(from.as_ptr(), file.as_ptr(), size).and_then(|()| lower::set_size(&ram.mnt, &file, size))
-        } else {
-            Err(Errno::EBUSY)
-        };
-        c::inode_unlock(inode);
-        copied?;
-        let o = NonNull::new(KBox::into_raw(kbox_new(Object { file, id: *id, users: AtomicUsize::new(1) })?)).expect("a box");
-        with_table(|t| {
+        let mut made = if fit(inode, changes) { ram.pin(inode) } else { Err(Errno::EBUSY) };
+        if made.is_ok() {
+            share.object.store(o.as_ptr(), SeqCst);
+            // as give()'s: but nothing of it goes, so readers aren't waited for
+            fence(SeqCst);
+            if c::rust_open_for_write(inode) {
+                made = Err(Errno::EBUSY);
+            }
+        }
+        let made = made.and_then(|()| with_table(|t| {
             // the twin may have gone, and its name with it
             match t.find(id) {
                 Some(has) => {
@@ -548,18 +703,30 @@ unsafe fn object_of(ram: &Ram, inode: *mut c::inode, changes: u32, id: &Id) -> R
                     *has = Has::Many(o);
                     Ok(())
                 }
-                None => t.names[bucket(id)].push((*id, Has::Many(o))),
+                None => Ok(t.names[bucket(id)].push((*id, Has::Many(o)))?),
             }
-        }).inspect_err(|_| drop(KBox::from_raw(o.as_ptr())))?;
-        Ok(o)
+        }));
+        if made.is_err() && !share.object.swap(null_mut(), SeqCst).is_null() {
+            c::rust_pavo_synchronize();
+            unpin(ram, inode);
+        }
+        c::inode_unlock(inode);
+        match made {
+            Ok(()) => Ok(o),
+            Err(e) => {
+                drop(KBox::from_raw(o.as_ptr()));
+                Err(e)
+            }
+        }
     }
 }
 
 /// @object given to @inode, if it's still what it was at @changes; a use of it
-/// is the caller's, and @inode's or gone after.
+/// is the caller's, and @inode's or gone after. A host has one of its own.
 unsafe fn give(inode: *mut c::inode, changes: u32, object: NonNull<Object>) {
     unsafe {
-        let ram = fs_of(inode).ram.as_ref().expect("it's in RAM");
+        let fs = fs_of(inode);
+        let ram = fs.ram.as_ref().expect("it's in RAM");
         let share = share_of(inode);
         c::inode_lock(inode);
         // our inode alone knows of it
@@ -569,13 +736,13 @@ unsafe fn give(inode: *mut c::inode, changes: u32, object: NonNull<Object>) {
             // who reads, or maps, its own data is through with that; and an open
             // for writing that didn't see the object is seen here
             c::rust_pavo_synchronize();
-            if c::rust_open_for_write(inode) || c::rust_mapping_mapped((*lower_inode(inode)).i_mapping) {
+            if c::rust_open_for_write(inode) || c::rust_mapping_mapped((*content_inode(inode)).i_mapping) {
                 share.object.store(null_mut(), SeqCst);
                 c::rust_pavo_synchronize();
-                ram.unpin(inode);
+                unpin(ram, inode);
                 given = false;
             } else {
-                punch(ram, inode);
+                punch(fs, inode);
                 refresh(inode);
             }
         }

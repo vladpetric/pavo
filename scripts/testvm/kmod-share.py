@@ -21,7 +21,9 @@ def until(what, f, seconds=15):
         assert time.time() < end, what + f": {shmem() - base} MiB in RAM"
         time.sleep(.1)
 def blocks(p): return os.stat(p).st_blocks
-def shared(*ps): return all(blocks(p) == 0 for p in ps)
+def shared(*ps):
+    """These have the same contents, and one of them has it."""
+    return sum(blocks(p) > 0 for p in ps) == 1
 
 try:
     for d in LS + MS: os.mkdir(d)
@@ -48,7 +50,7 @@ try:
         for p in random.sample(sorted(before), 40): assert attrs(p) == before[p], (p, attrs(p), before[p]); watched += 1
         return shmem() - base <= total + 8
     until("not shared", halved)
-    until("not all shared", lambda: shared(*(p for p in before)))
+    until("not all shared", lambda: all(shared(*(f"{m}/{n}" for m in MS for n in data if data[n] == d)) for d in set(data.values())))
     assert blocks(MS[0] + "/own.o") > 0
     for p, a in before.items(): assert attrs(p) == a, (p, attrs(p), a)
     for m in MS:
@@ -83,7 +85,7 @@ try:
         """So does who has it open."""
         fd = os.open(p, os.O_RDONLY); assert os.read(fd, 100) == big[:100]; out = write(p); assert os.pread(fd, 1 << 20, 0) == out; os.close(fd); return out
     def only_open(p): a = attrs(p); os.close(os.open(p, os.O_RDWR)); assert attrs(p) == a, "opening it changed it"; return big
-    def mode(p): os.chmod(p, 0o600); os.setxattr(p, "user.a", b"1"); assert shared(p); return big
+    def mode(p): os.chmod(p, 0o600); os.setxattr(p, "user.a", b"1"); assert shared(*names); return big
     def settled(p): q = p[:-1] + "c"; os.rename(p, q); assert get(q) == big; os.rename(q, p); return big
     def clone(p):
         i, o = os.open(p, os.O_RDONLY), os.open(p + ".o", os.O_CREAT | os.O_RDWR | os.O_TRUNC); n = 0
@@ -140,6 +142,36 @@ try:
     for seed in range(2): follow(reading, 2 << 20, 60, seed)
     print("read as they're shared ok", flush=True)
 
+    # RAM so full that sharing has no room for a copy, nor time to wait: what's the
+    # same is still found, and what went below comes to share what's in RAM
+    sh("umount", MS[0]); sh("umount", MS[1]); base = shmem()
+    for i in (0, 1): sh("mount", "-t", "pavofs", "-o", f"rules={top}/rules,size=64M", LS[i], MS[i])
+    used = lambda: (os.sync(), subprocess.run(["df", "--output=used", "-BM", top + "/fs"], capture_output=True, text=True).stdout.split()[-1])[1]
+    few = {f"few{i}.o": r.randbytes(1 << 20) for i in range(56)}; below = int(used()[:-1])
+    for m in MS:
+        for n, d in few.items(): put(f"{m}/{n}", d)
+    then = {f"{m}/{n}": attrs(f"{m}/{n}") for m in MS for n in few}
+    went = int(used()[:-1]) - below
+    until("not all shared with little room", lambda: shmem() - base <= 58 and int(used()[:-1]) - below <= 2)
+    for m in MS:
+        for n, d in few.items(): p = f"{m}/{n}"; assert get(p) == d and attrs(p) == then[p], p
+    print(f"little room: {went} MiB of the second 56 went below, and came back", flush=True)
+    # each changed, renamed out, or deleted, whichever has the data
+    for i, (n, d) in enumerate(few.items()):
+        a, b = (f"{m}/{n}" for m in (MS if i % 2 else MS[::-1]))
+        if i % 4 == 0: fd = os.open(a, os.O_RDWR); os.pwrite(fd, b"new", 0); os.close(fd); assert get(a) == b"new" + d[3:]
+        elif i % 4 == 1: os.rename(a, a + ".c"); assert get(a + ".c") == d; os.unlink(a + ".c")
+        elif i % 4 == 2: os.unlink(a)
+        else:
+            fd = os.open(b, os.O_RDONLY); m = mmap.mmap(fd, 0, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ)
+            with open(a, "r+b") as f: f.write(b"new")
+            assert m[:] == d and get(a) == b"new" + d[3:]; m.close(); os.close(fd)
+        assert get(b) == d and attrs(b) == then[b], (i % 4, b)
+    [os.unlink(f"{m}/{n}") for m in MS for n in os.listdir(m) if n.startswith("few")]
+    until("room kept", lambda: shmem() - base <= 2 and int(used()[:-1]) - below <= 2)
+    print("little room, changed ok", flush=True)
+    sh("umount", MS[0]); sh("umount", MS[1]); mount(0); mount(1)
+
     # an unmount takes its own, and writes them all
     every(); want = {n: get(f"{MS[0]}/{n}") for n in list(data) + ["x.o", "y.o", "own.o"]}
     sh("umount", MS[0])
@@ -154,7 +186,7 @@ try:
     for i in range(500): put(f"{MS[0]}/z{i}.o", big[:5000])
     sh("umount", MS[0]); sh("umount", MS[1]); assert get(LS[0] + "/z7.o") == big[:5000]
     # not if it isn't wanted
-    mount(0, ",noshare"); put(MS[0] + "/n1.o", big); put(MS[0] + "/n2.o", big); time.sleep(4); assert not shared(MS[0] + "/n1.o"); sh("umount", MS[0])
+    mount(0, ",noshare"); put(MS[0] + "/n1.o", big); put(MS[0] + "/n2.o", big); time.sleep(4); assert not shared(MS[0] + "/n1.o", MS[0] + "/n2.o"); sh("umount", MS[0])
     log = subprocess.run(["dmesg"], capture_output=True, text=True).stdout.split("kmod-share: start")[-1]
     assert not any(w in log for w in ("WARNING", "BUG", "Oops", "not written", "Busy inodes", "error")), log
     print("ok")

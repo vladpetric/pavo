@@ -124,8 +124,7 @@ pub(super) unsafe fn overflow(fs: &PavoFs, dentry: *mut c::dentry, cant_wait: bo
         if c::rust_mapping_deny_writable(mapping) != 0 {
             return Err(Errno::EXDEV);
         }
-        let data = share::object(inode).map_or(from, |o| o.dentry());
-        let moved = copy(&ram.mnt, from, data, &fs.lower).and_then(|(old, new)| {
+        let moved = copy(&ram.mnt, from, inode, &fs.lower).and_then(|(old, new)| {
             Ok((old, kbox_new(Content { file: new, was: AtomicPtr::new(null_mut()) })?))
         });
         let (old, new) = match moved {
@@ -145,8 +144,7 @@ pub(super) unsafe fn overflow(fs: &PavoFs, dentry: *mut c::dentry, cant_wait: bo
         }
         content_slot(inode).store(KBox::into_raw(new), Release);
         refresh(inode);
-        if data != from {
-            share::disown(inode);
+        if !share::disown(inode, (*from).d_inode) {
             return Ok(());
         }
 
@@ -188,6 +186,8 @@ pub(super) unsafe fn settle(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentr
         }
         if fs.in_ram(content(old)) {
             overflow(fs, old, false)?;
+        } else {
+            share::own_locked(inode, old)?;
         }
         let moved = &*content_slot(inode).load(Acquire);
 
@@ -229,13 +229,17 @@ pub(super) unsafe fn settle(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentr
 }
 
 /// A copy of the file @from, on @mnt, with no name, on @to: both, open. Its
-/// contents are @data's, which is @from, or the object it shares.
+/// contents are those of @ours, the inode of ours over it, which may share them,
+/// if that isn't NULL.
 ///
 /// # Safety
-/// @from is a regular file's, held, that nobody writes to; so is @data.
-pub(super) unsafe fn copy(mnt: &LowerMnt, from: *mut c::dentry, data: *mut c::dentry, to: &LowerMnt) -> Result<(LowerFile, LowerFile), Errno> {
+/// @from is a regular file's, held, that nobody writes to, and @ours too.
+pub(super) unsafe fn copy(mnt: &LowerMnt, from: *mut c::dentry, ours: *mut c::inode, to: &LowerMnt) -> Result<(LowerFile, LowerFile), Errno> {
     unsafe {
         let _mounter = to.as_mounter();
+        // an object's data may be moved meanwhile, by another of its files
+        let _reading = Reading::start();
+        let data = if ours.is_null() { None } else { share::object(ours) }.map_or(from, |o| o.dentry());
         let old = lower::open(mnt, data, c::O_RDWR | c::O_LARGEFILE | c::O_NOATIME)?;
         let new = lower::tmpfile(to)?;
 
@@ -368,7 +372,17 @@ unsafe fn copy_xattrs(from: *mut c::dentry, new: *mut c::dentry) -> Result<(), E
 
 /// The room left in RAM, in bytes.
 pub(super) fn room(mnt: &LowerMnt) -> u64 {
+    room_of(mnt).0
+}
+
+/// Whether it's less than an eighth of all there is.
+pub(super) fn little_room(mnt: &LowerMnt) -> bool {
+    let (left, all) = room_of(mnt);
+    left < all / 8
+}
+
+fn room_of(mnt: &LowerMnt) -> (u64, u64) {
     let mut st: c::kstatfs = unsafe { core::mem::zeroed() };
     let ret = unsafe { c::vfs_statfs(&mnt.path(mnt.root()), (&raw mut st).cast()) };
-    if ret != 0 { 0 } else { st.f_bavail as u64 * st.f_bsize as u64 }
+    if ret != 0 { (0, 0) } else { (st.f_bavail as u64 * st.f_bsize as u64, st.f_blocks as u64 * st.f_bsize as u64) }
 }

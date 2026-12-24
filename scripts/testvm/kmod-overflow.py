@@ -276,7 +276,7 @@ try:
             # one that doesn't fit leaves its room, so smaller ones after
             for size, count in ((1 << 20, (limit >> 20) + 1), (4096, 300)):
                 for i in range(count):
-                    with open(f"{M}/fill{size}-{i}.o", "wb", buffering=0) as f: f.write(b"f" * size)
+                    with open(f"{M}/fill{size}-{i}.o", "wb", buffering=0) as f: f.write(os.urandom(size))
             try:
                 for i in range(300): n = os.pwrite(fd, b"n" * 4096, len(w)); w += b"n" * n
                 assert False, "it grew with no room"

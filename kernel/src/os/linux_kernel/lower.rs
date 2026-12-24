@@ -372,6 +372,13 @@ impl LowerFile {
     }
 }
 
+impl LowerFile {
+    /// The reference on it, the caller's to give back.
+    pub fn into_raw(self) -> *mut c::file {
+        core::mem::ManuallyDrop::new(self).0.as_ptr()
+    }
+}
+
 impl Drop for LowerFile {
     fn drop(&mut self) {
         unsafe { c::fput(self.as_ptr()) }

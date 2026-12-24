@@ -607,6 +607,12 @@ void rust_pavo_share_later(void (*fn)(void), unsigned int ms)
 	queue_delayed_work(system_dfl_wq, &pavo_share, msecs_to_jiffies(ms));
 }
 
+void rust_pavo_share_now(void (*fn)(void))
+{
+	WRITE_ONCE(pavo_share_fn, fn);
+	mod_delayed_work(system_dfl_wq, &pavo_share, 0);
+}
+
 void rust_pavo_share_stop(void)
 {
 	cancel_delayed_work_sync(&pavo_share);
@@ -615,6 +621,11 @@ void rust_pavo_share_stop(void)
 void rust_pavo_nap(void)
 {
 	usleep_range(50, 200);
+}
+
+void rust_mark_inode_dirty(struct inode *inode)
+{
+	mark_inode_dirty(inode);
 }
 
 u64 rust_ms(void)
@@ -671,7 +682,8 @@ ssize_t rust_pavo_splice_object(struct file *file, loff_t *pos,
 				struct pipe_inode_info *pipe, size_t len,
 				unsigned int flags)
 {
-	return vfs_splice_read(file, pos, pipe, len, flags);
+	/* not its pages: its host may be written to once it's no longer that */
+	return copy_splice_read(file, pos, pipe, len, flags);
 }
 
 /*

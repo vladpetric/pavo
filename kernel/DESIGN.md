@@ -301,10 +301,16 @@ step 4 moves to step 2.
 their data is in an object, a file of the tmpfs with no name that nobody writes
 to. Only data is shared: attributes, xattrs and size stay with each file.
 
-- A file is looked at 2 s after its last writer closed it, by one worker, which
-  names its contents: the SHA-256 that git gives a blob. Of the first file with
-  some contents only that name is kept; the second makes the object, and both
-  give back their own pages.
+- A file is looked at 2 s after its last writer closed it, or at once if less than
+  an eighth of RAM is left, by one worker, which names its contents: the SHA-256
+  that git gives a blob. Of the first file with some contents only that name is
+  kept; the second makes the object.
+- Making an object takes no room: it's one of the two files' own data, its host's,
+  and the other gives back its pages. A host that changes copies the data to a
+  new one, if others have it still; with no room for that, it goes on below.
+- A file whose contents went below for want of room gives them back too, if a file
+  in RAM has the same. It can't be a host: that would keep a disk busy that is
+  another mount's. So of two that both went below, each keeps its own.
 - A file opened for writing, or cut by its path, gets its data back first. So no
   path that writes knows of objects. What's mapped shared, too, even to be read:
   it has to see later writes.
@@ -327,8 +333,9 @@ is the kernel's default, one copy of each saves 26% of two trees' and not 50. In
 one tree there's 1% to save; of tracked files in two trees, 50%.
 
 Sharing comes after the write, so it doesn't bound what a build needs at its
-peak; and a file that's gone below isn't shared again. Both trees built at once
-(`twoatonce.sh`, VM 1, mean of 2; MiB below include 53 that aren't outputs):
+peak. Both trees built at once, before there was a hurry when RAM is short, or
+sharing for files that had gone below (`twoatonce.sh`, VM 1, mean of 2; MiB below
+include 53 that aren't outputs):
 
 | size= | most in RAM, shared / not | below at the end, shared / not | seconds |
 |---|---|---|---|
@@ -341,8 +348,7 @@ Tests: `kmod-share.py`, which changes a file in every way while three more have
 its contents, and writes to and reads files just as they are shared;
 `kmod-overflow.py --same`.
 
-Not done: an object while RAM is full, as making one needs room for a moment;
-tracked files, and what is below. For those:
+Not done: tracked files, and what is below. For those:
 
 ### Below: to be tried
 

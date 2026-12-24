@@ -246,6 +246,9 @@ unsafe fn dentry_of(file: *mut c::file) -> *mut c::dentry {
 /// @file is an open file of ours, its inode locked, and nobody is Reading it
 /// here.
 unsafe fn overflowed(file: *mut c::file, e: Errno) -> bool {
+    if ram::is_full(e) {
+        share::full();
+    }
     ram::is_full(e) && unsafe { content::overflow(fs_of((*file).f_inode), dentry_of(file), false) }.is_ok()
 }
 
@@ -548,6 +551,7 @@ impl StackFileOps for DataFile {
             }
             // where the one below is doesn't matter, but as what this moves
             let _writing = Writing::lock(file);
+            let _reading = Reading::start();
             let real = source(file)?;
             let _mounter = as_mounter(file);
             let pos = loff_to_result(c::vfs_llseek(real, offset, whence))?;
