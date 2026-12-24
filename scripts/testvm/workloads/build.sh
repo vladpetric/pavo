@@ -8,6 +8,8 @@ P=$W/prefix/usr   # what they build
 TRIPLE=x86_64-pc-linux-gnu
 # shellcheck source=workloads/kde.sh
 . "$data/kde.sh"
+# shellcheck source=workloads/llvm.sh
+. "$data/llvm.sh"
 
 environment() {
     export CFLAGS=-O2 CXXFLAGS=-O2 TMPDIR=$B/tmp
@@ -117,12 +119,16 @@ make_install() { env -u MAKEFLAGS -u MFLAGS make install; }
 
 each_module() { # SET
     modules=()
+    [[ $1 != llvm ]] || { build_llvm; return; }
     build_gcc
     [[ $1 != kde ]] || { kde_environment; build_kde; }
 }
 do_build() { # SET JOBS
     environment
     each_module "$1"
+    # few, and each takes all the jobs there are
+    [[ $1 != llvm ]] || SERIAL=1
+    export JOBS=$2
     makefile "$1" > "$B/modules.mk"
     local run=(-C "$B" -f modules.mk --no-print-directory ${KEEP_GOING:+-k})
     if [[ $1 == kde ]]; then
@@ -175,6 +181,7 @@ C
     echo "gcc: ok"
 }
 do_check() {
+    [[ ! -e $P/bin/clang ]] || { check_llvm; return; }
     check_gcc
     [[ ! -e $P/bin/kwin_wayland ]] || check_kde
 }

@@ -253,7 +253,7 @@ what's written with that is from another round.
 | ... unmount, s | | 2.4 | 1.6 |
 | KDE, s | 898.2 | 900.0 | 897.9 (4 GiB) |
 | ... MiB written, and by a sync after | 15034 | 2234 | 7457 |
-| ... with the unmount | 15227 | 13127 | not measured yet |
+| ... with the unmount | 15227 | 13127 | 13186 |
 | ... most RAM for files, MiB | | 8748 | 3902 |
 | ... unmount, s | | 22.5 | 19.0 |
 

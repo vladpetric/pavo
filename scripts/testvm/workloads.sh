@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Two big builds from source, as the work a file system does in real life: GCC
-# with its dependencies, and KDE Plasma (Wayland) with Qt and everything below
-# it down to the C library. In the test VM, as root or a user with sudo.
+# Three big builds from source, as the work a file system does in real life: GCC
+# with its dependencies, KDE Plasma (Wayland) with Qt and everything below it down
+# to the C library, and LLVM with Clang, its other tools and its runtimes. In the test VM, as root or a user with sudo.
 #   workloads.sh deps             the Ubuntu packages the builds start from
 #   workloads.sh fetch [SET]      every source (sources.tsv), once, to $WL_DL
 #   workloads.sh tree SET DIR     a new git work tree: SET's sources, committed,
@@ -10,9 +10,10 @@
 #   workloads.sh gcc DIR [JOBS]   build GCC in a gcc tree, without the network
 #   workloads.sh kde DIR [JOBS]   build Plasma in a kde tree: first that GCC, then
 #   the rest with it
+#   workloads.sh llvm DIR [JOBS]  build LLVM in an llvm tree, with the system's GCC
 #   workloads.sh check DIR        does what was built work?
 #   workloads.sh clean DIR        remove build, prefix and log
-# SET is gcc or kde. A build that failed goes on where it stopped; the modules
+# SET is gcc, kde or llvm. A build that failed goes on where it stopped; the modules
 # done are in DIR/build/.done, and how long each took in DIR/log/times.tsv. With
 # KEEP_GOING set, a module that fails isn't the end: the ones that don't need it are
 # built. Modules build at once, as far as they don't need each other, and share JOBS
@@ -34,9 +35,10 @@ die() { echo "workloads: $*" >&2; exit 1; }
 as_root() { if ((EUID == 0)); then "$@"; else sudo "$@"; fi; }
 
 # The rows of sources.tsv for set $1: NAME VERSION SHA256 URL [ONLY]. The kde
-# set has the gcc one in it. ONLY: the one directory of the archive to extract.
+# set has the gcc one in it, and the llvm one two of its tools. ONLY: the one directory of the archive to extract.
 sources() {
-    awk -F'\t' -v s="$1" '!/^#/ && NF && ($1 == s || s == "kde") { print $2, $3, $4, $5 ($6 ? " " $6 : "") }' "$data/sources.tsv"
+    awk -F'\t' -v s="$1" '!/^#/ && NF && ($1 == s || s == "kde" && $1 == "gcc" ||
+            s == "llvm" && $2 ~ /^(cmake|ninja)$/) { print $2, $3, $4, $5 ($6 ? " " $6 : "") }' "$data/sources.tsv"
 }
 
 fetch() {
@@ -76,8 +78,8 @@ tree() { # SET DIR
     # the sources' own ignore rules and attributes would hide files from git here
     find "$2/src" \( -name .gitignore -o -name .gitattributes -o -name .git \) -prune -exec rm -rf {} +
     echo "$1" > "$2/workload"
-    # and what configure steps make beside their sources: meson's lock, and Kirigami's
-    printf '%s\n' /build/ /prefix/ /log/ '/src/*/subprojects/.wraplock' /src/kirigami/.qmllint.ini > "$2/.gitignore"
+    # and what builds make beside their sources: Python's, meson's lock, and Kirigami's
+    printf '%s\n' /build/ /prefix/ /log/ __pycache__/ '/src/*/subprojects/.wraplock' /src/kirigami/.qmllint.ini > "$2/.gitignore"
     cd "$2"
     git init -q
     git config gc.auto 0
@@ -107,8 +109,9 @@ case ${1:-} in
     fetch) fetch "${2:-}" ;;
     fetch-one) shift; fetch_one "$@" ;;
     tree) tree "$2" "$(realpath -m "$3")" ;;
-    gcc | kde)
-        [[ $1 == gcc || $(< "$2/workload") == kde ]] || die "$2 has no Plasma sources"
+    gcc | kde | llvm)
+        has=$(< "$2/workload")
+        [[ $1 == "$has" || $1 == gcc && $has == kde ]] || die "$2 has the sources for $has"
         [[ -z ${VCACHE_DIR:-} ]] || { mkdir -p "$VCACHE_DIR"; VCACHE_DIR=$(realpath "$VCACHE_DIR"); }
         inside "$2" build "$1" "${3:-$(nproc)}" ;;
     check) inside "$2" check-inside ;;

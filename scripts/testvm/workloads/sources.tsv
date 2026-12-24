@@ -339,3 +339,4 @@ kde	vendor/windows-link-0.2.1	0.2.1	f0805222e57f7521d6a62e36fa9163bc891acd422f97
 kde	vendor/windows-sys-0.61.2	0.61.2	ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc	https://static.crates.io/crates/windows-sys/windows-sys-0.61.2.crate
 kde	libsecret	0.21.8.2	142948339c5b971d8f6a8c7099521f6fd319b6fe73d2694b4e6d3310ed28b6e6	https://download.gnome.org/sources/libsecret/0.21/libsecret-0.21.8.2.tar.xz
 kde	cups	2.4.21	7ec48cf2a818266a31f8c38cb4c986c689f7776605de83b352a55e7281bea70f	https://github.com/OpenPrinting/cups/releases/download/v2.4.21/cups-2.4.21-source.tar.gz
+llvm	llvm	23.1.8	3c29e3e3f31b01df916fabbbf3590bb1901e6e88f96daa1891f9722a33916433	https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.8/llvm-project-23.1.8.src.tar.xz

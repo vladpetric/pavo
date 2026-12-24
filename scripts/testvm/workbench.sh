@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# workloads.sh's builds, GCC and KDE Plasma, compared on file systems: in the
+# workloads.sh's builds, GCC, KDE Plasma and LLVM, compared on file systems: in the
 # test VM as root, with nothing else running.
-#   workbench.sh gcc|kde [REPS]     results to /var/tmp/bench/SET[-cached].tsv
+#   workbench.sh gcc|kde|llvm [REPS]     results to /var/tmp/bench/SET[-cached].tsv
 # Every arm gets a new filesystem on $DEV with a copy of the work tree $TREE (made
 # by `workloads.sh tree`; its sources only), cold, and builds it. ARMS: ext4, xfs,
 # zfs, pavo (over ext4), pavo@SIZE (with that much RAM for files), pavo-xfs (over
