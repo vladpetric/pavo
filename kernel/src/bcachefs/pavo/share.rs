@@ -35,7 +35,7 @@ use core::ptr::{null_mut, NonNull};
 use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering::*};
 
 use crate::c;
-use crate::os::lower::{self, LowerFile, LowerMnt};
+use crate::os::lower::{self, Handle, LowerFile, LowerMnt};
 use crate::util::alloc::{kbox_new, KBox, Vec};
 use crate::util::errno::{ret_to_result_void, Errno};
 
@@ -43,9 +43,9 @@ use super::content::{self, content_inode, Reading};
 use super::fs_of;
 use super::inode::{content_slot, lower_inode, refresh, share_of};
 use super::ram::{self, Ram};
-use super::PavoFs;
+use super::{reflink, PavoFs};
 
-type Id = [u8; 32];
+pub(super) type Id = [u8; 32];
 
 pub(super) struct Object {
     /// Held open. It's one of the files that have it, that one's own below, till
@@ -100,6 +100,8 @@ pub(super) struct Share {
 
 const LISTED: u32 = 1;
 const NAMED:  u32 = 2;
+/// It's below, and was looked at since it changed.
+const SEEN:   u32 = 4;
 /// Above those: the bucket its name is in.
 const BUCKET: u32 = 8;
 
@@ -107,6 +109,11 @@ impl Share {
     pub(super) fn new() -> Self {
         Share { object: AtomicPtr::new(null_mut()), changes: AtomicU32::new(0), moving: AtomicU32::new(0),
                 state: AtomicU32::new(0), at: AtomicUsize::new(0) }
+    }
+
+    /// How often its file was about to change.
+    pub(super) fn changes(&self) -> u32 {
+        self.changes.load(SeqCst)
     }
 
     /// @f, which reads the inode below's attributes, when they're the file's.
@@ -161,6 +168,10 @@ struct Late {
 
 struct Table {
     names: [Vec<(Id, Has)>; BUCKETS],
+    /// Of files below, by the filesystem too, one that had the contents
+    below: [Vec<(Id, *mut c::super_block, Handle)>; BUCKETS],
+    /// The filesystems below, and how many mounts are over each
+    disks: Vec<(*mut c::super_block, usize)>,
     /// Files to look at, held, the oldest first: from @next on, and None for
     /// one that's been deleted since
     late:  Vec<Option<Late>>,
@@ -177,7 +188,7 @@ static LITTLE: AtomicBool = AtomicBool::new(false);
 struct Global(UnsafeCell<Table>);
 // SAFETY: used by with_table() alone, under its lock
 unsafe impl Sync for Global {}
-static TABLE: Global = Global(UnsafeCell::new(Table { names: [const { Vec::new() }; BUCKETS], late: Vec::new(), next: 0 }));
+static TABLE: Global = Global(UnsafeCell::new(Table { names: [const { Vec::new() }; BUCKETS], below: [const { Vec::new() }; BUCKETS], disks: Vec::new(), late: Vec::new(), next: 0 }));
 
 fn with_table<R>(f: impl FnOnce(&mut Table) -> R) -> R {
     unsafe {
@@ -285,6 +296,28 @@ impl Table {
         self.late[share.at.load(Relaxed)] = None;
         share.state.fetch_and(!LISTED, Relaxed);
     }
+}
+
+/// The file on @sb that had what @id names, if that isn't @me; if none is known,
+/// it's @me from here on.
+pub(super) fn known_below(id: &Id, sb: *mut c::super_block, me: Handle) -> Result<Option<Handle>, Errno> {
+    with_table(|t| {
+        let b = &mut t.below[bucket(id)];
+        if let Some((_, _, h)) = b.iter().find(|(i, s, _)| i == id && *s == sb) {
+            return Ok((*h != me).then_some(*h));
+        }
+        b.push((*id, sb, me))?;
+        Ok(None)
+    })
+}
+
+/// known_below()'s of @id is @me.
+pub(super) fn now_below(id: &Id, sb: *mut c::super_block, me: Handle) {
+    with_table(|t| {
+        if let Some(e) = t.below[bucket(id)].iter_mut().find(|(i, s, _)| i == id && *s == sb) {
+            e.2 = me;
+        }
+    })
 }
 
 // ── Files that change ────────────────────────────────────────────────────
@@ -410,8 +443,8 @@ unsafe fn rehouse(ram: &Ram, object: NonNull<Object>) -> Result<(), Errno> {
 /// what's in @inode: so nobody sees its times change.
 ///
 /// # Safety
-/// @inode is ours, its name in RAM, and locked.
-unsafe fn in_place(fs: &PavoFs, inode: *mut c::inode, f: impl FnOnce(*mut c::file) -> Result<(), Errno>) -> Result<(), Errno> {
+/// @inode is ours, and locked.
+pub(super) unsafe fn in_place(fs: &PavoFs, inode: *mut c::inode, f: impl FnOnce(*mut c::file) -> Result<(), Errno>) -> Result<(), Errno> {
     unsafe {
         let share = share_of(inode);
         let (mnt, below) = home(fs, inode);
@@ -488,18 +521,24 @@ pub(super) fn full() {
 
 // ── The worker ───────────────────────────────────────────────────────────
 
-/// A writer of @inode is gone: it's looked at later.
+/// Somebody who had @inode open is gone, a @writer or not: it's looked at later.
 ///
 /// # Safety
 /// @inode is ours, a regular file, held.
-pub(super) unsafe fn written(inode: *mut c::inode) {
+pub(super) unsafe fn closed(inode: *mut c::inode, writer: bool) {
     unsafe {
-        let fs = fs_of(inode);
-        let Some(ram) = &fs.ram else { return };
         let share = share_of(inode);
-        if !ram.share || (*lower_inode(inode)).i_sb != ram.mnt.sb() || (*inode).__bindgen_anon_1.i_nlink == 0 ||
-            share.state.load(Relaxed) & LISTED != 0
+        if share.state.load(Relaxed) & (LISTED | if writer { 0 } else { SEEN }) != 0 ||
+            (*inode).__bindgen_anon_1.i_nlink == 0
         {
+            return;
+        }
+        let ram = fs_of(inode).ram.as_ref().filter(|ram| (*lower_inode(inode)).i_sb == ram.mnt.sb());
+        let worth = match ram {
+            Some(ram) => writer && ram.share,
+            None      => reflink::worth(inode, writer),
+        };
+        if !worth {
             return;
         }
         let listed = with_table(|t| {
@@ -518,7 +557,7 @@ pub(super) unsafe fn written(inode: *mut c::inode) {
         if listed {
             // looked at now and then: it costs more than the rest of this
             static WRITTEN: AtomicU32 = AtomicU32::new(0);
-            if WRITTEN.fetch_add(1, Relaxed) % 32 == 0 && content::little_room(&ram.mnt) {
+            if let Some(ram) = ram && WRITTEN.fetch_add(1, Relaxed) % 32 == 0 && content::little_room(&ram.mnt) {
                 full();
             }
             if LITTLE.load(Relaxed) {
@@ -560,8 +599,7 @@ unsafe extern "C" fn work() {
             if let Ok(inode) = next {
                 // an error leaves a file as it is
                 let _ = look(inode.as_ptr());
-                if LITTLE.load(Relaxed) {
-                    let ram = fs_of(inode.as_ptr()).ram.as_ref().expect("it's in RAM");
+                if let Some(ram) = &fs_of(inode.as_ptr()).ram && LITTLE.load(Relaxed) {
                     LITTLE.store(content::little_room(&ram.mnt), Relaxed);
                 }
                 c::iput(inode.as_ptr());
@@ -599,10 +637,13 @@ unsafe fn named_in_ram(inode: *mut c::inode) -> bool {
 /// The worker's lock is held, and @inode.
 unsafe fn look(inode: *mut c::inode) -> Result<(), Errno> {
     unsafe {
-        let ram = fs_of(inode).ram.as_ref().expect("it was in RAM");
         let share = share_of(inode);
         let changes = share.changes.load(SeqCst);
         fence(SeqCst);
+        if !named_in_ram(inode) {
+            share.state.fetch_or(SEEN, Relaxed);
+            return reflink::look(inode, changes);
+        }
         if !fit(inode, changes) {
             return Ok(());
         }
@@ -767,9 +808,20 @@ impl Drop for Paused {
     }
 }
 
+/// A mount is made over @below.
+pub(super) fn mounting(below: *mut c::super_block) -> Result<(), Errno> {
+    with_table(|t| match t.disks.iter_mut().find(|(s, _)| *s == below) {
+        Some((_, n)) => {
+            *n += 1;
+            Ok(())
+        }
+        None => Ok(t.disks.push((below, 1))?),
+    })
+}
+
 /// @sb is being unmounted: nothing here holds an inode of it any more, or finds
-/// one.
-pub(super) fn unmounting(sb: *mut c::super_block) {
+/// one, nor a file on @below, which it was over, if no other mount is.
+pub(super) fn unmounting(sb: *mut c::super_block, below: *mut c::super_block) {
     let _paused = pause();
     let mut at = 0;
     loop {
@@ -792,7 +844,17 @@ pub(super) fn unmounting(sb: *mut c::super_block) {
         let Some(inode) = next else { break };
         unsafe { c::iput(inode.as_ptr()) }
     }
-    with_table(|t| t.forget(0..BUCKETS, |i| unsafe { (*i).i_sb } == sb));
+    with_table(|t| {
+        t.forget(0..BUCKETS, |i| unsafe { (*i).i_sb } == sb);
+        if let Some(i) = t.disks.iter().position(|(s, _)| *s == below) {
+            t.disks[i].1 -= 1;
+            if t.disks[i].1 != 0 {
+                return;
+            }
+            t.disks.swap_remove(i);
+        }
+        t.below.iter_mut().for_each(|b| b.retain(|(_, s, _)| *s != below));
+    });
 }
 
 /// No more runs of the worker: for the module to go.

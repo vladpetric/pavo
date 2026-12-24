@@ -366,8 +366,8 @@ crate::vfs_ops! {
     fn release(_inode: *mut c::inode, file: *mut c::file) -> Result<(), Errno>
     {
         unsafe {
-            if (*file).f_mode & c::FMODE_WRITE != 0 && is_reg(file) {
-                share::written((*file).f_inode);
+            if is_reg(file) {
+                share::closed((*file).f_inode, (*file).f_mode & c::FMODE_WRITE != 0);
             }
             take(file)
         };

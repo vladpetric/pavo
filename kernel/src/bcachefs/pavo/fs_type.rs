@@ -135,7 +135,7 @@ impl FsType for Pavo {
                 fc.errorfc(format_args!("size: PAVO's mounts share one limit, and it's another"));
             }
         })?;
-        let fs = KBox::new(PavoFs { lower, ram, lowerdir, vfs_sb: MountedOn::new() }, GFP_KERNEL)?;
+        let fs = KBox::new(PavoFs { reflinks: super::reflink::How::new(&lower, share), lower, ram, lowerdir, vfs_sb: MountedOn::new() }, GFP_KERNEL)?;
 
         // SAFETY: the LowerMnt's kern_unmount() waits for one, before the
         // mount and then the box are freed
@@ -158,6 +158,9 @@ impl FsType for Pavo {
             }
         };
         let fs = sb.sb().data();
+        // one that isn't mounted after all leaves the count too high: then some
+        // hints are kept for nothing
+        super::share::mounting(fs.lower.sb())?;
         if fs.ram.is_some() && !fc.rdonly() {
             super::spill::clean(&fs.lower)?;
         }
@@ -179,9 +182,9 @@ impl FsType for Pavo {
     }
 
     fn unmounting(sb: &SuperBlock<PavoFs>) {
+        super::share::unmounting(sb.as_ptr(), sb.data().lower.sb());
         if let Some(ram) = &sb.data().ram {
             crate::os::lower::on_worker(|| {
-                super::share::unmounting(sb.as_ptr());
                 if ram.spill {
                     super::spill::spill(sb, ram);
                 }

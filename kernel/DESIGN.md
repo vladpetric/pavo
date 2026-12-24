@@ -348,9 +348,31 @@ Tests: `kmod-share.py`, which changes a file in every way while three more have
 its contents, and writes to and reads files just as they are shared;
 `kmod-overflow.py --same`.
 
-Not done: tracked files, and what is below. For those:
+### Below, by reflinks: done
 
-### Below: to be tried
+`reflink.rs`. The same worker looks at files whose name is below, tracked ones
+that is, a while after they were written, or read if they're no larger than
+16 MiB; and gives those with the same contents the same blocks, if the
+filesystem below can: XFS, btrfs and ZFS; not ext4.
+
+- What it knows is a hint: of some contents' name, the file handle of a file that
+  had them. That file may be renamed, changed or gone since, and by others.
+- On XFS and btrfs a dedupe (as of FIDEDUPERANGE) compares the two, locked, and
+  shares. ZFS has none: what's found is cloned to a file with no name, which
+  nobody else can change; if that has the right contents, by its hash, it's
+  cloned over the file that was looked at, which is locked, and nobody's writing
+  to. Either way no file's contents change at any time, so there's nothing for a
+  crash to spoil, and nothing for PAVO to remember across one.
+- It saves room, not writes: a new file is written out before it's shared. And
+  each file still has its own page cache.
+
+Tests: `kmod-reflink.py xfs|btrfs|zfs|ext4` (272 MiB of files in 138 on XFS and
+btrfs, 141 on ZFS); `kmod-reflink-crash.py`, 40 shutdowns of XFS, 20 of them with
+some of it shared; `kmod-overflow.py --tracked --same --fs ...`. The last found
+that ZFS by itself shows zeros past the old end to who reads a file that grows,
+if it's mapped: so ZFS isn't tested with that. Not tested: a crash on ZFS.
+
+### Below, objects: to be tried
 
 Many copies of a file, one stored: clones and work trees of one repository, the
 same outputs built in each, a branch checked out again. Two ways, not exclusive:

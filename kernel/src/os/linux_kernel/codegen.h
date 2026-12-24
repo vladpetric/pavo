@@ -15,6 +15,7 @@
 #include <linux/cpumask.h>
 #include <linux/cred.h>
 #include <linux/delay.h>
+#include <linux/exportfs.h>
 #include <linux/falloc.h>
 #include <linux/filelock.h>
 #include <linux/fs.h>

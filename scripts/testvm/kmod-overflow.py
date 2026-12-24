@@ -18,6 +18,8 @@ ap.add_argument("--size", default="512M"); ap.add_argument("--seconds", type=flo
 ap.add_argument("--threads", type=int, default=8); ap.add_argument("--files", type=int, default=400)
 ap.add_argument("--fill", type=float, default=4, help="how much there is, of what fits"); ap.add_argument("--fs", default="ext4"); ap.add_argument("--full", action="store_true")
 ap.add_argument("--same", action="store_true", help="few different contents, in files left alone at times: they're shared")
+ap.add_argument("--opts", default="", help="more mount options, from a comma on")
+ap.add_argument("--tracked", action="store_true", help="nothing in RAM: files below, for their blocks to be shared")
 ap.add_argument("--plain", action="store_true", help="on the filesystem below alone: whether the test itself is right")
 ap.add_argument("--seed", type=int, default=random.randrange(1 << 30))
 a = ap.parse_args()
@@ -27,9 +29,10 @@ L, M, S = top + "/l", top + "/m", top + "/store"
 [os.mkdir(d) for d in (L, M)]
 def sh(*c): subprocess.run(c, check=True)
 sh("truncate", "-s", str(int(limit * (2 if a.full else max(3 * a.fill, 2)))), top + "/img")
-sh("mkfs." + a.fs, "-q", top + "/img"); sh("mount", "-o", "loop,discard", top + "/img", L)
-open(top + "/rules", "w").write("*.o\nout/\n")
-def mount(): sh("mount", "--bind", L, M) if a.plain else sh("mount", "-t", "pavofs", "-o", f"rules={top}/rules,size={a.size}", L, M)
+if a.fs == "zfs": sh("zpool", "create", "-f", "-m", L, "pavooverflow", top + "/img")
+else: sh("mkfs." + a.fs, "-q", top + "/img"); sh("mount", "-o", "loop,discard", top + "/img", L)
+open(top + "/rules", "w").write("*.none\n" if a.tracked else "*.o\nout/\n")
+def mount(): sh("mount", "--bind", L, M) if a.plain else sh("mount", "-t", "pavofs", "-o", f"rules={top}/rules,size={a.size}{a.opts}", L, M)
 def shmem(): return int(next(l for l in open("/proc/meminfo") if l.startswith("Shmem:")).split()[1]) << 10
 def used(p): s = os.statvfs(p); return (s.f_blocks - s.f_bfree) * s.f_frsize
 mean = max(int(limit * a.fill) // (a.threads * a.files), 4096)
@@ -223,14 +226,17 @@ def grow_reader(k):
             for _ in range(r.choice((1, 3, 30))):
                 size = os.fstat(fd).st_size // 8
                 if not size: continue
-                if m is None and r.random() < .3: m = mmap.mmap(fd, size * 8, prot=mmap.PROT_READ); mapped = size
+                # ZFS by itself shows zeros past what was the end to who reads a file
+                # that grows and is mapped
+                if m is None and a.fs != "zfs" and r.random() < .3: m = mmap.mmap(fd, size * 8, prot=mmap.PROT_READ); mapped = size
                 i = r.randrange(max(size - 2000, 1)) if r.random() < .5 else 0
                 count = min(size - i, r.choice((10, 2000, 20_000)))
                 for b, what in ((os.pread(fd, count * 8, i * 8), "read"),
                                 (m[i * 8:(i + count) * 8] if m and i + count <= mapped else b"", "mapped")):
                     if len(b) < 8: continue
                     n = n or int.from_bytes(b[:8], "little") >> 40
-                    if b != words(n, i, len(b) // 8): raise AssertionError(f"{p}, file {n}: {what} at word {i}, {size} long: {b[:16].hex()}")
+                    if b != words(n, i, len(b) // 8): raise AssertionError(f"{p}, file {n}: {what} at word {i}, {size} long: "
+                                     + next(f"from byte {j}: {b[j:j + 16].hex()}, of {len(b)}" for j, (x, y) in enumerate(zip(b, words(n, i, len(b) // 8))) if x != y))
                 times += 1
         finally:
             if m: m.close()
@@ -262,7 +268,10 @@ try:
     print(f"{sum(ops.values())} changes, {sum(refused.values())} refused; {sum(map(len, names))} files of {total >> 20} MiB "
           f"at the end; at most {most >> 20} MiB in RAM, {below >> 20} below", flush=True)
     print(" ".join(f"{k}:{v}" for k, v in sorted(ops.items())))
-    if a.plain: everything(M, "plain"); print("ok, plain"); sys.exit()
+    if a.plain or a.tracked:
+        everything(M, "at the end")
+        if a.tracked: time.sleep(5); sh("umount", M); everything(L, "below after the unmount")
+        print("ok, plain" if a.plain else "ok, tracked"); sys.exit()
     assert most <= limit + (32 << 20), "over the limit"
     assert a.fill < 1 or below > limit // 4, "nothing much went below"
     if not a.full:
@@ -306,4 +315,5 @@ try:
 finally:
     stop.set(); done.set()
     subprocess.run(["umount", "-l", M], check=False); subprocess.run(["umount", "-l", L], check=False)
+    if a.fs == "zfs": subprocess.run(["zpool", "destroy", "-f", "pavooverflow"])
     shutil.rmtree(top, ignore_errors=True)

@@ -255,7 +255,7 @@ const ALLOWLIST_FUNCTION: &[&str] = &[
     // os/linux_kernel/lower.rs: the filesystem below ours
     "kern_path", "lookup_one_unlocked", "start_creating", "end_creating", "end_removing",
     "start_renaming_dentry", "end_renaming",
-    "backing_file_open", "backing_tmpfile_open", "backing_file_read_iter", "backing_file_write_iter",
+    "exportfs_encode_inode_fh", "exportfs_decode_fh", "backing_file_open", "backing_tmpfile_open", "backing_file_read_iter", "backing_file_write_iter",
     "backing_file_splice_read", "backing_file_splice_write", "backing_file_mmap",
     "get_inode_acl", "get_cached_acl_rcu", "vfs_set_acl", "vfs_remove_acl",
     "vfs_fileattr_get", "vfs_fileattr_set",

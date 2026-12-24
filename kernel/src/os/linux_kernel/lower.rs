@@ -289,6 +289,11 @@ impl LowerMnt {
         }
     }
 
+    /// Whether files here have a Handle.
+    pub fn has_handles(&self) -> bool {
+        unsafe { !(*self.sb()).s_export_op.is_null() }
+    }
+
     /// Whether @dentry is on this one's filesystem.
     ///
     /// # Safety
@@ -373,6 +378,10 @@ impl LowerFile {
 }
 
 impl LowerFile {
+    pub fn inode(&self) -> *mut c::inode {
+        unsafe { (*self.as_ptr()).f_inode }
+    }
+
     /// The reference on it, the caller's to give back.
     pub fn into_raw(self) -> *mut c::file {
         core::mem::ManuallyDrop::new(self).0.as_ptr()
@@ -427,6 +436,46 @@ pub unsafe fn open_inode(mnt: &LowerMnt, inode: *mut c::inode, flags: u32) -> Re
         let d = LowerRef::adopt(NonNull::new(c::d_find_any_alias(inode)).ok_or(Errno::ESTALE)?);
         open(mnt, d.as_ptr(), flags)
     }
+}
+
+/// What finds a file again on its filesystem, whatever its name is then.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Handle {
+    fid: [u32; 8],
+    len: i32,
+    ty:  i32,
+}
+
+impl Handle {
+    /// # Safety
+    /// @inode is held.
+    pub unsafe fn of(inode: *mut c::inode) -> Result<Handle, Errno> {
+        let mut h = Handle { fid: [0; 8], len: 8, ty: 0 };
+        h.ty = unsafe { c::exportfs_encode_inode_fh(inode, h.fid.as_mut_ptr().cast(), &mut h.len, null_mut(), 0) };
+        // FILEID_INVALID, for one: it's too long
+        if h.ty <= 0 || h.ty == 0xff || h.len > 8 { Err(Errno::EOVERFLOW) } else { Ok(h) }
+    }
+}
+
+/// The regular file on @mnt that @handle is of, opened: ESTALE if it's gone.
+pub fn open_handle(mnt: &LowerMnt, handle: &Handle, flags: u32) -> Result<LowerFile, Errno> {
+    unsafe extern "C" fn any(_: *mut core::ffi::c_void, _: *mut c::dentry) -> core::ffi::c_int {
+        1
+    }
+    unsafe {
+        let mut h = *handle;
+        let d = or_err(c::exportfs_decode_fh(mnt.mnt.as_ptr(), h.fid.as_mut_ptr().cast(), h.len, h.ty, Some(any), null_mut()))?;
+        let d = LowerRef::adopt(d);
+        if (*d.inode()).i_mode as u32 & c::S_IFMT != c::S_IFREG {
+            return Err(Errno::ESTALE);
+        }
+        open(mnt, d.as_ptr(), flags)
+    }
+}
+
+/// Whether @file's filesystem has files that share blocks, in some way.
+pub fn can_remap(file: &LowerFile) -> bool {
+    unsafe { (*(*file.as_ptr()).f_op).remap_file_range.is_some() }
 }
 
 /// @file, on @mnt, made @size long.

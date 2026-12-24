@@ -28,6 +28,7 @@ mod file;
 mod fs_type;
 mod inode;
 mod ram;
+mod reflink;
 mod rules;
 mod share;
 mod spill;
@@ -51,6 +52,8 @@ pub(crate) struct PavoFs {
     lower:    LowerMnt,
     /// Where ignored files are, if a table says which those are
     ram:      Option<Pin<KBox<Ram>>>,
+    /// Whether files below with the same contents get the same blocks, and how
+    reflinks: reflink::How,
     /// "lowerdir", if it was given: for show_options().
     lowerdir: Option<CString>,
     vfs_sb:   MountedOn<PavoFs>,
