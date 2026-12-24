@@ -70,11 +70,13 @@ def worker(k):
         return f"{r.choice(dirs)}/{seq}.o"
     def pick(): return r.choice(list(mine)) if mine else None
     def create(p=None):
-        p = p or new_name(); d = some(length()); mine[p] = bytearray()
+        p = p or new_name(); d = some(length())
+        # one that a replace() without room has left is the same file, cut
+        mine.setdefault(p, bytearray()); w = mine[p]; del w[:]
         with open(p, "wb", buffering=0) as f:
             at = 0
             while at < len(d):
-                n = f.write(d[at:at + r.choice((512, 4096, 100_000, 1 << 20))]); mine[p] += d[at:at + n]; at += n
+                n = f.write(d[at:at + r.choice((512, 4096, 100_000, 1 << 20))]); w += d[at:at + n]; at += n
     def pwrite(p, at, d):
         fd = os.open(p, os.O_WRONLY)
         try:
