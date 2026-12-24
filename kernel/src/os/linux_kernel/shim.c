@@ -32,6 +32,13 @@
 #include <linux/splice.h>
 #include <linux/version.h>
 #include <crypto/sha2.h>
+#include <linux/bvec.h>
+#include <linux/magic.h>
+#include <linux/oom.h>
+#include <linux/shmem_fs.h>
+#include <linux/shrinker.h>
+#include <linux/swap.h>
+#include <linux/wait.h>
 #include <linux/workqueue.h>
 #include <trace/events/lock.h>
 
@@ -562,7 +569,9 @@ void rust_pavo_read_unlock(int idx)
 
 void rust_pavo_synchronize(void)
 {
+	rust_pavo_waits(true);
 	synchronize_srcu_expedited(&pavo_reading);
+	rust_pavo_waits(false);
 }
 
 /*
@@ -573,11 +582,16 @@ static DEFINE_MUTEX(pavo_sharing);
 static DEFINE_MUTEX(pavo_objects);
 static void (*pavo_share_fn)(void);
 
-static void pavo_share_work(struct work_struct *work)
+static void pavo_share_work(struct kthread_work *work)
 {
 	pavo_share_fn();
 }
-static DECLARE_DELAYED_WORK(pavo_share, pavo_share_work);
+static DEFINE_KTHREAD_DELAYED_WORK(pavo_share, pavo_share_work);
+/*
+ * A thread of its own: one of a workqueue's may not be there when there's no memory
+ * left, and one that's promised for then may not wait for others, as ext4 does.
+ */
+static struct kthread_worker *pavo_worker;
 
 void rust_pavo_sharing_lock(void)
 {
@@ -604,18 +618,207 @@ void rust_pavo_objects_unlock(unsigned int flags)
 void rust_pavo_share_later(void (*fn)(void), unsigned int ms)
 {
 	WRITE_ONCE(pavo_share_fn, fn);
-	queue_delayed_work(system_dfl_wq, &pavo_share, msecs_to_jiffies(ms));
+	kthread_queue_delayed_work(pavo_worker, &pavo_share, msecs_to_jiffies(ms));
 }
 
 void rust_pavo_share_now(void (*fn)(void))
 {
 	WRITE_ONCE(pavo_share_fn, fn);
-	mod_delayed_work(system_dfl_wq, &pavo_share, 0);
+	kthread_mod_delayed_work(pavo_worker, &pavo_share, 0);
+}
+
+/*
+ * Memory is short, and the worker makes room: which takes some memory, for the
+ * filesystem below to write with. So programs that want some wait for a while,
+ * in pavo_shrink_scan(), or they'd take each page as it gets free. And the
+ * kernel doesn't kill anybody meanwhile, in pavo_oom().
+ */
+static DECLARE_WAIT_QUEUE_HEAD(pavo_room);
+static atomic_t pavo_rooms;
+static bool pavo_no_room = true;
+/* jiffies, when it last got on */
+static unsigned long pavo_got_on;
+/* the worker waits for others: for them not to wait for it */
+static bool pavo_waits;
+static struct shrinker *pavo_shrinker;
+
+static bool pavo_is_worker(void)
+{
+	return pavo_worker && current == pavo_worker->task;
+}
+
+static bool pavo_short(void)
+{
+	return si_mem_available() < (long)(totalram_pages() / 64);
+}
+
+static unsigned long pavo_shrink_count(struct shrinker *s, struct shrink_control *sc)
+{
+	return READ_ONCE(pavo_no_room) || !pavo_short() ? 0 : global_node_page_state(NR_SHMEM);
+}
+
+static unsigned long pavo_shrink_scan(struct shrinker *s, struct shrink_control *sc)
+{
+	unsigned long before = global_node_page_state(NR_SHMEM), after;
+
+	kthread_mod_delayed_work(pavo_worker, &pavo_share, 0);
+	/* not who may be writing what the worker moves: a filesystem, or the kernel */
+	if (!(sc->gfp_mask & __GFP_FS) || (current->flags & PF_KTHREAD))
+		return SHRINK_STOP;
+	wait_event_killable_timeout(pavo_room, !pavo_short() || READ_ONCE(pavo_no_room) || READ_ONCE(pavo_waits), HZ / 10);
+	after = global_node_page_state(NR_SHMEM);
+	if (after < before)
+		mm_account_reclaimed_pages(before - after);
+	return SHRINK_STOP;
+}
+
+static int pavo_oom(struct notifier_block *nb, unsigned long unused, void *freed)
+{
+	/* one at a time, by oom_lock */
+	static unsigned long first, last;
+	int rooms = atomic_read(&pavo_rooms);
+
+	/* short of some kind of memory only: files in RAM aren't why */
+	if (READ_ONCE(pavo_no_room) || si_mem_available() > (long)(totalram_pages() / 16))
+		return NOTIFY_OK;
+	if (!first || time_after(jiffies, last + 5 * HZ))
+		first = jiffies;
+	kthread_mod_delayed_work(pavo_worker, &pavo_share, 0);
+	if (pavo_is_worker())
+		schedule_timeout_uninterruptible(HZ / 50);
+	else
+		wait_event_timeout(pavo_room, atomic_read(&pavo_rooms) != rooms, HZ / 10);
+	last = jiffies;
+	/* if it doesn't get on, it's not to be waited for for ever */
+	if (time_before(jiffies, first + 10 * HZ) || time_before(jiffies, READ_ONCE(pavo_got_on) + 10 * HZ))
+		*(unsigned long *)freed += 1;
+	return NOTIFY_OK;
+}
+
+static struct notifier_block pavo_oom_nb = { .notifier_call = pavo_oom };
+
+/*
+ * Whether the caller is the worker, and has to make room out of next to none:
+ * then it takes no more than a little at a time.
+ */
+bool rust_pavo_short(void)
+{
+	return pavo_is_worker() && pavo_short();
+}
+
+/*
+ * As much of @len bytes at @pos of @old, a tmpfs's that nobody writes to, as can
+ * be, written to @new from where they are: that takes no memory to speak of.
+ * Only for the worker. Returns how much, or -EOPNOTSUPP.
+ */
+ssize_t rust_pavo_copy_direct(struct file *old, struct file *new, loff_t pos, size_t len)
+{
+	static struct bio_vec vecs[256];
+	unsigned int n = 0, i;
+	size_t bytes = 0;
+	struct iov_iter iter;
+	struct kiocb iocb;
+	ssize_t ret = -EOPNOTSUPP;
+
+	len = round_down(len, PAGE_SIZE);
+	if (!len || !PAGE_ALIGNED(pos) || !(new->f_mode & FMODE_CAN_ODIRECT) || 
+	    file_inode(old)->i_sb->s_magic != TMPFS_MAGIC || file_inode(new)->i_sb->s_magic == TMPFS_MAGIC)
+		return -EOPNOTSUPP;
+	while (bytes < len && n < ARRAY_SIZE(vecs)) {
+		struct folio *folio = shmem_read_folio(old->f_mapping, (pos + bytes) >> PAGE_SHIFT);
+		size_t at, part;
+
+		if (IS_ERR(folio)) {
+			ret = PTR_ERR(folio);
+			goto out;
+		}
+		at = offset_in_folio(folio, pos + bytes);
+		part = min(folio_size(folio) - at, len - bytes);
+		bvec_set_folio(&vecs[n++], folio, part, at);
+		bytes += part;
+	}
+	init_sync_kiocb(&iocb, new);
+	iocb.ki_pos = pos;
+	iocb.ki_flags |= IOCB_DIRECT;
+	iov_iter_bvec(&iter, ITER_SOURCE, vecs, n, bytes);
+	ret = vfs_iocb_iter_write(new, &iocb, &iter);
+	/* a disk with larger blocks, say */
+	if (ret == -EINVAL || ret == 0)
+		ret = -EOPNOTSUPP;
+out:
+	for (i = 0; i < n; i++)
+		folio_put(page_folio(vecs[i].bv_page));
+	return ret;
+}
+
+/* What was written to @file there is on disk, and its memory free */
+int rust_pavo_flush(struct file *file, loff_t pos, size_t len)
+{
+	struct address_space *mapping = file->f_mapping;
+	int ret = filemap_write_and_wait_range(mapping, pos, pos + len - 1);
+
+	invalidate_mapping_pages(mapping, pos >> PAGE_SHIFT, (pos + len - 1) >> PAGE_SHIFT);
+	return ret;
+}
+
+/* The worker, or who does its work, has moved something */
+void rust_pavo_got_on(void)
+{
+	WRITE_ONCE(pavo_got_on, jiffies);
+}
+
+/* The worker waits for others, till it says that it doesn't */
+void rust_pavo_waits(bool waits)
+{
+	if (!pavo_is_worker())
+		return;
+	WRITE_ONCE(pavo_waits, waits);
+	if (waits)
+		wake_up_all(&pavo_room);
+}
+
+/* The worker has made some room, or there's @none to be made */
+void rust_pavo_room(bool none)
+{
+	WRITE_ONCE(pavo_no_room, none);
+	atomic_inc(&pavo_rooms);
+	wake_up_all(&pavo_room);
+}
+
+int rust_pavo_share_start(void)
+{
+	int ret;
+
+	pavo_worker = kthread_run_worker(0, "pavo");
+	if (IS_ERR(pavo_worker)) {
+		ret = PTR_ERR(pavo_worker);
+		pavo_worker = NULL;
+		return ret;
+	}
+	pavo_shrinker = shrinker_alloc(0, "pavo");
+	ret = pavo_shrinker ? register_oom_notifier(&pavo_oom_nb) : -ENOMEM;
+	if (ret) {
+		shrinker_free(pavo_shrinker);
+		kthread_destroy_worker(pavo_worker);
+		pavo_worker = NULL;
+		return ret;
+	}
+	pavo_shrinker->count_objects = pavo_shrink_count;
+	pavo_shrinker->scan_objects = pavo_shrink_scan;
+	shrinker_register(pavo_shrinker);
+	return 0;
 }
 
 void rust_pavo_share_stop(void)
 {
-	cancel_delayed_work_sync(&pavo_share);
+	if (!pavo_worker)
+		return;
+	/* first, as they queue the work */
+	shrinker_free(pavo_shrinker);
+	unregister_oom_notifier(&pavo_oom_nb);
+	kthread_cancel_delayed_work_sync(&pavo_share);
+	kthread_destroy_worker(pavo_worker);
+	pavo_worker = NULL;
 }
 
 void rust_pavo_nap(void)

@@ -80,6 +80,7 @@ unsafe fn lower_dentry(d: *mut c::dentry) -> *mut c::dentry {
 
 pub(crate) fn init(m: &ThisModule) -> Result<(), Errno> {
     inode::init(m)?;
+    share::start()?;
     fs_type::register()
 }
 

@@ -608,6 +608,12 @@ unsafe extern "C" fn work() {
         let mut looked = 0u32;
         loop {
             c::rust_pavo_sharing_lock();
+            // looking at files takes memory: not the last there is
+            if c::rust_pavo_short() && make_room() {
+                c::rust_pavo_sharing_unlock();
+                c::bch2_cond_resched();
+                continue;
+            }
             let next = with_table(|t| t.next());
             if let Ok(inode) = next {
                 // an error leaves a file as it is
@@ -648,15 +654,21 @@ unsafe fn make_room() -> bool {
         });
         let Some(ram) = mounts.first().and_then(|sb| {
             crate::os::super_block::SuperBlock::<PavoFs>::from_raw(*sb).data().ram.as_ref()
-        }) else { return false };
+        }) else {
+            c::rust_pavo_room(true);
+            return false;
+        };
         let bytes = evict::wanted(ram);
         if bytes == 0 {
+            c::rust_pavo_room(false);
             return false;
         }
         // if all of it is in use, not again till the next tick
         let moved = evict::evict(&mounts, bytes).unwrap_or(0);
         LITTLE.store(content::little_room(&ram.mnt), Relaxed);
-        moved >= bytes / 2
+        let some = moved >= bytes / 2;
+        c::rust_pavo_room(!some);
+        some
     }
 }
 
@@ -906,6 +918,11 @@ pub(super) fn unmounting(sb: *mut c::super_block, below: *mut c::super_block) {
         }
         t.below.iter_mut().for_each(|b| b.retain(|(_, s, _)| *s != below));
     });
+}
+
+/// What the worker needs to run.
+pub(super) fn start() -> Result<(), Errno> {
+    ret_to_result_void(unsafe { c::rust_pavo_share_start() })
 }
 
 /// No more runs of the worker: for the module to go.

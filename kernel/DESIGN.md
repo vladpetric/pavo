@@ -237,6 +237,32 @@ open (0.89 s against 0.46), unlink and stat, each done in two layers. XFS's
 checkout takes twice ext4's CPU time in user space too, in all rounds: not
 explained.
 
+### Big builds
+
+GCC 16.2 (15,000 files, 2.1 GiB) and KDE Plasma 6.8 with Qt 6.12 and all below it,
+278 modules (370,000 files, 9.2 GiB), from a warm compiler cache, on VM 1:
+`workbench.sh`, means of 2 interleaved rounds (2026-12-24). PAVO writes most of its files when it's unmounted:
+what's written with that is from another round.
+
+| | ext4 | PAVO | with little RAM |
+|---|---|---|---|
+| GCC, s | 243.0 | 237.6 | 241.0 (1 GiB) |
+| ... MiB written, and by a sync after | 2590 | 114 | 1244 |
+| ... with the unmount | 2592 | 2337 | 2417 |
+| ... most RAM for files, MiB | | 1907 | 1012 |
+| ... unmount, s | | 2.4 | 1.6 |
+| KDE, s | 898.2 | 900.0 | 897.9 (4 GiB) |
+| ... MiB written, and by a sync after | 15034 | 2234 | 7457 |
+| ... with the unmount | 15227 | 13127 | not measured yet |
+| ... most RAM for files, MiB | | 8748 | 3902 |
+| ... unmount, s | | 22.5 | 19.0 |
+
+So less is written at all only if what's built isn't there any more at the unmount,
+as in a clean build after another, or if a mount with nothing worth keeping could
+say so. Rounds of one filesystem differ by up to 2% themselves, so the times are the same.
+What was built is too, but for 2 to 6 lines of the list of installed files' hashes, on
+ext4 as well: the build isn't reproducible.
+
 ### Open
 
 An open of a file that's in memory took 0.7 us more than ext4's, and its close
@@ -298,6 +324,21 @@ minute, on ext4 and XFS, and with the disk full too. `kmod-evict.py`: with 16 Gi
 of files in RAM on a machine of 32, a process gets 22 GiB, and they go to 6; and
 files are mapped and written to just as they are moved. It found that a file deleted
 while open, and then moved below, was kept until the unmount.
+
+Memory can go faster than that: a process takes 22 GiB in a few seconds, and the
+worker looks once a second. `kmod-hog.py` does it, with one process and with eight;
+at first the kernel killed one in 3 rounds of 5, with 16 GiB in files that could have
+gone below. What it took, each found by a run without it:
+
+- Programs that want memory wait in a shrinker while the worker makes room, or
+  they take every page that gets free, and the filesystem below has none to write
+  with. Not kernel threads, nor who allocates for a filesystem, nor if the worker
+  waits for others itself.
+- An OOM notifier puts off a kill while the worker gets on, for 10 s at most
+  since it last did. A process that wants more than there is, is still killed.
+- The worker makes room first, and hashes files for sharing after.
+- It writes a file from the pages it's in, by direct I/O, where the filesystem
+  can: a copy in the page cache takes memory that there isn't.
 
 VM 1, 3 rounds, seconds:
 

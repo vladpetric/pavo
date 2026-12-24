@@ -138,9 +138,11 @@ impl Maps {
     /// None is being made till this drops.
     fn hold(&self) -> Held<'_> {
         self.moving.store(true, SeqCst);
+        unsafe { c::rust_pavo_waits(true) };
         while self.making.load(SeqCst) != 0 {
             unsafe { c::rust_pavo_nap() };
         }
+        unsafe { c::rust_pavo_waits(false) };
         Held(self)
     }
 }
@@ -317,13 +319,20 @@ pub(super) unsafe fn copy_data(old: *mut c::file, new: *mut c::file, size: i64) 
             let hole = loff_to_result(c::vfs_llseek(old, data, c::SEEK_HOLE as i32))? as i64;
             pos = data;
             while pos < hole {
-                let len = (hole - pos).min(1 << 30) as usize;
-                let n = c::vfs_copy_file_range(old, pos, new, pos, len, c::COPY_FILE_SPLICE);
+                // without memory if there's none, or with a little at a time
+                let short = c::rust_pavo_short();
+                let len = (hole - pos).min(if short { 4 << 20 } else { 16 << 20 }) as usize;
+                let direct = if short { c::rust_pavo_copy_direct(old, new, pos, len) } else { 0 };
+                let n = if direct > 0 { direct } else { c::vfs_copy_file_range(old, pos, new, pos, len, c::COPY_FILE_SPLICE) };
                 ret_to_result_void((n as i32).min(0))?;
+                if short && direct <= 0 && n > 0 {
+                    ret_to_result_void(c::rust_pavo_flush(new, pos, n as usize))?;
+                }
                 if n == 0 {
                     return Err(Errno::EIO);
                 }
                 pos += n as i64;
+                c::rust_pavo_got_on();
                 if c::rust_fatal_signal_pending() {
                     return Err(Errno::EINTR);
                 }

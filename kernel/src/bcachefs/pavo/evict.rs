@@ -4,7 +4,9 @@
 //! before there is none. It's done when the RAM layer is nearly full, for what's
 //! being written to stay there rather than what was written long ago; and when
 //! the machine is short of memory for others, as nothing else gets a tmpfs's
-//! pages back where there's no swap.
+//! pages back where there's no swap. A process can take all there is before the
+//! next look: then it waits for this, and nobody is killed for want of memory
+//! while this gets on (pavo_shrink_scan(), pavo_oom() in shim.c).
 //!
 //! It's the worker's of share.rs. It walks the tmpfs, by our mounts' RamDirs: a
 //! file there costs nothing for being a candidate till then.
@@ -89,6 +91,7 @@ pub(super) unsafe fn evict(mounts: &[*mut c::super_block], bytes: u64) -> Result
         // one that can't go stays
         if unsafe { one(f) }.unwrap_or(false) {
             moved += f.size;
+            unsafe { c::rust_pavo_room(false) };
         }
         unsafe { c::bch2_cond_resched() };
     }
@@ -103,7 +106,10 @@ unsafe fn one(f: &Cold) -> Result<bool, Errno> {
         let fs = sb.data();
         let ours = PavoInode::get(sb, f.file.inode())?;
         let inode: *mut c::inode = core::ptr::from_ref(&*ours).cast_mut().cast();
-        c::inode_lock(inode);
+        // who has it may be waiting for memory
+        if !c::rust_inode_trylock(inode) {
+            return Ok(false);
+        }
         let still = lower_inode(inode) == f.file.inode() && (*inode).__bindgen_anon_1.i_nlink != 0 &&
             content_slot(inode).load(core::sync::atomic::Ordering::Acquire).is_null() &&
             !c::rust_open_for_write(inode) && !c::rust_mapping_mapped((*f.file.inode()).i_mapping) && !share::has_others(inode);
