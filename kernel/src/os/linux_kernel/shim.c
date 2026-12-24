@@ -33,6 +33,8 @@
 #include <linux/version.h>
 #include <crypto/sha2.h>
 #include <linux/bvec.h>
+#include <linux/crc32c.h>
+#include <linux/vmalloc.h>
 #include <linux/magic.h>
 #include <linux/oom.h>
 #include <linux/kobject.h>
@@ -1034,6 +1036,304 @@ void rust_pavo_store_unlock(void)
 }
 
 /*
+ * The log's writer (pavo/log.rs). Records are encoded into a buffer, in the order
+ * of their LSNs, by who makes the change; one thread writes what there is and
+ * flushes it, and while it does others gather in the other buffer. So the more
+ * wait for the disk at once, the more share a flush.
+ *
+ * What's written ends with a block, padded: a durable block is never written again.
+ */
+#define PAVO_LOG_BUF	(4U << 20)
+#define PAVO_LOG_DATA	(2ULL * 4096)
+
+struct pavo_log {
+	struct file *file;
+	u64 capacity, stamp;
+	pavo_pad_fn pad;
+	struct mutex lock;
+	/* what's being filled, from @start on, with @fill bytes; the other's written */
+	void *buf[2];
+	unsigned int cur;
+	u32 fill;
+	u64 start;
+	/* all before @durable is on disk; what's before @tail isn't needed there */
+	u64 durable, tail;
+	int failed;
+	bool stop;
+	wait_queue_head_t work, progress;
+	struct task_struct *thread;
+};
+
+/* @len bytes of vmalloc()'s, of whole blocks, at @pos of @file, past any cache */
+static int pavo_log_io(struct file *file, void *buf, size_t len, loff_t pos, bool write)
+{
+	while (len) {
+		struct bio_vec vecs[64];
+		unsigned int n = 0;
+		size_t bytes = 0;
+		struct iov_iter iter;
+		struct kiocb iocb;
+		ssize_t ret;
+
+		while (bytes < len && n < ARRAY_SIZE(vecs)) {
+			bvec_set_page(&vecs[n++], vmalloc_to_page(buf + bytes), PAGE_SIZE, 0);
+			bytes += PAGE_SIZE;
+		}
+		init_sync_kiocb(&iocb, file);
+		iocb.ki_pos = pos;
+		iocb.ki_flags |= IOCB_DIRECT;
+		iov_iter_bvec(&iter, write ? ITER_SOURCE : ITER_DEST, vecs, n, bytes);
+		ret = write ? vfs_iocb_iter_write(file, &iocb, &iter) : vfs_iocb_iter_read(file, &iocb, &iter);
+		if (ret < 0)
+			return ret;
+		if (!ret || !PAGE_ALIGNED(ret))
+			return -EIO;
+		buf += ret;
+		pos += ret;
+		len -= ret;
+	}
+	return 0;
+}
+
+/* The block at @pos, by itself; a write is on disk after */
+int rust_pavo_log_block(struct file *file, u64 pos, void *page, bool write)
+{
+	int ret = pavo_log_io(file, page, PAGE_SIZE, pos, write);
+
+	return ret || !write ? ret : vfs_fsync(file, 1);
+}
+
+static int pavo_log_write(struct pavo_log *l, void *buf, u32 len, u64 lsn)
+{
+	u64 pos = lsn % l->capacity;
+	u32 first = min_t(u64, len, l->capacity - pos);
+	int ret = pavo_log_io(l->file, buf, first, PAVO_LOG_DATA + pos, true);
+
+	if (!ret && first < len)
+		ret = pavo_log_io(l->file, buf + first, len - first, PAVO_LOG_DATA, true);
+	/* the file's blocks are all there, and written: no metadata goes with it */
+	return ret ?: vfs_fsync(l->file, 1);
+}
+
+static int pavo_log_thread(void *arg)
+{
+	struct pavo_log *l = arg;
+
+	for (;;) {
+		void *buf;
+		u64 end;
+		u32 len, pad;
+		int ret;
+
+		wait_event_idle(l->work, READ_ONCE(l->fill) || READ_ONCE(l->stop));
+		mutex_lock(&l->lock);
+		if (!l->fill) {
+			mutex_unlock(&l->lock);
+			break;
+		}
+		buf = l->buf[l->cur];
+		end = l->start + l->fill;
+		pad = round_up(end, PAGE_SIZE) - end;
+		/* room for a header */
+		if (pad && pad < 32)
+			pad += PAGE_SIZE;
+		if (pad)
+			l->pad(buf + l->fill, pad, end, l->stamp);
+		len = l->fill + pad;
+		l->cur ^= 1;
+		l->fill = 0;
+		l->start = end + pad;
+		mutex_unlock(&l->lock);
+		/* there's a buffer to fill again */
+		wake_up_all(&l->progress);
+
+		ret = l->failed ?: pavo_log_write(l, buf, len, end + pad - len);
+		/* for the next: a record is encoded over zeros */
+		memset(buf, 0, len);
+		if (ret) {
+			pr_err("pavofs: the log can't be written: %d\n", ret);
+			WRITE_ONCE(l->failed, ret);
+		} else {
+			smp_store_release(&l->durable, end + pad);
+		}
+		wake_up_all(&l->progress);
+	}
+	/* kthread_stop() waits for it */
+	wait_event_idle(l->work, kthread_should_stop());
+	return 0;
+}
+
+struct pavo_log *rust_pavo_log_start(struct file *file, u64 capacity, u64 start, u64 stamp, pavo_pad_fn pad)
+{
+	struct pavo_log *l = kzalloc(sizeof(*l), GFP_KERNEL);
+
+	if (!l)
+		return ERR_PTR(-ENOMEM);
+	mutex_init(&l->lock);
+	init_waitqueue_head(&l->work);
+	init_waitqueue_head(&l->progress);
+	l->capacity = capacity;
+	l->stamp = stamp;
+	l->pad = pad;
+	l->start = l->durable = l->tail = start;
+	/* and two blocks: the padding */
+	l->buf[0] = vzalloc(PAVO_LOG_BUF + 2 * PAGE_SIZE);
+	l->buf[1] = vzalloc(PAVO_LOG_BUF + 2 * PAGE_SIZE);
+	l->thread = l->buf[0] && l->buf[1] ? kthread_run(pavo_log_thread, l, "pavo-log") : ERR_PTR(-ENOMEM);
+	if (IS_ERR(l->thread)) {
+		void *e = ERR_CAST(l->thread);
+
+		vfree(l->buf[0]);
+		vfree(l->buf[1]);
+		kfree(l);
+		return e;
+	}
+	l->file = get_file(file);
+	return l;
+}
+
+/* All that's there is written first. Nobody else uses it any more */
+void rust_pavo_log_stop(struct pavo_log *l)
+{
+	WRITE_ONCE(l->stop, true);
+	wake_up_all(&l->work);
+	kthread_stop(l->thread);
+	vfree(l->buf[0]);
+	vfree(l->buf[1]);
+	fput(l->file);
+	kfree(l);
+}
+
+static bool pavo_log_room(struct pavo_log *l, u32 len)
+{
+	return l->fill + len <= PAVO_LOG_BUF && l->start + l->fill + len + 2 * PAGE_SIZE <= READ_ONCE(l->tail) + l->capacity;
+}
+
+/*
+ * Room for @len bytes at @lsn, zeros, and the log locked till they are there:
+ * rust_pavo_log_commit(). Waits while the log is full. An ERR_PTR if it failed.
+ */
+void *rust_pavo_log_reserve(struct pavo_log *l, u32 len, u64 *lsn)
+{
+	if (len > PAVO_LOG_BUF || len + 2 * PAGE_SIZE > l->capacity)
+		return ERR_PTR(-EFBIG);
+	mutex_lock(&l->lock);
+	while (!l->failed && !pavo_log_room(l, len)) {
+		mutex_unlock(&l->lock);
+		wait_event(l->progress, READ_ONCE(l->failed) || data_race(pavo_log_room(l, len)));
+		mutex_lock(&l->lock);
+	}
+	if (l->failed) {
+		int ret = l->failed;
+
+		mutex_unlock(&l->lock);
+		return ERR_PTR(ret);
+	}
+	*lsn = l->start + l->fill;
+	return l->buf[l->cur] + l->fill;
+}
+
+void rust_pavo_log_commit(struct pavo_log *l, u32 len)
+{
+	WRITE_ONCE(l->fill, l->fill + len);
+	mutex_unlock(&l->lock);
+	wake_up(&l->work);
+}
+
+/* All before @lsn is on disk after, or an error */
+int rust_pavo_log_wait(struct pavo_log *l, u64 lsn)
+{
+	wait_event(l->progress, READ_ONCE(l->failed) || smp_load_acquire(&l->durable) >= lsn);
+	return smp_load_acquire(&l->durable) >= lsn ? 0 : l->failed;
+}
+
+u64 rust_pavo_log_durable(struct pavo_log *l)
+{
+	return smp_load_acquire(&l->durable);
+}
+
+/* What's before @lsn isn't needed any more, and the superblock says so */
+void rust_pavo_log_tail(struct pavo_log *l, u64 lsn)
+{
+	WRITE_ONCE(l->tail, lsn);
+	wake_up_all(&l->progress);
+}
+
+void *rust_vzalloc(size_t len)
+{
+	return vzalloc(len);
+}
+
+void rust_get_file(struct file *file)
+{
+	get_file(file);
+}
+
+u32 rust_crc32c(const void *buf, size_t len)
+{
+	return ~crc32c(~0U, buf, len);
+}
+
+#ifdef CONFIG_BCACHEFS_TESTS
+/* A test of the writer (pavo/log_test.rs): what it was told is on disk */
+u64 pavo_logtest_acked;
+
+struct pavo_logtest {
+	void *log;
+	u32 seed, thread, count;
+	struct completion done;
+};
+
+static int pavo_logtest_thread(void *arg)
+{
+	struct pavo_logtest *t = arg;
+
+	pavo_logtest_append(t->log, t->seed, t->thread, t->count, &pavo_logtest_acked);
+	complete(&t->done);
+	return 0;
+}
+
+/* PATH SEED THREADS COUNT: that many records by each, to the log in the file PATH */
+int pavo_logtest(const char *args)
+{
+	static char path[256];
+	struct pavo_logtest *t;
+	u32 seed, threads, count, i;
+	struct file *file;
+	void *log;
+	int ret;
+
+	if (sscanf(args, "%255s %u %u %u", path, &seed, &threads, &count) != 4 || !threads || threads > 64)
+		return -EINVAL;
+	file = filp_open(path, O_RDWR | O_LARGEFILE | O_DIRECT, 0);
+	if (IS_ERR(file))
+		return PTR_ERR(file);
+	pavo_logtest_acked = 0;
+	t = kcalloc(threads, sizeof(*t), GFP_KERNEL);
+	log = t ? pavo_logtest_open(file) : ERR_PTR(-ENOMEM);
+	fput(file);
+	if (IS_ERR(log)) {
+		kfree(t);
+		return PTR_ERR(log);
+	}
+	for (i = 0; i < threads; i++) {
+		t[i] = (struct pavo_logtest) { .log = log, .seed = seed, .thread = i, .count = count };
+		init_completion(&t[i].done);
+		if (IS_ERR(kthread_run(pavo_logtest_thread, &t[i], "pavo-logtest")))
+			complete(&t[i].done);
+	}
+	for (i = 0; i < threads; i++)
+		/* and one who appends nothing gives room back: they may all wait for it */
+		while (!wait_for_completion_timeout(&t[i].done, msecs_to_jiffies(20)))
+			pavo_logtest_checkpoint(log);
+	ret = pavo_logtest_close(log);
+	kfree(t);
+	return ret;
+}
+#endif
+
+
+/*
  * /sys/fs/pavofs/mounts: a line for each mount with a RAM layer, MAJOR:MINOR and
  * how often there's been a change to what its table of ignored names is made from.
  * It polls as sysfs's files do: EPOLLPRI, for what's changed since a read. A file in
@@ -1134,6 +1434,20 @@ static ssize_t mounts_show(struct kobject *kobj, struct kobj_attribute *attr, ch
 }
 static struct kobj_attribute pavo_mounts_attr = __ATTR_RO(mounts);
 
+#ifdef CONFIG_BCACHEFS_TESTS
+static ssize_t logtest_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t len)
+{
+	int ret = pavo_logtest(buf);
+
+	return ret ? ret : len;
+}
+static ssize_t logtest_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%llu\n", READ_ONCE(pavo_logtest_acked));
+}
+static struct kobj_attribute pavo_logtest_attr = __ATTR(logtest, 0600, logtest_show, logtest_store);
+#endif
+
 int rust_pavo_sysfs_make(void)
 {
 	int ret;
@@ -1142,6 +1456,10 @@ int rust_pavo_sysfs_make(void)
 	if (!pavo_kobj)
 		return -ENOMEM;
 	ret = sysfs_create_file(pavo_kobj, &pavo_mounts_attr.attr);
+#ifdef CONFIG_BCACHEFS_TESTS
+	if (!ret)
+		ret = sysfs_create_file(pavo_kobj, &pavo_logtest_attr.attr);
+#endif
 	if (ret) {
 		kobject_put(pavo_kobj);
 		pavo_kobj = NULL;

@@ -154,3 +154,25 @@ struct static_key_false;
 bool bch2_static_branch_unlikely(struct static_key_false *key);
 
 #endif /* _BCACHEFS_OS_LINUX_KERNEL_SHIM_H */
+
+/* The log: pavo/log.rs's */
+struct pavo_log;
+typedef void (*pavo_pad_fn)(void *buf, u32 len, u64 lsn, u64 stamp);
+struct pavo_log *rust_pavo_log_start(struct file *file, u64 capacity, u64 start, u64 stamp, pavo_pad_fn pad);
+void rust_pavo_log_stop(struct pavo_log *l);
+void *rust_pavo_log_reserve(struct pavo_log *l, u32 len, u64 *lsn);
+void rust_pavo_log_commit(struct pavo_log *l, u32 len);
+int rust_pavo_log_wait(struct pavo_log *l, u64 lsn);
+u64 rust_pavo_log_durable(struct pavo_log *l);
+void rust_pavo_log_tail(struct pavo_log *l, u64 lsn);
+int rust_pavo_log_block(struct file *file, u64 pos, void *page, bool write);
+u32 rust_crc32c(const void *buf, size_t len);
+void *rust_vzalloc(size_t len);
+void rust_get_file(struct file *file);
+int pavo_logtest(const char *args);
+/* pavo/log_test.rs's, if there are tests */
+extern u64 pavo_logtest_acked;
+void *pavo_logtest_open(struct file *file);
+void pavo_logtest_append(void *log, u32 seed, u32 thread, u32 count, u64 *acked);
+void pavo_logtest_checkpoint(void *log);
+int pavo_logtest_close(void *log);

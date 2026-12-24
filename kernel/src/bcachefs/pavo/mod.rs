@@ -28,8 +28,16 @@ mod evict;
 mod file;
 mod fs_type;
 mod inode;
+#[allow(dead_code)] // the tests' alone, for now
+mod log;
+#[cfg(CONFIG_BCACHEFS_TESTS)]
+mod log_made_up;
+#[cfg(CONFIG_BCACHEFS_TESTS)]
+mod log_test;
 mod ram;
 mod reclass;
+#[allow(dead_code)]
+mod record;
 mod reflink;
 mod rules;
 mod share;

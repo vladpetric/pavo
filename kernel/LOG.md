@@ -1,6 +1,6 @@
 # The log, in the kernel
 
-Status: a design; none of it is built. Step 3 of DESIGN.md: changes to what git cares
+Status: the writer (step 1) is there, by itself: nothing in the filesystem uses it. Step 3 of DESIGN.md: changes to what git cares
 about go to RAM and to a log, and to the clone below later. It's the first part of PAVO
 that a bug of can cost somebody their work, so it's off unless a mount asks for it, and
 what it has to pass first is part of the design.
@@ -51,6 +51,12 @@ than ext4's by then, this stops there. It isn't worth its risk for less.
 1. **The writer.** Encoder, group commit, the superblocks, checkpoints. Records of made-up
    operations, written by the module, are decoded by user space bit for bit; the
    writer's killed at any write (dm-log-writes), and what's left is a prefix.
+   Done: `record.rs`, `log.rs` and shim.c's thread; `tests/log`, and `kmod-log.py`, which
+   copies the disk at some moment while threads append (a module built with
+   `BCACHEFS_TESTS=1`). To do: dm-log-writes. A copy has all that was written, flushed or
+   not, so a flush left out isn't seen yet.
+   Whoever applies the log must not append to it: a test whose appenders had to free
+   the log's room themselves stopped with it full.
 2. **Changes in RAM, applied behind.** All the suites there are, with the log on:
    pjdfstest, xfstests, `kmod-overflow.py --tracked`, races, the debug kernel. And the
    measurement above, for going on or not.

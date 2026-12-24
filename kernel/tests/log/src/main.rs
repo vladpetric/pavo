@@ -4,10 +4,21 @@
 //! recovery reads: random records and superblocks, byte for byte, and then a
 //! whole log written with it, cut anywhere, that recovery has to find a beginning of.
 //!     log-check [ROUNDS] [SEED]
+//! Or a log that the module has written changes to that nobody made (pavo/log_test.rs):
+//!     log-check --format FILE BYTES
+//!     log-check --made-up FILE SEED THREADS ACKED [COUNT]
+//! every change found is the one that was made, each thread's follow each other,
+//! and all before the LSN ACKED are there; and all COUNT, if they were done.
 
 #[path = "../../../src/bcachefs/pavo/record.rs"]
 #[allow(dead_code)]
 mod ours;
+
+#[path = "../../../src/bcachefs/pavo/log_made_up.rs"]
+mod log_made_up;
+// what that has it for
+use ours as record;
+use log_made_up::{DATA, change};
 
 use pavo_core::{log, memfile::crc, record as theirs};
 
@@ -152,7 +163,61 @@ fn whole(r: &mut Rng, at: &std::path::Path) -> usize {
     cuts
 }
 
+fn look(a: &[String]) {
+    let n = |i: usize| a[i].parse::<u64>().unwrap();
+    let (seed, threads, acked) = (n(1) as u32, n(2) as usize, n(3));
+    let got = log::recover(a[0].as_ref()).unwrap();
+    assert!(got.end >= acked, "the log ends at {}, but {acked} was said to be durable", got.end);
+    let mut next: Vec<Option<u32>> = vec![None; threads];
+    let mut data = Box::new([0; DATA]);
+    let (mut changes, mut at) = (0, 0);
+    while at < got.records.len() {
+        let (lsn, first) = &got.records[at];
+        let path = match first {
+            theirs::Record::Create { path, .. } | theirs::Record::Remove { path, .. } | theirs::Record::Write { path, .. } => path,
+            theirs::Record::Rename { from, .. } => from,
+            r => panic!("no change begins with {r:?}"),
+        };
+        let hex = |b: &[u8]| u32::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap();
+        let (thread, i) = (hex(&path[..8]), hex(&path[9..]));
+        let want = next[thread as usize].unwrap_or(i);
+        assert!(i == want, "thread {thread}'s change {i} at {lsn}, after {}", want.wrapping_sub(1));
+        next[thread as usize] = Some(i + 1);
+        at += change(seed, thread, i, &mut data, |made| {
+            assert!(at + made.len() <= got.records.len(), "half a change");
+            for (k, m) in made.iter().enumerate() {
+                let (lsn, found) = &got.records[at + k];
+                let flags = if k + 1 < made.len() { ours::CONTINUES } else { 0 };
+                let mut b = vec![0; m.len()];
+                m.encode(&mut b, got.sb.stamp(), flags);
+                ours::place(&mut b, *lsn, crc);
+                assert!(b == found.encode_with(*lsn, got.sb.stamp(), flags), "thread {thread}'s change {i} isn't what was made");
+            }
+            made.len()
+        });
+        changes += 1;
+    }
+    if let Some(count) = a.get(4) {
+        let count = count.parse().unwrap();
+        assert!(next.iter().all(|n| n.is_none_or(|n| n == count)), "not all {count} of each: {next:?}");
+        assert!(got.sb.checkpoint != 0 || next.iter().all(|n| n.is_some()));
+    }
+    println!("{changes} changes from {} to {}", got.sb.checkpoint, got.end);
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(|a| &a[..]) {
+        Some("--format") => {
+            let bytes: u64 = args[2].parse().unwrap();
+            // all of it written, so that no write to it is the first
+            std::fs::write(&args[1], vec![0; bytes as usize]).unwrap();
+            log::format(args[1].as_ref(), None).unwrap();
+            return;
+        }
+        Some("--made-up") => return look(&args[1..]),
+        _ => {}
+    }
     let arg = |n: usize, or: u64| std::env::args().nth(n).map_or(or, |a| a.parse().unwrap());
     let (rounds, seed) = (arg(1, 20000), arg(2, 1));
     let mut r = Rng(seed * 0x9e37_79b9_7f4a_7c15 | 1);

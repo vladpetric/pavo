@@ -29,6 +29,8 @@ bcachefs-config-cppflags := \
 	$(foreach o,DEBUG INJECT_TRANSACTION_RESTARTS PATH_TRACEPOINTS TESTS,$(if $(BCACHEFS_$(o)),-DCONFIG_BCACHEFS_$(o)=1)) \
 	$(if $(CONFIG_QUOTA),-DCONFIG_BCACHEFS_QUOTA=1)
 endif
+# PAVO's: the shim has tests too
+ccflags-y += $(filter -DCONFIG_BCACHEFS_TESTS=%,$(bcachefs-config-cppflags))
 
 # The generated rust/extern.c includes our shim headers relative to fs/
 # ("../os/linux_kernel/shim.h"); kbuild only adds this itself when building
