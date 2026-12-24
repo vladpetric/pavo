@@ -1,0 +1,11 @@
+[package]
+name = "log-check"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-2.0-only"
+publish = false
+
+[dependencies]
+pavo-core = { path = "../../../crates/pavo-core" }
+
+[workspace]
