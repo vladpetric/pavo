@@ -5,7 +5,8 @@
 # given below (PAVO_VM_*; a host's own values can live in vm.local, next to
 # this script, which git ignores). Disks live in $PAVO_VM_DIR. Guest disks,
 # by serial: pavolog (log device), pavotest (xfstests TEST_DEV / lower fs),
-# pavoscratch (xfstests SCRATCH_DEV).
+# pavoscratch (xfstests SCRATCH_DEV), and pavowork, if there is a work.raw (big
+# builds: workloads.sh).
 #
 # PAVO_VM_JUMP=HOST reaches a VM that runs on another host, through ssh to it:
 # only ssh and scp-in then work here; the rest runs on that host.
@@ -64,7 +65,8 @@ start() {
     local root=$VM_DIR/root.raw fmt=raw disks
     [[ -e $root ]] || { root=$VM_DIR/root.qcow2 fmt=qcow2; }
     read -r -a disks <<< "$(disk root "$root" "$fmt" bootindex=0) $(disk log "$VM_DIR/log.raw" raw serial=pavolog)\
-        $(disk test "$VM_DIR/test.raw" raw serial=pavotest) $(disk scratch "$VM_DIR/scratch.raw" raw serial=pavoscratch)"
+        $(disk test "$VM_DIR/test.raw" raw serial=pavotest) $(disk scratch "$VM_DIR/scratch.raw" raw serial=pavoscratch)\
+        $([[ ! -e $VM_DIR/work.raw ]] || disk work "$VM_DIR/work.raw" raw serial=pavowork)"
     # cache=none: guest flushes reach the host device, and the host page cache
     # does not hide a power cut (see `kill`).
     sudo systemd-run --unit="$UNIT" --collect \
