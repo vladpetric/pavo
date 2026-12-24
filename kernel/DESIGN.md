@@ -153,6 +153,13 @@ tmpfs brings the page cache, swap, and a size limit.
 - **Unmount** copies what is in RAM to `.pavo/spill`, syncs, and renames each
   name into place, so that a crash meanwhile leaves no half file. `nospill`
   skips it.
+- **An unmount can't fail**, so files that the disk has no room for would be
+  lost. A remount read-only can: it does all of that but the renames, or fails
+  and changes nothing, and the unmount after it only renames. `umount.pavofs`
+  (`kernel/tools`, for `/sbin`) does that whenever umount(8) is run, and refuses
+  to unmount if it fails. Without it, or for `umount -l` of a mount that has a
+  file open for writing, the loss is only logged. A kernel thread does the
+  unmount's part: the mount's last user may be a task that's being killed.
 
 All mounts keep their files in one tmpfs, so one limit is for all of them: the
 first mount's `size=`, and another's that differs is refused. It goes with the
@@ -179,7 +186,8 @@ directories between the layers (023, 024).
 Tests: `kernel/tests/rules` (the table against `git check-ignore`),
 `kmod-ram.sh`, `kmod-spill.sh`, `kmod-pjd.sh none|ram|mixed`, `kmod-race.py`, and
 `kmod-spill-crash.sh`: 100 crashes in an unmount, no file damaged, which without
-the sync some are within 13.
+the sync some are within 13; `kmod-open.py` (files opened with none below, and
+ACLs), `kmod-overflow.py`, `kmod-save.sh` (an unmount with no room below).
 
 ## Step 2, measured
 
@@ -219,6 +227,63 @@ time of a call, and PAVO's extra is in open. Its checkout is slower than ext4's 
 open (0.89 s against 0.46), unlink and stat, each done in two layers. XFS's
 checkout takes twice ext4's CPU time in user space too, in all rounds: not
 explained.
+
+### Open
+
+An open of a file that's in memory took 0.7 us more than ext4's, and its close
+0.6 (`openbench.sh`). Two reasons, by perf:
+
+- Each opened a second file, below: allocated, passed by the security modules,
+  and freed again. But most files of a build are only read, from the page cache.
+  So one that's opened for reading has none below till something needs it, and
+  a read copies from the page cache of the inode below; the first folio that
+  isn't there, or is to be read ahead of, opens it. Files encrypted or with
+  O_DIRECT are opened at once, for the open to fail if it has to.
+- ACLs weren't kept with our inodes, which turns off the VFS's short permission
+  check of a directory that's walked through: for each part of each path, of
+  names that aren't there too. They are kept now, and forgotten at each change.
+
+And a name made again after it was deleted had ext4 search the directory for it:
+the dentry that would have said it isn't there was held by ours. Another is left.
+
+Microseconds, VM 2, 4 directories deep, warm; the mean of 5 medians:
+
+| | ext4 | before | after |
+|---|---|---|---|
+| open, read-only | 1.98 | 2.71 | 1.94 |
+| its close | 0.73 | 1.32 | 0.76 |
+| open, read 4 KiB, close | 3.89 | 5.56 | 3.93 |
+| open of what isn't there | 1.59 | 1.77 | 1.59 |
+| stat | 1.52 | 1.77 | 1.60 |
+| open for writing | 2.06 | 2.81 | 2.67 |
+| create, tracked | 13.3 | 25.0 | 17.2 |
+| create, ignored | | 7.7 | 7.7 |
+
+In the build from a warm compiler cache (VM 1, 3 traced rounds, the same in
+each), open takes 2.8 / 14.3 us (p50 / p99) on ext4 and on PAVO, 11.8 s in all on
+both; it was 3.6. The build took 17.4 s before, 16.9 after, and 16.6 on ext4. The
+checkouts hardly change (4.6 and 4.7 s, to ext4's 3.9 and 4.1): theirs is the
+creating and deleting, in two layers.
+
+### With little RAM
+
+`kmod-overflow.py`: threads that change files four times as big as the RAM layer
+in every way there is, while others read them; at 512 MiB, 620,000 changes a
+minute, on ext4 and XFS, and with the disk full too. It found that a file deleted
+while open, and then moved below, was kept until the unmount.
+
+VM 1, 3 rounds, seconds:
+
+| | ext4 | PAVO | with 512 MiB |
+|---|---|---|---|
+| build from a warm compiler cache (0.6 GB of output) | 16.6 | 16.9 | 16.9 |
+| copy 82,000 files (1.5 GB) | 4.1 | 3.0 | 3.8 |
+| ... and the sync | 1.2 | 0 | 0.8 |
+
+With 128 MiB the build took 16.7, to ext4's 16.2 in the same rounds. The copy took
+7.9 s at first: a new file's size was set to 0, which ext4 takes for a file being
+replaced, and writes it out when it's closed; and each move waited for readers
+of RAM that the file had none of.
 
 ## What is compared
 

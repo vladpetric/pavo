@@ -1,0 +1,20 @@
+#!/bin/sh
+# /sbin/umount.pavofs: umount(8) runs it for a PAVO mount. An unmount can't fail
+# once it's started, so what's in RAM is written below before, by making the
+# mount read-only: if there's no room for it, nothing is unmounted or lost.
+#   umount.pavofs MOUNTPOINT [umount's options]
+at=$1; shift
+lazy=
+for o in "$@"; do case $o in -*l*) lazy=1 ;; esac; done
+case ,$(findmnt -nro FS-OPTIONS -M "$at"), in *,ro,*) exec umount -i "$@" "$at" ;; esac
+if ! why=$(mount -i -o remount,ro "$at" 2>&1); then
+    case $why in
+        *busy*) [ -n "$lazy" ] || { echo "umount: $at: target is busy." >&2; exit 32; } ;;
+        *) echo "umount: $at: not unmounted, or the ignored files in RAM would be lost: they can't be written below. $why" >&2
+           exit 32 ;;
+    esac
+fi
+umount -i "$@" "$at" && exit 0
+rc=$?
+mount -i -o remount,rw "$at"
+exit $rc

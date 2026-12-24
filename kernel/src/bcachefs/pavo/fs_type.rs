@@ -175,10 +175,12 @@ impl FsType for Pavo {
 
     fn unmounting(sb: &SuperBlock<PavoFs>) {
         if let Some(ram) = &sb.data().ram {
-            if ram.spill && !sb.rdonly() {
-                super::spill::spill(sb, ram);
-            }
-            ram.release()
+            crate::os::lower::on_worker(|| {
+                if ram.spill {
+                    super::spill::spill(sb, ram);
+                }
+                ram.release()
+            })
         }
     }
 
@@ -195,8 +197,20 @@ impl FsType for Pavo {
         if !fc.rdonly() && sb.sb().data().lower.rdonly() {
             return Err(Errno::EROFS);
         }
-        if fc.rdonly() && !sb.sb().rdonly() {
-            sb.sync()?;
+        let sb = sb.sb();
+        let kept = sb.data().ram.as_ref().filter(|ram| ram.spill);
+        if fc.rdonly() && !sb.rdonly() {
+            sb.data().lower.sync()?;
+            // the VFS has seen to it that nobody writes
+            if let Some(ram) = kept {
+                super::spill::save(sb, ram).inspect_err(|e| {
+                    if *e == Errno::ENOSPC {
+                        fc.errorfc(format_args!("no room below for the ignored files that are in RAM"));
+                    }
+                })?;
+            }
+        } else if let (Some(ram), true) = (kept, sb.rdonly() && !fc.rdonly()) {
+            super::spill::undo(sb, ram);
         }
         Ok(())
     }

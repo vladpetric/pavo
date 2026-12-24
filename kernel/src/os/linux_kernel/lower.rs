@@ -21,7 +21,7 @@ use core::ffi::CStr;
 use core::marker::PhantomData;
 use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ptr::{null_mut, NonNull};
-use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 
 use kernel::str::CString;
 
@@ -146,7 +146,15 @@ pub struct LowerMnt {
     cred: NonNull<c::cred>,
     /// It's the store's, which others may use: unmounted by its last user
     shared: AtomicBool,
+    /// What its files' last open said of O_DIRECT, once there was one: a
+    /// filesystem says the same of all of them
+    direct: AtomicU8,
 }
+
+/// LowerMnt's direct.
+const DIRECT_UNKNOWN: u8 = 0;
+const DIRECT_NO:      u8 = 1;
+const DIRECT_YES:     u8 = 2;
 
 /// The one tmpfs that every mount of ours keeps files in, so that one limit is
 /// for all of them: there while somebody uses it.
@@ -212,7 +220,7 @@ impl LowerMnt {
             Ok(mnt)
         });
         match mnt {
-            Ok(mnt) => Ok(LowerMnt { mnt, cred, shared: AtomicBool::new(true) }),
+            Ok(mnt) => Ok(LowerMnt { mnt, cred, shared: AtomicBool::new(true), direct: AtomicU8::new(DIRECT_UNKNOWN) }),
             Err(e) => {
                 unsafe { c::put_cred(cred.as_ptr()) };
                 Err(e)
@@ -260,7 +268,25 @@ impl LowerMnt {
             unsafe { c::kern_unmount(mnt.as_ptr()) };
             return Err(Errno::ENOMEM);
         };
-        Ok(LowerMnt { mnt, cred, shared: AtomicBool::new(false) })
+        Ok(LowerMnt { mnt, cred, shared: AtomicBool::new(false), direct: AtomicU8::new(DIRECT_UNKNOWN) })
+    }
+
+    /// Whether files here can have O_DIRECT, if one has been opened: its
+    /// f_mode's bit for it, or 0.
+    pub fn direct(&self) -> Option<c::fmode_t> {
+        match self.direct.load(Relaxed) {
+            DIRECT_UNKNOWN => None,
+            DIRECT_NO      => Some(0),
+            _              => Some(c::FMODE_CAN_ODIRECT),
+        }
+    }
+
+    /// @mode is the f_mode of a regular file just opened here.
+    pub fn opened(&self, mode: c::fmode_t) {
+        let direct = if mode & c::FMODE_CAN_ODIRECT != 0 { DIRECT_YES } else { DIRECT_NO };
+        if self.direct.load(Relaxed) != direct {
+            self.direct.store(direct, Relaxed)
+        }
     }
 
     /// Whether @dentry is on this one's filesystem.
@@ -403,6 +429,17 @@ impl Drop for AsMounter<'_> {
     }
 }
 
+/// @f, run by a kernel thread, and waited for. A filesystem may be unmounted by
+/// whatever used it last, and that may be a task that's exiting: which has no
+/// umask any more, as making a name needs, and may have been killed, when what
+/// can be interrupted is.
+pub fn on_worker<F: Fn() + Sync>(f: F) {
+    unsafe extern "C" fn call<F: Fn()>(f: *mut core::ffi::c_void) {
+        unsafe { (*f.cast::<F>())() }
+    }
+    unsafe { c::rust_call_on_worker(Some(call::<F>), core::ptr::from_ref(&f).cast_mut().cast()) }
+}
+
 // ── Names ────────────────────────────────────────────────────────────────
 
 /// A name about to be made in a directory below, which is locked: negative,
@@ -507,6 +544,12 @@ pub unsafe fn remove(mnt: &LowerMnt, dir: *mut c::dentry, victim: *mut c::dentry
         } else {
             c::vfs_unlink(no_idmap(), inode, d, null_mut())
         };
+        // Its dentry would have stayed, as that of a name that isn't there,
+        // but for ours holding it: so another does. A name is often made again
+        // at once, and the directory needn't be searched for it then
+        if ret == 0 && !mnt.shared.load(Relaxed) && !is_dir {
+            c::rust_d_add_negative((*d).d_parent, &(*d).__bindgen_anon_1.d_name);
+        }
         c::end_removing(d);
         ret_to_result_void(ret)
     }

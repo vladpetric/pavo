@@ -97,6 +97,12 @@ void rust_bio_pages_free(void *p, size_t size);
 int rust_pavo_read_lock(void);
 void rust_pavo_read_unlock(int idx);
 void rust_pavo_synchronize(void);
+void rust_call_on_worker(void (*fn)(void *), void *arg);
+ssize_t rust_pavo_read_cached(struct inode *inode, struct kiocb *iocb,
+			      struct iov_iter *to, bool *rest);
+
+void rust_make_linkable(struct inode *inode);
+void rust_d_add_negative(struct dentry *dir, const struct qstr *name);
 
 void rust_pavo_store_lock(void);
 void rust_pavo_store_unlock(void);

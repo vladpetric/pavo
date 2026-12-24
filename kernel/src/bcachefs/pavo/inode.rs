@@ -107,6 +107,7 @@ pub(super) unsafe fn rebase(inode: *mut c::inode, lower: *mut c::inode) {
         (*inode).i_ino = (*lower).i_ino;
         c::rust_insert_inode_hash(inode, lower as usize as _);
         refresh(inode);
+        acls_changed(inode);
     }
 }
 
@@ -135,6 +136,15 @@ pub(super) unsafe fn refresh(inode: *mut c::inode) {
         let with = ram_dir(inode).map_or(null_mut(), |d| (*d.dentry()).d_inode);
         lower::copy_attrs(inode, content_inode(inode), lower_inode(inode), with)
     }
+}
+
+/// The ACLs below @inode may have changed: what the VFS keeps of them with ours
+/// is forgotten. After the change, so what's read since is what it is now.
+///
+/// # Safety
+/// @inode is one of ours, held.
+pub(super) unsafe fn acls_changed(inode: *mut c::inode) {
+    unsafe { c::forget_all_cached_acls(inode) }
 }
 
 /// The hash's test, of an inode of ours: whether it's over @lower.
@@ -172,7 +182,17 @@ impl PavoInode {
         };
         let in_ram = sb.data().ram.as_ref().is_some_and(|ram| unsafe { (*lower).i_sb } == ram.mnt.sb());
         new.fill(lower, if in_ram { ram::INO } else { 0 });
-        new.insert(hash, is_over, lower.cast())
+        let inode = new.insert(hash, is_over, lower.cast())?;
+        // What fill() copied may have been changed through the one before, till
+        // that was gone, as it has to be for this one to be found
+        unsafe {
+            let ours = core::ptr::from_ref(&*inode).cast_mut().cast();
+            refresh(ours);
+            if !(*lower).i_acl.is_null() {
+                c::forget_cached_acl(ours, AclType::Access as i32);
+            }
+        }
+        Ok(inode)
     }
 
     /// The one over @lower, if it's in memory.
@@ -205,7 +225,7 @@ impl PavoInode<New> {
             (*v.as_ptr()).i_rdev = (*lower).i_rdev;
             lower::copy_attrs(v.as_ptr(), lower, lower, null_mut());
         }
-        v.dont_cache_acls();
+        unsafe { v.no_acl_as(lower) };
 
         let mode = v.mode();
         // SAFETY: tables of ours, for inodes of ours
@@ -250,15 +270,11 @@ crate::vfs_ops! {
     };
     fn get_inode_acl(inode: *mut c::inode, ty: i32, rcu: bool) -> *mut c::posix_acl
     {
-        // the one below has them cached
-        unsafe {
-            let lower = content_inode(inode);
-            if rcu {
-                c::get_cached_acl_rcu(lower, ty).cast()
-            } else {
-                c::get_inode_acl(lower, ty).cast()
-            }
+        // The VFS keeps it with our inode, till acls_changed()
+        if rcu {
+            return err_ptr_of(Errno::ECHILD);
         }
+        unsafe { c::get_inode_acl(content_inode(inode), ty).cast() }
     };
     fn set_acl(_idmap: RawIdmap, dentry: *mut c::dentry, acl: *mut c::posix_acl, ty: i32) -> Result<(), Errno>
     {
@@ -385,6 +401,8 @@ unsafe fn setattr(idmap: RawIdmap, dentry: *mut c::dentry, attr: &mut c::iattr) 
             lower::change(&ram.mnt, d.dentry(), &mut attr)
         });
         refresh(inode);
+        // a mode is part of an ACL
+        acls_changed(inode);
         ret
     }
 }
@@ -408,6 +426,7 @@ unsafe fn set_acl(dentry: *mut c::dentry, acl: *mut c::posix_acl, ty: i32) -> Re
         } else {
             c::vfs_set_acl(no_idmap(), lower, name, acl.cast())
         };
+        acls_changed(inode);
         if let (0, Some(ram), Some(d)) = (ret, &fs.ram, ram_dir(inode)) {
             ram::inherit(&ram.mnt, d, inode)?;
         }

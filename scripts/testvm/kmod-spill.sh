@@ -62,6 +62,13 @@ PY
     mkdir -p "$L/.pavo/spill/1/2"; echo half > "$L/.pavo/spill/1/2/f"
     mount -t pavofs -o "rules=$D/rules,size=$size,nospill" "$L" "$M"; [[ ! -e $L/.pavo/spill ]]
     echo x > "$M/lib/gone.o"; umount "$M"; [[ ! -e $L/lib/gone.o && $(state "$L") == "$want" ]]
+    # unmounted by its last user's end: one that's killed, in its directory
+    mount -t pavofs -o "rules=$D/rules,size=$size" "$L" "$M"
+    mkdir -p "$M/last.o/deep"; for i in {1..50}; do head -c 200000 /dev/urandom > "$M/last.o/deep/$i"; done
+    want=$(state "$M"); (cd "$M/last.o/deep"; exec sleep 1000) & last=$!
+    until [[ $(readlink "/proc/$last/cwd") == */deep ]]; do sleep 0.1; done
+    umount -l "$M"; [[ ! -e $L/last.o ]]; kill -9 $last; wait $last || true
+    [[ $(state "$L") == "$want" ]] || { echo "size=$size: not the same after its last user was killed" >&2; exit 1; }
     umount "$L"; e2fsck -fn "$D/img" > "$D/fsck" 2>&1 || { cat "$D/fsck"; exit 1; }
     echo "size=$size ok"
 done

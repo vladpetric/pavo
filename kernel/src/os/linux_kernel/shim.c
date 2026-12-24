@@ -14,6 +14,7 @@
 #include <linux/jump_label.h>
 #include <linux/local_lock.h>
 #include <linux/mutex.h>
+#include <linux/pagemap.h>
 #include <linux/percpu.h>
 #include <linux/percpu-rwsem.h>
 #include <linux/preempt.h>
@@ -24,6 +25,8 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/srcu.h>
+#include <linux/swap.h>
+#include <linux/uio.h>
 #include <linux/version.h>
 #include <linux/workqueue.h>
 #include <trace/events/lock.h>
@@ -516,6 +519,30 @@ void rust_bio_pages_free(void *p, size_t size)
 	free_pages((unsigned long) p, get_order(size));
 }
 
+/* lower.rs's on_worker() */
+struct rust_call {
+	struct work_struct	work;
+	void			(*fn)(void *);
+	void			*arg;
+};
+
+static void rust_call_work(struct work_struct *work)
+{
+	struct rust_call *call = container_of(work, struct rust_call, work);
+
+	call->fn(call->arg);
+}
+
+void rust_call_on_worker(void (*fn)(void *), void *arg)
+{
+	struct rust_call call = { .fn = fn, .arg = arg };
+
+	INIT_WORK_ONSTACK(&call.work, rust_call_work);
+	queue_work(system_dfl_wq, &call.work);
+	flush_work(&call.work);
+	destroy_work_on_stack(&call.work);
+}
+
 /* pavo/content.rs's: readers of a file whose contents may be moved */
 DEFINE_STATIC_SRCU(pavo_reading);
 
@@ -532,6 +559,114 @@ void rust_pavo_read_unlock(int idx)
 void rust_pavo_synchronize(void)
 {
 	synchronize_srcu_expedited(&pavo_reading);
+}
+
+/*
+ * pavo/file.rs's: a read of @iocb's file from @inode's page cache, as
+ * filemap_read() does, but only of what's there: @inode is below the file's
+ * own, and no file is open on it. It stops at the first folio that a read of
+ * the filesystem's own would do anything about - read, wait for, read ahead of,
+ * drop - and says in @rest that one has to go on from there. Returns what it
+ * read, or -EFAULT.
+ */
+ssize_t rust_pavo_read_cached(struct inode *inode, struct kiocb *iocb,
+			      struct iov_iter *to, bool *rest)
+{
+	struct address_space *mapping = inode->i_mapping;
+	struct file_ra_state *ra = &iocb->ki_filp->f_ra;
+	loff_t last_pos = ra->prev_pos;
+	ssize_t done = 0;
+
+	/* a write may be half done, which some filesystems show no reader */
+	*rest = inode_is_open_for_write(file_inode(iocb->ki_filp)) ||
+		iocb->ki_pos < 0 ||
+		(iocb->ki_flags & (IOCB_DIRECT|IOCB_NOWAIT|IOCB_WAITQ|
+				   IOCB_NOIO|IOCB_DONTCACHE|IOCB_ATOMIC));
+	if (*rest)
+		return 0;
+
+	while (iov_iter_count(to)) {
+		struct folio *folio;
+		size_t offset, bytes, copied;
+		loff_t isize;
+
+		cond_resched();
+		if (iocb->ki_pos >= i_size_read(inode))
+			break;
+
+		folio = filemap_get_folio(mapping, iocb->ki_pos >> PAGE_SHIFT);
+		if (IS_ERR(folio)) {
+			*rest = true;
+			break;
+		}
+		if (!folio_test_uptodate(folio) ||
+		    folio_test_readahead(folio) ||
+		    folio_test_dropbehind(folio) ||
+		    folio_contain_hwpoisoned_page(folio)) {
+			folio_put(folio);
+			*rest = true;
+			break;
+		}
+
+		/* after the folio is known to be uptodate: filemap_read() */
+		isize = i_size_read(inode);
+		if (iocb->ki_pos >= isize) {
+			folio_put(folio);
+			break;
+		}
+		offset = offset_in_folio(folio, iocb->ki_pos);
+		bytes = min_t(loff_t, isize - iocb->ki_pos,
+			      min(iov_iter_count(to), folio_size(folio) - offset));
+
+		if (mapping_writably_mapped(mapping))
+			flush_dcache_folio(folio);
+		/* once, of several reads of the same one */
+		if (last_pos <= 0 ||
+		    !folio_contains(folio, (last_pos - 1) >> PAGE_SHIFT))
+			folio_mark_accessed(folio);
+
+		copied = copy_folio_to_iter(folio, offset, bytes, to);
+		folio_put(folio);
+		done += copied;
+		iocb->ki_pos += copied;
+		last_pos = iocb->ki_pos;
+		if (copied < bytes) {
+			if (!done)
+				done = -EFAULT;
+			break;
+		}
+	}
+	ra->prev_pos = last_pos;
+	return done;
+}
+
+/*
+ * pavo/content.rs's: @inode, which we have open, can have a name though it has
+ * none, as an O_TMPFILE can till vfs_link() gives it its first.
+ */
+void rust_make_linkable(struct inode *inode)
+{
+	spin_lock(&inode->i_lock);
+	if (!inode->i_nlink)
+		inode_state_set(inode, I_LINKABLE);
+	spin_unlock(&inode->i_lock);
+}
+
+/*
+ * lower.rs's: there's no @name in @dir, which is locked for writing, and no
+ * lookup has to ask. Best effort.
+ */
+void rust_d_add_negative(struct dentry *dir, const struct qstr *name)
+{
+	struct qstr n = *name;
+	struct dentry *d = d_lookup(dir, &n);
+
+	if (!d) {
+		d = d_alloc(dir, &n);
+		if (d)
+			d_add(d, NULL);
+	}
+	dput(d);
 }
 
 /* lower.rs's: the one tmpfs that all PAVO's mounts keep files in */

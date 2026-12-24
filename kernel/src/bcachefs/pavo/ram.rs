@@ -174,6 +174,9 @@ pub(super) struct Ram {
     pinned:           Locked<Mutex, Vec<Pinned>>,
     /// What's in RAM is left to go with it at unmount
     pub(super) spill: bool,
+    /// All that's in RAM as it's below already, of a mount made read-only
+    #[pin]
+    pub(super) staged: Locked<Mutex, Option<super::spill::Staged>>,
 }
 
 struct Pinned(NonNull<c::inode>);
@@ -197,6 +200,7 @@ impl Ram {
             table <- new_lock!(table, "pavofs table"),
             pinned <- new_lock!(Vec::new(), "pavofs pinned"),
             spill,
+            staged <- new_lock!(None, "pavofs staged"),
         }? Errno))
     }
 
@@ -266,6 +270,16 @@ impl Ram {
             }
             drop(pinned);
             c::iput(inode)
+        }
+    }
+
+    /// Contents below, whose names there were removed again, able to have one:
+    /// as an O_TMPFILE's are till its first.
+    pub(super) fn contents_linkable(&self) {
+        for p in self.pinned.lock().iter() {
+            if let Some(moved) = unsafe { content_slot(p.0.as_ptr()).load(Acquire).as_ref() } {
+                unsafe { c::rust_make_linkable((*moved.dentry()).d_inode) }
+            }
         }
     }
 

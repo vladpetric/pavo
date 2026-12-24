@@ -188,7 +188,7 @@ const ALLOWLIST_FUNCTION: &[&str] = &[
     "i_user_ns", "inode_get_atime", "inode_get_mtime", "inode_get_ctime",
     "inode_set_atime_to_ts", "inode_set_mtime_to_ts", "inode_set_ctime_to_ts",
     "posix_acl_alloc", "posix_acl_dup", "posix_acl_release",
-    "posix_acl_update_mode", "set_cached_acl",
+    "posix_acl_update_mode", "set_cached_acl", "forget_cached_acl", "forget_all_cached_acls",
     // vfs/namei.rs's create
     "security_inode_init_security",
     // from_kuid() the kernel crate has

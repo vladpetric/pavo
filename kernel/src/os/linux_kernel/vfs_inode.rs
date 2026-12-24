@@ -405,13 +405,17 @@ impl<S: SuperOps, St> VfsInode<S, St> {
         }
     }
 
-    /// Its ACLs asked for each time, get_inode_acl()'s: another inode caches
-    /// them. ACL_DONT_CACHE.
-    pub fn dont_cache_acls(&mut self) {
-        let dont_cache = -3isize as *mut c::posix_acl;
+    /// It has no ACL to check, as @other is known not to: a path walk goes
+    /// through a directory by its mode then, with no call. If that isn't known,
+    /// the VFS will ask.
+    ///
+    /// # Safety
+    /// @other is an inode, held.
+    pub unsafe fn no_acl_as(&mut self, other: *mut c::inode) {
         unsafe {
-            (*self.as_ptr()).i_acl = dont_cache.cast();
-            (*self.as_ptr()).i_default_acl = dont_cache.cast();
+            if (*other).i_acl.is_null() {
+                (*self.as_ptr()).i_acl = core::ptr::null_mut();
+            }
         }
     }
 }

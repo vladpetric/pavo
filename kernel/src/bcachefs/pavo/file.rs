@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
 
-//! Open files. Each has one opened below, its private_data's, for its whole
-//! life; data goes through that one, by the kernel's helpers for a file with
-//! a backing file (fs/backing-file.c), as overlayfs's does.
+//! Open files. Each has one opened below, its private_data's; data goes through
+//! that one, by the kernel's helpers for a file with a backing file
+//! (fs/backing-file.c), as overlayfs's does.
+//!
+//! One that's only for reading has it opened when something needs it, and most
+//! never do: what's read is mostly in the page cache of the inode below, where
+//! it's copied from with no file. That saves half of what an open and a close
+//! cost, and they are most of what a build asks of a filesystem.
 //!
 //! A write holds our inode's lock around the one below's: it may have to drop
 //! our setuid bits first. Our attributes are copied after it, under i_lock
@@ -50,7 +55,7 @@ fn opened(real: *mut c::file) -> Result<Real, Errno> {
     errptr_to_result(NonNull::new(real).expect("a file, or an error")).map(Real)
 }
 
-/// An open file's private_data.
+/// An open file's private_data: NULL till one is opened below.
 struct Open {
     real: Real,
     /// The one that has its contents, if they've moved since it was opened
@@ -67,6 +72,10 @@ impl Drop for Open {
     }
 }
 
+fn new_open(real: Real) -> Result<KBox<Open>, Errno> {
+    Ok(kbox_new(Open { real, moved: AtomicPtr::new(core::ptr::null_mut()), ram: None })?)
+}
+
 /// @file, being opened, has @real below it from here.
 ///
 /// # Safety
@@ -76,17 +85,86 @@ unsafe fn give(file: *mut c::file, real: Real) -> Result<(), Errno> {
         // O_DIRECT is for the one below to allow: its page cache is the only
         // one
         (*file).f_mode |= (*real.0.as_ptr()).f_mode & c::FMODE_CAN_ODIRECT;
-        (*file).private_data = KBox::into_raw(kbox_new(Open { real, moved: AtomicPtr::new(core::ptr::null_mut()), ram: None })?).cast();
+        (*file).private_data = KBox::into_raw(new_open(real)?).cast();
     }
     Ok(())
+}
+
+/// @file's private_data, which two threads may be the first to need.
+///
+/// # Safety
+/// @file is ours, live for 'a.
+unsafe fn open_slot<'a>(file: *mut c::file) -> &'a AtomicPtr<Open> {
+    unsafe { AtomicPtr::from_ptr((&raw mut (*file).private_data).cast()) }
+}
+
+/// @file's Open, if it has one.
+///
+/// # Safety
+/// @file is an open file of ours, live for 'a.
+unsafe fn opened_below<'a>(file: *mut c::file) -> Option<&'a Open> {
+    unsafe { open_slot(file).load(Acquire).as_ref() }
+}
+
+/// @file's Open, made if it has none.
+///
+/// # Safety
+/// As opened_below()'s.
+unsafe fn open_of<'a>(file: *mut c::file) -> Result<&'a Open, Errno> {
+    unsafe {
+        if let Some(open) = opened_below(file) {
+            return Ok(open);
+        }
+        let real = open_below(file)?;
+        // it goes on where rust_pavo_read_cached() has read to
+        (*real.0.as_ptr()).__bindgen_anon_3.f_ra.prev_pos = (*file).__bindgen_anon_3.f_ra.prev_pos;
+        let new = KBox::into_raw(new_open(real)?);
+        // or another thread's, that was faster
+        Ok(&*match open_slot(file).compare_exchange(core::ptr::null_mut(), new, AcqRel, Acquire) {
+            Ok(_)      => new,
+            Err(other) => {
+                drop(KBox::from_raw(new));
+                other
+            }
+        })
+    }
+}
+
+/// Whether @file, being opened, can do with none below for now. The open must
+/// say what one below would: nothing, for a file or directory that's only
+/// read, but of one encrypted, or with O_DIRECT.
+///
+/// # Safety
+/// @file is ours, being opened.
+unsafe fn can_wait(file: *mut c::file) -> bool {
+    unsafe {
+        let inode = (*file).f_inode;
+        if (*file).f_mode & c::FMODE_WRITE != 0 || (*file).f_flags & c::O_DIRECT != 0 ||
+            (*content_inode(inode)).i_flags & (c::S_ENCRYPTED | c::S_VERITY) != 0
+        {
+            return false;
+        }
+        match (*inode).i_mode as u32 & c::S_IFMT {
+            c::S_IFDIR => true,
+            c::S_IFREG => {
+                // fcntl(2) may want O_DIRECT later
+                let Some(direct) = fs_of(inode).mnt_of(content(dentry_of(file))).direct() else { return false };
+                (*file).f_mode |= direct;
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 /// give() undone.
 ///
 /// # Safety
-/// @file is one of ours that has been given one, and nobody uses it.
+/// @file is one of ours, and nobody uses it.
 unsafe fn take(file: *mut c::file) {
-    drop(unsafe { KBox::from_raw((*file).private_data.cast::<Open>()) })
+    if let Some(open) = NonNull::new(unsafe { (*file).private_data.cast::<Open>() }) {
+        drop(unsafe { KBox::from_raw(open.as_ptr()) })
+    }
 }
 
 /// The atime is ours to decide on, by our mount's flags: accessed().
@@ -136,7 +214,12 @@ unsafe fn open_below(file: *mut c::file) -> Result<Real, Errno> {
     unsafe {
         let fs = fs_of((*file).f_inode);
         let below = content(dentry_of(file));
-        opened(c::backing_file_open(file, flags_below(file), &fs.mnt_of(below).path(below), fs.lower.cred()))
+        let mnt = fs.mnt_of(below);
+        let real = opened(c::backing_file_open(file, flags_below(file), &mnt.path(below), fs.lower.cred()))?;
+        if (*(*file).f_inode).i_mode as u32 & c::S_IFMT == c::S_IFREG {
+            mnt.opened((*real.0.as_ptr()).f_mode);
+        }
+        Ok(real)
     }
 }
 
@@ -161,7 +244,7 @@ unsafe fn overflowed(file: *mut c::file, e: Errno) -> bool {
 /// @file is an open file of ours.
 unsafe fn real(file: *mut c::file) -> Result<*mut c::file, Errno> {
     unsafe {
-        let open = &*(*file).private_data.cast::<Open>();
+        let open = open_of(file)?;
         let mut real = open.real.0.as_ptr();
         if (*real).f_inode != content_inode((*file).f_inode) {
             real = open.moved.load(Acquire);
@@ -259,7 +342,7 @@ crate::vfs_ops! {
         unsafe {
             // done with: the VFS has created and truncated
             (*file).f_flags &= !(c::O_CREAT | c::O_EXCL | c::O_NOCTTY | c::O_TRUNC);
-            give(file, open_below(file)?)
+            if can_wait(file) { Ok(()) } else { give(file, open_below(file)?) }
         }
     };
     fn release(_inode: *mut c::inode, file: *mut c::file) -> Result<(), Errno>
@@ -456,9 +539,21 @@ impl StackFileOps for DataFile {
         unsafe {
             let file = (*iocb).ki_filp;
             let _reading = Reading::start();
-            ret_len(real(file).map(|real| {
+            let mut done = 0;
+            if opened_below(file).is_none() {
+                let (asked, mut rest) = (c::rust_iov_iter_count(iter) != 0, false);
+                done = c::rust_pavo_read_cached(content_inode((*file).f_inode), iocb, iter, &mut rest);
+                if !rest {
+                    if asked {
+                        accessed(file);
+                    }
+                    return done;
+                }
+            }
+            let ret = ret_len(real(file).map(|real| {
                 c::backing_file_read_iter(real, iter, iocb, (*iocb).ki_flags, &mut ctx(file))
-            }))
+            }));
+            if ret < 0 && done > 0 { done } else { done + ret }
         }
     }
 
@@ -550,6 +645,9 @@ impl StackFileOps for DataFile {
 
     fn flush(file: *mut c::file, id: *mut c_void) -> Result<(), Errno> {
         unsafe {
+            if opened_below(file).is_none() {
+                return Ok(());
+            }
             let real = real(file)?;
             let Some(flush) = (*(*real).f_op).flush else { return Ok(()) };
             let _mounter = as_mounter(file);

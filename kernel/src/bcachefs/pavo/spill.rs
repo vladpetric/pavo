@@ -9,8 +9,10 @@
 //! crash leaves some of them, each whole; what's left in .pavo/spill, the next
 //! mount removes.
 //!
-//! An error costs what it's about, which was only in RAM and is ignored by git:
-//! it's logged, and the rest goes on.
+//! An error then costs what it's about, which was only in RAM and is ignored by
+//! git: it's logged, and the rest goes on. For it to cost nothing, the mount is
+//! made read-only first: that does all but the renames, and fails if any of it
+//! does. umount.pavofs does so.
 
 use core::ptr::NonNull;
 use core::sync::atomic::Ordering::*;
@@ -39,18 +41,69 @@ struct Spill<'a> {
     /// first
     dirs:  Vec<(LowerRef, LowerRef)>,
     failed: usize,
+    /// The first's reason
+    why:    Option<Errno>,
 }
 
-/// See the file comment.
+/// What's in RAM, copied to .pavo/spill, and on disk: only the names are left
+/// to be given.
+pub(super) struct Staged {
+    /// The directory below, the stage, what's in it, and its name-to-be
+    jobs: Vec<(NonNull<c::dentry>, LowerRef, LowerRef, Vec<u8>)>,
+}
+
+// SAFETY: dentries, held by it or by the inodes that the Ram keeps
+unsafe impl Send for Staged {}
+
+/// All that's in RAM written below, as unmounting does: what can't be is lost,
+/// which can only be logged.
 pub(super) fn spill(sb: &SuperBlock<PavoFs>, ram: &Ram) {
     let lower = &sb.data().lower;
     let _mounter = lower.as_mounter();
-    let mut s = Spill { sb, ram: &ram.mnt, lower, links: Vec::new(), dirs: Vec::new(), failed: 0 };
-    if let Err(e) = s.run(ram) {
+    let mut s = Spill::new(sb, ram);
+    let done = match ram.staged.lock().take() {
+        Some(staged) => s.place(ram, staged),
+        // it was never anything else
+        None if sb.rdonly() => return,
+        None => s.copy(ram).and_then(|staged| s.place(ram, staged)),
+    };
+    if let Err(e) = done {
         warn(format_args!("ignored files were not written at unmount: {}", e.to_errno()));
     } else if s.failed > 0 {
-        warn(format_args!("{} ignored files were not written at unmount", s.failed));
+        warn(format_args!("{} ignored files were not written at unmount: {}", s.failed, s.why.map_or(0, |e| e.to_errno())));
     }
+}
+
+/// All that's in RAM made safe, or an error, and nothing changed: for a mount
+/// that's made read-only, so that what's written is still all there is when
+/// spill() comes to it. An unmount can't fail; this can, before it.
+pub(super) fn save(sb: &SuperBlock<PavoFs>, ram: &Ram) -> Result<(), Errno> {
+    let _mounter = sb.data().lower.as_mounter();
+    let mut s = Spill::new(sb, ram);
+    let staged = s.copy(ram).and_then(|staged| s.why.map_or(Ok(staged), Err));
+    // the first copies of linked files, held
+    drop(s);
+    match staged {
+        Ok(staged) => *ram.staged.lock() = Some(staged),
+        Err(e) => {
+            undo(sb, ram);
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// save() undone, for what's in RAM to change again.
+pub(super) fn undo(sb: &SuperBlock<PavoFs>, ram: &Ram) {
+    let lower = &sb.data().lower;
+    let _mounter = lower.as_mounter();
+    drop(ram.staged.lock().take());
+    if let Err(e) = clean(lower) {
+        // the next one to stage anything, or to mount, tries again
+        warn(format_args!(".pavo/spill can't be removed: {}", e.to_errno()));
+    }
+    // contents that are below had a name there, and will have one again
+    ram.contents_linkable()
 }
 
 /// What a crash left of a spill removed.
@@ -68,8 +121,18 @@ pub(super) fn clean(lower: &LowerMnt) -> Result<(), Errno> {
     }
 }
 
-impl Spill<'_> {
-    fn run(&mut self, ram: &Ram) -> Result<(), Errno> {
+impl<'a> Spill<'a> {
+    fn new(sb: &'a SuperBlock<PavoFs>, ram: &'a Ram) -> Self {
+        Spill { sb, ram: &ram.mnt, lower: &sb.data().lower, links: Vec::new(), dirs: Vec::new(), failed: 0, why: None }
+    }
+
+    fn fail(&mut self, e: Errno) {
+        self.failed += 1;
+        self.why.get_or_insert(e);
+    }
+
+    /// All of it copied, and synced.
+    fn copy(&mut self, ram: &Ram) -> Result<Staged, Errno> {
         // our inodes hold both dentries of each till release()
         let mut jobs: Vec<(NonNull<c::dentry>, LowerRef, LowerRef, Vec<u8>)> = Vec::new();
         let mut stage = None;
@@ -90,18 +153,27 @@ impl Spill<'_> {
                         let stage = unsafe { LowerRef::get(stage.as_ptr()) };
                         jobs.push((*below, stage, new, e.name))?
                     }
-                    Err(_) => self.failed += 1,
+                    Err(e) => self.fail(e),
                 }
             }
         }
-        let Some(stage) = stage else { return Ok(()) };
 
         while let Some((from, new)) = self.dirs.pop() {
-            if unsafe { copy_meta(from.as_ptr(), self.lower, new.as_ptr(), None) }.is_err() {
-                self.failed += 1;
+            if let Err(e) = unsafe { copy_meta(from.as_ptr(), self.lower, new.as_ptr(), None) } {
+                self.fail(e);
             }
         }
-        self.lower.sync()?;
+        if stage.is_some() {
+            self.lower.sync()?;
+        }
+        Ok(Staged { jobs })
+    }
+
+    /// What copy() has copied given its names.
+    fn place(&mut self, ram: &Ram, staged: Staged) -> Result<(), Errno> {
+        if staged.jobs.is_empty() {
+            return Ok(());
+        }
         // the directories below change when names are put in them, but a build
         // may go by their times, so they get those they were seen to have
         let mut times: Vec<(NonNull<c::dentry>, c::timespec64)> = Vec::new();
@@ -109,12 +181,12 @@ impl Spill<'_> {
             let mtime = |d: &NonNull<c::dentry>| unsafe { c::inode_get_mtime((*d.as_ptr()).d_inode) };
             times.push((*below, lower::later(mtime(below), mtime(dir))))?;
         }
-        for (below, stage, new, to) in jobs.iter() {
+        for (below, stage, new, to) in staged.jobs.iter() {
             let moved = unsafe {
                 lower::rename(self.lower, stage.as_ptr(), new.as_ptr(), below.as_ptr(), &name(to), c::RENAME_NOREPLACE)
             };
-            if moved.is_err() {
-                self.failed += 1;
+            if let Err(e) = moved {
+                self.fail(e);
             }
         }
         for (below, mtime) in times.iter() {
@@ -123,8 +195,7 @@ impl Spill<'_> {
             attr.ia_mtime = *mtime;
             let _ = unsafe { lower::change(self.lower, below.as_ptr(), &mut attr) };
         }
-        drop(jobs);
-        drop(stage);
+        drop(staged);
         clean(self.lower)
     }
 
@@ -157,7 +228,7 @@ impl Spill<'_> {
                     match self.one(&child, &new, &e.name) {
                         Ok(made) if e.is_dir => left.push((child, made))?,
                         Ok(_)  => {}
-                        Err(_) => self.failed += 1,
+                        Err(e) => self.fail(e),
                     }
                 }
                 self.dirs.push((from, new))?;

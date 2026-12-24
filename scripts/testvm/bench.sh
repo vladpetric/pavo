@@ -24,7 +24,8 @@
 # ARMS picks the arms, CK_WORKERS git's checkout.workers. What is compared is
 # PAVO, the kernel module over ext4, with a work tree on ext4, XFS and ZFS, each
 # with its defaults. Every arm gets a new filesystem on the scratch disk and the
-# same copy of the tree, so none has an older disk layout than another. The
+# same copy of the tree, so none has an older disk layout than another. pavo@512M
+# is PAVO with that much RAM for files, and no more: what doesn't fit is below. The
 # pavo-* arms are the FUSE PAVO, over the tree itself: for its own regressions.
 # Each step's I/O is in /var/tmp/bench/metrics/BENCH-ARM-REP-STEP.json, from
 # io-metrics.py, which also prints them. TRACE=1 adds the latencies of every kind
@@ -70,11 +71,11 @@ fresh() {
 arm_mount() {
     case $arm in
         ext4 | xfs | zfs) fresh "$arm"; dir=$W/tree ;;
-        pavo)
+        pavo | pavo@*)
             fresh ext4
             "$here/ignore-rules.py" "$W/tree" > "$B/rules"
             mkdir -p "$M"
-            mount -t pavofs -o "rules=$B/rules" "$W/tree" "$M"
+            mount -t pavofs -o "rules=$B/rules$([[ $arm == pavo ]] || echo ",size=${arm#*@}")" "$W/tree" "$M"
             dir=$M ;;
         pavo-serve) "$C" mount -o integrity=serve; dir=$M ;;
         pavo-serve-nopt) "$C" mount -o integrity=serve,passthrough=off; dir=$M ;;
@@ -87,7 +88,7 @@ arm_umount() {
     local t
     um=0
     case $arm in
-        pavo) t=$(now); umount "$M"; um=$(since "$t"); umount "$W" ;;
+        pavo | pavo@*) t=$(now); umount "$M"; um=$(since "$t"); umount "$W" ;;
         ext4 | xfs) umount "$W" ;;
         zfs) zpool destroy pavobench ;;
         *) t=$(now); "$C" umount; um=$(since "$t") ;;

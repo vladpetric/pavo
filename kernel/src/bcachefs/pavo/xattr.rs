@@ -12,7 +12,7 @@ use crate::os::lower::no_idmap;
 use crate::types::CStatic;
 use crate::util::ffi::c_char;
 
-use super::inode::refresh;
+use super::inode::{acls_changed, refresh};
 use super::content::content;
 use super::fs_of;
 
@@ -43,6 +43,8 @@ unsafe extern "C" fn set(_handler: *const c::xattr_handler, _idmap: RawIdmap, de
             c::vfs_setxattr(no_idmap(), content(dentry), name, value, size, flags)
         };
         refresh(inode);
+        // some filesystems have a name of their own for them
+        acls_changed(inode);
         ret
     }
 }

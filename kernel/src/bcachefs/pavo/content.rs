@@ -104,8 +104,8 @@ impl Drop for Reading {
     }
 }
 
-/// The contents of @dentry's file, in RAM, moved below. ENOSPC if they can't
-/// be, which is what the caller had.
+/// The contents of @dentry's file, in RAM, moved below. EXDEV if a mapping
+/// keeps them where they are; ENOSPC if there's no room there either.
 ///
 /// # Safety
 /// @dentry is ours, held, its inode locked. The caller isn't Reading; if it
@@ -122,7 +122,7 @@ pub(super) unsafe fn overflow(fs: &PavoFs, dentry: *mut c::dentry, cant_wait: bo
         // from here on nobody can make a mapping to write to, if nobody has
         let mapping = (*(*from).d_inode).i_mapping;
         if c::rust_mapping_deny_writable(mapping) != 0 {
-            return Err(Errno::ENOSPC);
+            return Err(Errno::EXDEV);
         }
         let moved = copy(&ram.mnt, from, &fs.lower).and_then(|(old, new)| {
             Ok((old, kbox_new(Content { file: new, was: AtomicPtr::new(null_mut()) })?))
@@ -134,10 +134,13 @@ pub(super) unsafe fn overflow(fs: &PavoFs, dentry: *mut c::dentry, cant_wait: bo
                 return Err(e);
             }
         };
-        // found through our inode alone, from here on
-        if let Err(e) = ram.pin(inode) {
-            c::rust_mapping_allow_writable(mapping);
-            return Err(e);
+        // Found through our inode alone, from here on. But not one that's been
+        // deleted: who has it open holds the inode, and it goes with them
+        if (*inode).__bindgen_anon_1.i_nlink != 0 {
+            if let Err(e) = ram.pin(inode) {
+                c::rust_mapping_allow_writable(mapping);
+                return Err(e);
+            }
         }
         content_slot(inode).store(KBox::into_raw(new), Release);
         refresh(inode);
@@ -145,6 +148,10 @@ pub(super) unsafe fn overflow(fs: &PavoFs, dentry: *mut c::dentry, cant_wait: bo
         // One that only reads a mapping of it goes on seeing the old pages:
         // kept, then, till our inode goes
         if cant_wait {
+            return Ok(());
+        }
+        // one that was written to for the first time, mostly
+        if (*(*from).d_inode).i_blocks == 0 {
             return Ok(());
         }
         c::rust_pavo_synchronize();
@@ -175,7 +182,7 @@ pub(super) unsafe fn settle(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentr
             return Err(Errno::EXDEV);
         }
         if fs.in_ram(content(old)) {
-            overflow(fs, old, false).map_err(|e| if e == Errno::ENOSPC { Errno::EXDEV } else { e })?;
+            overflow(fs, old, false)?;
         }
         let moved = &*content_slot(inode).load(Acquire);
 
@@ -194,6 +201,7 @@ pub(super) unsafe fn settle(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentr
             let named = link(&crate::os::dentry::qstr(tmp.as_os_str()))?;
             if let Err(e) = lower::rename(home.mnt, home.dir, named.as_ptr(), home.dir, &name, 0) {
                 let _ = lower::remove(home.mnt, home.dir, named.as_ptr(), false);
+                c::rust_make_linkable((*moved.dentry()).d_inode);
                 return Err(e);
             }
             named
@@ -264,15 +272,23 @@ pub(super) unsafe fn copy_meta(from: *mut c::dentry, to: &LowerMnt, new: *mut c:
 {
     unsafe {
         let inode = (*from).d_inode;
+        let made = (*new).d_inode;
         let mut attr: c::iattr = core::mem::zeroed();
-        attr.ia_valid = c::ATTR_FORCE | c::ATTR_UID | c::ATTR_GID;
-        *attr.__bindgen_anon_1.ia_uid.as_mut() = (*inode).i_uid;
-        *attr.__bindgen_anon_2.ia_gid.as_mut() = (*inode).i_gid;
-        if let Some(size) = size {
+        if (*inode).i_uid.val != (*made).i_uid.val || (*inode).i_gid.val != (*made).i_gid.val {
+            attr.ia_valid |= c::ATTR_UID | c::ATTR_GID;
+            *attr.__bindgen_anon_1.ia_uid.as_mut() = (*inode).i_uid;
+            *attr.__bindgen_anon_2.ia_gid.as_mut() = (*inode).i_gid;
+        }
+        // Only if it ends with a hole: ext4 takes one cut to nothing for a file
+        // that's being replaced, and writes it out when it's closed
+        if let Some(size) = size && size != c::i_size_read(made) {
             attr.ia_valid |= c::ATTR_SIZE;
             attr.ia_size = size;
         }
-        lower::change(to, new, &mut attr)?;
+        if attr.ia_valid != 0 {
+            attr.ia_valid |= c::ATTR_FORCE;
+            lower::change(to, new, &mut attr)?;
+        }
 
         let write = to.want_write()?;
         copy_xattrs(from, new)?;
