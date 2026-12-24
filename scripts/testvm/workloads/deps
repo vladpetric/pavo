@@ -15,3 +15,266 @@ ninja: gcc-specs
 cmake: gcc-specs
 meson:
 # From here on by deps.py, from a build one after the other.
+libxcrypt:
+bzip2:
+zlib:
+xz:
+zstd:
+brotli:
+openssl:
+expat:
+libffi:
+pcre2:
+attr:
+acl: attr
+libcap:
+libpng: zlib
+libjpeg-turbo:
+libxml2: zlib
+libxslt: libxml2
+util-linux: libxcrypt zlib
+pam: libxcrypt
+glib: libffi pcre2 util-linux
+dbus: expat
+libgpg-error:
+libgcrypt: libgpg-error
+libsecret: glib libgcrypt
+gmp-shared:
+mpfr-shared: gmp-shared
+lmdb:
+sqlite: zlib
+icu:
+double-conversion:
+md4c:
+boost:
+libtool:
+eudev: util-linux
+libgudev: glib eudev
+freetype: brotli libpng
+harfbuzz: glib icu freetype
+fontconfig: expat freetype
+lcms2: zlib libjpeg-turbo
+pixman: glib
+hwdata:
+iso-codes:
+shared-mime-info: libxml2 glib
+hicolor-icon-theme:
+xorgproto:
+xcb-proto: libxml2
+libXau: xorgproto
+libXdmcp: xorgproto
+xtrans:
+libxcb: libXau libXdmcp
+libX11: xtrans libxcb
+libXext: libX11
+libXfixes: libX11
+libXrender: libX11
+libXi: libXext libXfixes
+libXrandr: libXext libXrender
+libXcursor: libXfixes libXrender
+libXtst: libXi
+libXcomposite: libXfixes
+libXdamage: libXfixes
+libXinerama: libXext
+libXScrnSaver: libXext
+libICE: xorgproto xtrans
+libSM: util-linux libICE
+libXft: fontconfig libXrender
+libXres: libXext
+libXxf86vm: libXext
+libxshmfence: xorgproto
+libfontenc: zlib xorgproto
+libXfont2: freetype libfontenc
+xcb-util: libxcb
+xcb-util-image: xcb-util
+xcb-util-keysyms: libxcb
+xcb-util-renderutil: libxcb
+xcb-util-wm: libxcb
+xcb-util-cursor: xcb-util-image xcb-util-renderutil
+libxkbfile: libX11
+libxcvt:
+xkeyboard-config:
+wayland: expat libffi
+wayland-protocols: wayland
+libxkbcommon: libxml2 icu libxcb xkeyboard-config wayland-protocols
+libdrm:
+libva: libXext libXfixes wayland libdrm
+mesa: zstd eudev libXxf86vm libxshmfence xcb-util-keysyms wayland-protocols libdrm
+libepoxy: mesa
+vulkan-headers:
+vulkan-loader: libXrandr vulkan-headers
+libdisplay-info: hwdata
+mtdev:
+libevdev:
+libwacom: libgudev libevdev
+libinput: mtdev libwacom
+libei: libxkbcommon libevdev
+xkbcomp: libxkbfile
+libtirpc:
+xwayland: libgcrypt pixman libXfont2 libxkbfile libxcvt xkeyboard-config libepoxy
+alsa-lib:
+libogg:
+libvorbis: libogg
+libsndfile: sqlite alsa-lib
+pulseaudio: libcap glib libsndfile
+libcanberra: libtool eudev libX11 libvorbis pulseaudio
+pipewire: dbus eudev libdrm pulseaudio
+ffmpeg: zlib libva
+taglib: zlib
+polkit: pam glib dbus
+libnl:
+libndp:
+lm-sensors:
+libpcap: libnl
+networkmanager: glib dbus eudev libndp
+modemmanager: dbus libgudev
+libqalculate: libxml2 mpfr-shared
+cups: libxcrypt zlib openssl acl
+hunspell:
+editorconfig: pcre2
+qrencode: libpng
+libdmtx:
+zxing-cpp:
+exiv2: zlib brotli expat
+qtbase: libjpeg-turbo dbus sqlite double-conversion md4c harfbuzz libXcursor libXtst libXcomposite libXdamage libXinerama libXScrnSaver libSM libXft libXres xcb-util-wm xcb-util-cursor libxkbfile libxkbcommon mesa vulkan-loader libinput cups
+qtshadertools: qtbase
+qtsvg: qtbase
+qtimageformats: qtsvg
+qtdeclarative: qtshadertools qtimageformats
+qtwayland: qtdeclarative
+qttools: qtwayland
+qt5compat: qttools
+qtwebsockets: qt5compat
+qtquicktimeline: qtwebsockets
+qtquick3d: qtquicktimeline
+qtmultimedia: pipewire ffmpeg qtquick3d
+qtspeech: qtmultimedia
+qtpositioning: qtspeech
+qtlocation: qtpositioning
+qtsensors: qtlocation
+qtgraphs: qtsensors
+qtvirtualkeyboard: hunspell qtgraphs
+extra-cmake-modules:
+plasma-wayland-protocols: qtbase extra-cmake-modules
+polkit-qt-1: polkit qtvirtualkeyboard
+qca: libgcrypt qt5compat
+qcoro: qtvirtualkeyboard
+qtkeychain: qtbase
+pulseaudio-qt: qtvirtualkeyboard extra-cmake-modules
+karchive: bzip2 xz qttools extra-cmake-modules
+kcodecs: qttools extra-cmake-modules
+kconfig: qtvirtualkeyboard extra-cmake-modules
+kcoreaddons: shared-mime-info qtvirtualkeyboard extra-cmake-modules
+kdbusaddons: qtvirtualkeyboard extra-cmake-modules
+kguiaddons: qtvirtualkeyboard plasma-wayland-protocols
+ki18n: qtvirtualkeyboard extra-cmake-modules
+kitemmodels: qtvirtualkeyboard extra-cmake-modules
+kitemviews: qtvirtualkeyboard extra-cmake-modules
+kwidgetsaddons: qtvirtualkeyboard extra-cmake-modules
+kwindowsystem: qtvirtualkeyboard plasma-wayland-protocols
+solid: qtvirtualkeyboard extra-cmake-modules
+sonnet: qtvirtualkeyboard extra-cmake-modules
+threadweaver: qtvirtualkeyboard extra-cmake-modules
+attica: qttools extra-cmake-modules
+syntax-highlighting: qtvirtualkeyboard extra-cmake-modules
+kidletime: qtvirtualkeyboard plasma-wayland-protocols
+kholidays: qtvirtualkeyboard extra-cmake-modules
+kglobalaccel: qtvirtualkeyboard extra-cmake-modules
+breeze-icons: qtvirtualkeyboard extra-cmake-modules
+kdoctools: libxslt karchive ki18n
+kauth: polkit-qt-1 kcoreaddons kwindowsystem
+kcrash: kcoreaddons
+kcolorscheme: kconfig kguiaddons ki18n
+kcompletion: kcodecs kconfig kwidgetsaddons
+kunitconversion: ki18n
+syndication: kcodecs
+kpackage: kcoreaddons kdoctools
+kservice: kconfig kcoreaddons kdoctools
+kpty: kcoreaddons ki18n
+kdesu: kconfig kpty
+kconfigwidgets: kcodecs kcoreaddons kwidgetsaddons kcolorscheme
+kiconthemes: karchive kwidgetsaddons breeze-icons kcolorscheme
+knotifications: libcanberra kconfig
+kjobwidgets: kcoreaddons kwidgetsaddons knotifications
+ktextwidgets: ki18n sonnet kcompletion
+kstatusnotifieritem: kwindowsystem
+kxmlgui: kitemviews kglobalaccel kconfigwidgets kiconthemes
+kbookmarks: kconfig kcoreaddons kwidgetsaddons
+kdnssd: qtvirtualkeyboard extra-cmake-modules
+kuserfeedback: qtvirtualkeyboard extra-cmake-modules
+kwallet: libsecret qca kdbusaddons kwidgetsaddons kwindowsystem kdoctools kcrash kcolorscheme knotifications
+kio: kitemviews solid kcompletion kservice kiconthemes kjobwidgets kbookmarks kwallet
+kirigami: qtvirtualkeyboard extra-cmake-modules
+ksvg: karchive kcoreaddons kcolorscheme kirigami
+kdeclarative: kconfig kguiaddons ki18n kwidgetsaddons kglobalaccel
+kcmutils: kxmlgui kio
+knewstuff: kconfig kwidgetsaddons attica syndication kpackage kirigami
+kparts: kxmlgui kio
+frameworkintegration: kiconthemes knotifications knewstuff
+krunner: kconfig kcoreaddons ki18n kitemmodels kwindowsystem
+kquickcharts: qtvirtualkeyboard extra-cmake-modules
+knotifyconfig: kio
+kded: kdbusaddons kcrash kservice
+kfilemetadata: taglib exiv2 karchive kcodecs kconfig kcoreaddons ki18n
+baloo: lmdb kidletime kio kfilemetadata
+prison: qrencode libdmtx zxing-cpp qtvirtualkeyboard extra-cmake-modules
+purpose: kio kirigami
+qqc2-desktop-style: kiconthemes kirigami
+ktexteditor: editorconfig sonnet syntax-highlighting kauth kparts
+kimageformats: qtvirtualkeyboard karchive
+bluez-qt: qtvirtualkeyboard extra-cmake-modules
+networkmanager-qt: networkmanager qtvirtualkeyboard extra-cmake-modules
+modemmanager-qt: modemmanager qttools extra-cmake-modules
+libqaccessibilityclient: qtvirtualkeyboard extra-cmake-modules
+kirigami-addons: kglobalaccel kcrash kiconthemes kirigami
+libkexiv2: exiv2 qtvirtualkeyboard extra-cmake-modules
+cargo-config:
+corrosion:
+cxx-rust-cssparser: extra-cmake-modules corrosion
+kdecoration: ki18n
+libkscreen: qtvirtualkeyboard plasma-wayland-protocols
+kwayland: qtvirtualkeyboard plasma-wayland-protocols
+plasma-activities: kconfig kcoreaddons
+plasma-activities-stats: plasma-activities
+layer-shell-qt: qtvirtualkeyboard extra-cmake-modules
+libplasma: kglobalaccel kpackage kio ksvg plasma-activities
+kpipewire: libepoxy kcoreaddons ki18n
+kglobalacceld: kglobalaccel kio
+kscreenlocker: pam kidletime kcmutils libkscreen layer-shell-qt libplasma
+knighttime: kconfig kcoreaddons kdbusaddons ki18n kholidays
+aurorae: ksvg kcmutils knewstuff kdecoration
+breeze: kcmutils frameworkintegration kdecoration
+milou: krunner libplasma
+libksysguard: lm-sensors libpcap solid kauth kservice knewstuff
+ksystemstats: kio networkmanager-qt libksysguard
+ocean-sound-theme: qtbase extra-cmake-modules
+union: kcoreaddons kiconthemes kirigami cxx-rust-cssparser
+qqc2-breeze-style: kiconthemes kirigami
+kactivitymanagerd: boost kxmlgui kio
+plasma5support: kidletime kholidays kunitconversion kio networkmanager-qt plasma-activities libksysguard
+kwin: lcms2 libdisplay-info xwayland kauth kdeclarative krunner libqaccessibilityclient kwayland kglobalacceld kscreenlocker knighttime aurorae breeze
+kde-cli-tools: kdesu kcmutils kparts
+plasma-workspace: libqalculate qcoro ktextwidgets kstatusnotifieritem kuserfeedback kquickcharts kded baloo prison ktexteditor networkmanager-qt kirigami-addons libkexiv2 plasma-activities-stats libksysguard union kwin
+plasma-integration: kstatusnotifieritem kio
+systemsettings: kauth kirigami kcmutils krunner plasma-activities
+kmenuedit: sonnet kxmlgui kio
+polkit-kde-agent-1: polkit-qt-1 kdbusaddons ki18n kwindowsystem kcrash knotifications kirigami
+powerdevil: plasma-workspace
+plasma-desktop: knotifyconfig qqc2-desktop-style plasma5support plasma-workspace
+plasma-pa: pulseaudio-qt kitemmodels kstatusnotifieritem kdeclarative kcmutils kirigami-addons libplasma
+bluedevil: kcmutils bluez-qt libplasma
+kinfocenter: libdisplay-info lm-sensors systemsettings
+kscreen: kcmutils kimageformats libkscreen layer-shell-qt libplasma
+ksshaskpass: qtkeychain kconfig kcoreaddons kwidgetsaddons kdoctools
+kwrited: kpty knotifications
+kwallet-pam: pam kwallet
+plasma-systemmonitor: kitemmodels kquickcharts kirigami-addons ksystemstats
+plasma-keyboard: kcmutils libplasma
+oxygen: kcmutils frameworkintegration kdecoration libplasma
+dolphin: ktextwidgets kuserfeedback kcmutils knewstuff kparts baloo
+plasma-nm: qcoro qtkeychain kcmutils kquickcharts prison networkmanager-qt modemmanager-qt libplasma
+kio-extras: libtirpc taglib syntax-highlighting kcmutils libkexiv2 plasma-activities-stats
+xdg-desktop-portal-kde: kglobalaccel kstatusnotifieritem kio kirigami kwayland kpipewire
+freerdp: openssl icu pulseaudio ffmpeg
+krdp: pam libei qtkeychain kstatusnotifieritem kcmutils kpipewire freerdp
+konsole: kpty ktextwidgets knewstuff kparts knotifyconfig

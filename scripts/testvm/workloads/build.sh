@@ -167,7 +167,7 @@ C
     "$d/a"
     "$d/b" | tee "$d/out"
     [[ $(< "$d/out") == "caught, C++ "*", 123" ]]
-    ldd "$d/b" | grep -q "$T/lib64/libstdc++.so"
+    [[ $(ldd "$d/b") == *"$T/lib64/"*libstdc++.so* ]]
     "$T/bin/ld" --version | head -1
     rm -r "$d"
     echo "gcc: ok"

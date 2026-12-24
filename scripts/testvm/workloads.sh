@@ -76,7 +76,8 @@ tree() { # SET DIR
     # the sources' own ignore rules and attributes would hide files from git here
     find "$2/src" \( -name .gitignore -o -name .gitattributes -o -name .git \) -prune -exec rm -rf {} +
     echo "$1" > "$2/workload"
-    printf '/build/\n/prefix/\n/log/\n' > "$2/.gitignore"
+    # and what configure steps make beside their sources: meson's lock, and Kirigami's
+    printf '%s\n' /build/ /prefix/ /log/ '/src/*/subprojects/.wraplock' /src/kirigami/.qmllint.ini > "$2/.gitignore"
     cd "$2"
     git init -q
     git config gc.auto 0

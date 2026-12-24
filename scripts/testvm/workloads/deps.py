@@ -42,8 +42,11 @@ RECORDS = re.compile(
     r"build\.ninja|\.ninja_deps|CMakeCache\.txt|config\.(status|log)|meson-log\.txt|Makefile|link\.txt|config\.mk"
     r"|DependInfo\.cmake|Makefile\.cmake|compiler_depend\..*|.*\.(d|Po|Plo|pc)"
 )
+with open(f"{root}/build/modules.mk") as h:
+    order = [m.removeprefix(".done/") for m in h.readline().split()[1:]]
+order = [m for m in order[order.index("meson") + 1 :] if m in names]
 needs = {}
-for m in names:
+for m in order:
     found = set()
     for d, _, files in os.walk(f"{root}/build/{m}"):
         for f in files:
@@ -60,8 +63,8 @@ for m in names:
 
 # without what comes with another one's
 closure = {}
-for m in names[names.index("meson") + 1 :]:
+for m in order:
     before = {n for n in needs[m] if n in closure}
     closure[m] = before.union(*(closure[n] for n in before))
     direct = {n for n in before if not any(n in closure[o] for o in before)}
-    print(f"{m}: {' '.join(sorted(direct, key=names.index))}".rstrip())
+    print(f"{m}: {' '.join(sorted(direct, key=order.index))}".rstrip())

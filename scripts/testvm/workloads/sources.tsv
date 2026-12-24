@@ -337,3 +337,5 @@ kde	vendor/unicode-width-0.2.2	0.2.2	b4ac048d71ede7ee76d585517add45da530660ef439
 kde	vendor/winapi-util-0.1.11	0.1.11	c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22	https://static.crates.io/crates/winapi-util/winapi-util-0.1.11.crate
 kde	vendor/windows-link-0.2.1	0.2.1	f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5	https://static.crates.io/crates/windows-link/windows-link-0.2.1.crate
 kde	vendor/windows-sys-0.61.2	0.61.2	ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc	https://static.crates.io/crates/windows-sys/windows-sys-0.61.2.crate
+kde	libsecret	0.21.8.2	142948339c5b971d8f6a8c7099521f6fd319b6fe73d2694b4e6d3310ed28b6e6	https://download.gnome.org/sources/libsecret/0.21/libsecret-0.21.8.2.tar.xz
+kde	cups	2.4.21	7ec48cf2a818266a31f8c38cb4c986c689f7776605de83b352a55e7281bea70f	https://github.com/OpenPrinting/cups/releases/download/v2.4.21/cups-2.4.21-source.tar.gz
