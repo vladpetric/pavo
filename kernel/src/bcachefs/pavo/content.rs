@@ -23,7 +23,7 @@ use crate::util::errno::{errptr_to_result, loff_to_result, ret_to_result_void, E
 
 use super::inode::{content_slot, lower_inode, refresh};
 use super::ram::{self, Home};
-use super::{lower_dentry, PavoFs};
+use super::{lower_dentry, share, PavoFs};
 
 pub(super) struct Content {
     file: LowerFile,
@@ -124,7 +124,8 @@ pub(super) unsafe fn overflow(fs: &PavoFs, dentry: *mut c::dentry, cant_wait: bo
         if c::rust_mapping_deny_writable(mapping) != 0 {
             return Err(Errno::EXDEV);
         }
-        let moved = copy(&ram.mnt, from, &fs.lower).and_then(|(old, new)| {
+        let data = share::object(inode).map_or(from, |o| o.dentry());
+        let moved = copy(&ram.mnt, from, data, &fs.lower).and_then(|(old, new)| {
             Ok((old, kbox_new(Content { file: new, was: AtomicPtr::new(null_mut()) })?))
         });
         let (old, new) = match moved {
@@ -144,6 +145,10 @@ pub(super) unsafe fn overflow(fs: &PavoFs, dentry: *mut c::dentry, cant_wait: bo
         }
         content_slot(inode).store(KBox::into_raw(new), Release);
         refresh(inode);
+        if data != from {
+            share::disown(inode);
+            return Ok(());
+        }
 
         // One that only reads a mapping of it goes on seeing the old pages:
         // kept, then, till our inode goes
@@ -223,29 +228,43 @@ pub(super) unsafe fn settle(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentr
     }
 }
 
-/// A copy of the file @from, on @mnt, with no name, on @to: both, open.
+/// A copy of the file @from, on @mnt, with no name, on @to: both, open. Its
+/// contents are @data's, which is @from, or the object it shares.
 ///
 /// # Safety
-/// @from is a regular file's, held, that nobody writes to.
-pub(super) unsafe fn copy(mnt: &LowerMnt, from: *mut c::dentry, to: &LowerMnt) -> Result<(LowerFile, LowerFile), Errno> {
+/// @from is a regular file's, held, that nobody writes to; so is @data.
+pub(super) unsafe fn copy(mnt: &LowerMnt, from: *mut c::dentry, data: *mut c::dentry, to: &LowerMnt) -> Result<(LowerFile, LowerFile), Errno> {
     unsafe {
         let _mounter = to.as_mounter();
-        let old = lower::open(mnt, from, c::O_RDWR | c::O_LARGEFILE | c::O_NOATIME)?;
+        let old = lower::open(mnt, data, c::O_RDWR | c::O_LARGEFILE | c::O_NOATIME)?;
         let new = lower::tmpfile(to)?;
 
         let size = c::i_size_read((*from).d_inode);
+        copy_data(old.as_ptr(), new.as_ptr(), size)?;
+        copy_meta(from, to, crate::os::file::File::from_raw(new.as_ptr()).dentry(), Some(size))?;
+        Ok((old, new))
+    }
+}
+
+/// @size bytes of the file @old copied to @new, which has none there: but for
+/// holes.
+///
+/// # Safety
+/// Both are open files below, and nobody writes to @old.
+pub(super) unsafe fn copy_data(old: *mut c::file, new: *mut c::file, size: i64) -> Result<(), Errno> {
+    unsafe {
         let mut pos = 0;
         while pos < size {
             // ENXIO: nothing but a hole from here on
-            let data = match loff_to_result(c::vfs_llseek(old.as_ptr(), pos, c::SEEK_DATA as i32)) {
+            let data = match loff_to_result(c::vfs_llseek(old, pos, c::SEEK_DATA as i32)) {
                 Err(e) if e == Errno::ENXIO => break,
                 r => r? as i64,
             };
-            let hole = loff_to_result(c::vfs_llseek(old.as_ptr(), data, c::SEEK_HOLE as i32))? as i64;
+            let hole = loff_to_result(c::vfs_llseek(old, data, c::SEEK_HOLE as i32))? as i64;
             pos = data;
             while pos < hole {
                 let len = (hole - pos).min(1 << 30) as usize;
-                let n = c::vfs_copy_file_range(old.as_ptr(), pos, new.as_ptr(), pos, len, c::COPY_FILE_SPLICE);
+                let n = c::vfs_copy_file_range(old, pos, new, pos, len, c::COPY_FILE_SPLICE);
                 ret_to_result_void((n as i32).min(0))?;
                 if n == 0 {
                     return Err(Errno::EIO);
@@ -256,8 +275,7 @@ pub(super) unsafe fn copy(mnt: &LowerMnt, from: *mut c::dentry, to: &LowerMnt) -
                 }
             }
         }
-        copy_meta(from, to, crate::os::file::File::from_raw(new.as_ptr()).dentry(), Some(size))?;
-        Ok((old, new))
+        Ok(())
     }
 }
 

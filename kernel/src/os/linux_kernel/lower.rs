@@ -411,6 +411,30 @@ pub unsafe fn open(mnt: &LowerMnt, dentry: *mut c::dentry, flags: u32) -> Result
     or_err(unsafe { c::dentry_open(&mnt.path(dentry), flags as i32, mnt.cred()) }).map(LowerFile)
 }
 
+/// open(), by @inode, which has a name.
+///
+/// # Safety
+/// @inode is on @mnt, held.
+pub unsafe fn open_inode(mnt: &LowerMnt, inode: *mut c::inode, flags: u32) -> Result<LowerFile, Errno> {
+    unsafe {
+        let d = LowerRef::adopt(NonNull::new(c::d_find_any_alias(inode)).ok_or(Errno::ESTALE)?);
+        open(mnt, d.as_ptr(), flags)
+    }
+}
+
+/// @file, on @mnt, made @size long.
+///
+/// # Safety
+/// Nobody else uses it.
+pub unsafe fn set_size(mnt: &LowerMnt, file: &LowerFile, size: i64) -> Result<(), Errno> {
+    unsafe {
+        let mut attr: c::iattr = core::mem::zeroed();
+        attr.ia_valid = c::ATTR_FORCE | c::ATTR_SIZE;
+        attr.ia_size = size;
+        change(mnt, crate::os::file::File::from_raw(file.as_ptr()).dentry(), &mut attr)
+    }
+}
+
 pub struct WantWrite<'a>(&'a LowerMnt);
 
 impl Drop for WantWrite<'_> {

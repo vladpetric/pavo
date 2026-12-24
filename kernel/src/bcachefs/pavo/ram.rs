@@ -174,6 +174,8 @@ pub(super) struct Ram {
     pinned:           Locked<Mutex, Vec<Pinned>>,
     /// What's in RAM is left to go with it at unmount
     pub(super) spill: bool,
+    /// Files with the same contents have them once: share.rs
+    pub(super) share: bool,
     /// All that's in RAM as it's below already, of a mount made read-only
     #[pin]
     pub(super) staged: Locked<Mutex, Option<super::spill::Staged>>,
@@ -193,13 +195,14 @@ pub(super) struct Home<'a> {
 }
 
 impl Ram {
-    pub(super) fn new(size: Option<&core::ffi::CStr>, table: Table, spill: bool) -> Result<core::pin::Pin<KBox<Ram>>, Errno> {
+    pub(super) fn new(size: Option<&core::ffi::CStr>, table: Table, spill: bool, share: bool) -> Result<core::pin::Pin<KBox<Ram>>, Errno> {
         let mnt = LowerMnt::store(size)?;
         kbox_pin_init(pin_init!(Ram {
             mnt,
             table <- new_lock!(table, "pavofs table"),
             pinned <- new_lock!(Vec::new(), "pavofs pinned"),
             spill,
+            share,
             staged <- new_lock!(None, "pavofs staged"),
         }? Errno))
     }
@@ -420,7 +423,12 @@ pub(super) unsafe fn remove_dir(fs: &PavoFs, dir: *mut c::inode) -> Result<(), E
 pub(super) unsafe fn name_gone(fs: &PavoFs, inode: *mut c::inode) {
     let Some(ram) = &fs.ram else { return };
     unsafe {
-        if (*inode).__bindgen_anon_1.i_nlink == 0 && !content_slot(inode).load(Acquire).is_null() {
+        if (*inode).__bindgen_anon_1.i_nlink == 0 {
+            super::share::unwanted(inode);
+        }
+        if (*inode).__bindgen_anon_1.i_nlink == 0 &&
+            (!content_slot(inode).load(Acquire).is_null() || super::share::object(inode).is_some())
+        {
             ram.unpin(inode)
         }
     }

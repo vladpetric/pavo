@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""The kernel module, in a test VM as root: files in RAM with the same contents,
+in two work trees, are there once (pavo/share.rs), and nobody can tell. Stops at
+the first failure.
+    kmod-share.py"""
+import ctypes, errno, mmap, os, random, shutil, subprocess, tempfile, time
+
+top = tempfile.mkdtemp(prefix="kmod-share.", dir="/var/tmp")
+LS, MS = [top + "/la", top + "/lb"], [top + "/ma", top + "/mb"]
+def sh(*a): subprocess.run(a, check=True)
+def mount(i, opts=""): sh("mount", "-t", "pavofs", "-o", f"rules={top}/rules,size=1G{opts}", LS[i], MS[i])
+def shmem(): return int(next(l for l in open("/proc/meminfo") if l.startswith("Shmem:")).split()[1]) >> 10
+def put(p, d):
+    with open(p, "wb") as f: f.write(d)
+def get(p):
+    with open(p, "rb") as f: return f.read()
+def attrs(p): s = os.stat(p); return s.st_ino, s.st_mode, s.st_uid, s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_nlink
+def until(what, f, seconds=15):
+    end = time.time() + seconds
+    while not f():
+        assert time.time() < end, what + f": {shmem() - base} MiB in RAM"
+        time.sleep(.1)
+def blocks(p): return os.stat(p).st_blocks
+def shared(*ps): return all(blocks(p) == 0 for p in ps)
+
+try:
+    for d in LS + MS: os.mkdir(d)
+    open(top + "/rules", "w").write("*.o\nout/\n"); os.sync()
+    sh("truncate", "-s", "8G", top + "/img"); sh("mkfs.ext4", "-q", top + "/img"); os.mkdir(top + "/fs"); sh("mount", "-o", "loop", top + "/img", top + "/fs")
+    LS = [top + "/fs/a", top + "/fs/b"]; [os.mkdir(d) for d in LS]
+    open("/dev/kmsg", "w").write("kmod-share: start\n")
+    base = shmem(); mount(0); mount(1); r = random.Random(3)
+
+    # two trees with the same 200 MiB, and one file each that differs
+    data = {f"f{i}.o": r.randbytes(r.choice((1, 100, 4096, 5000, 1 << 20, 3 << 20))) for i in range(200)}
+    data["holes.o"] = bytes(1 << 20) + b"x" * 5000 + bytes(1 << 20); total = sum(map(len, data.values())) >> 20
+    for m in MS:
+        for n, d in data.items(): put(f"{m}/{n}", d)
+        put(m + "/own.o", m.encode() * 1000)
+    fd = os.open(MS[1] + "/holes.o", os.O_WRONLY | os.O_TRUNC); os.pwrite(fd, b"x" * 5000, 1 << 20); os.ftruncate(fd, len(data["holes.o"])); os.close(fd)
+    before = {p: attrs(p) for m in MS for p in (f"{m}/{n}" for n in data)}
+    early = {n: os.open(f"{MS[0]}/{n}", os.O_RDONLY) for n in data}
+    half = {n: os.open(f"{MS[1]}/{n}", os.O_RDONLY) for n in data}; [os.read(fd, 50) for fd in half.values()]
+    assert shmem() - base >= 2 * total - 8, "it isn't in RAM"
+    watched = 0
+    def halved():
+        global watched
+        for p in random.sample(sorted(before), 40): assert attrs(p) == before[p], (p, attrs(p), before[p]); watched += 1
+        return shmem() - base <= total + 8
+    until("not shared", halved)
+    until("not all shared", lambda: shared(*(p for p in before)))
+    assert blocks(MS[0] + "/own.o") > 0
+    for p, a in before.items(): assert attrs(p) == a, (p, attrs(p), a)
+    for m in MS:
+        for n, d in data.items(): assert get(f"{m}/{n}") == d, n
+    for fds in early, half:
+        for n, fd in fds.items(): assert os.pread(fd, 1 << 23, 0) == data[n], n; os.close(fd)
+    print(f"shared: {2 * total} MiB in {shmem() - base}; {watched} looks at attributes meanwhile", flush=True)
+
+    # each way to change one, or use it, and the other three stay as they are
+    big = r.randbytes(300_000); names = [f"{m}/{n}" for m in MS for n in ("x.o", "y.o")]
+    def every():
+        for p in names:
+            if os.path.lexists(p): os.unlink(p)
+            put(p, big); os.chmod(p, 0o640)
+        until("four not shared", lambda: shared(*names))
+    def write(p): fd = os.open(p, os.O_RDWR); os.pwrite(fd, b"new", 100); os.close(fd); return big[:100] + b"new" + big[103:]
+    def append(p):
+        with open(p, "ab") as f: f.write(b"more")
+        return big + b"more"
+    def cut(p): os.truncate(p, 1000); return big[:1000]
+    def longer(p): os.truncate(p, 400_000); return big + bytes(100_000)
+    def again(p): put(p, b"other"); return b"other"
+    def mapped(p):
+        fd = os.open(p, os.O_RDWR); m = mmap.mmap(fd, 0); m[5:8] = b"map"; m.close(); os.close(fd); return big[:5] + b"map" + big[8:]
+    def private(p):
+        fd = os.open(p, os.O_RDONLY); m = mmap.mmap(fd, 0, flags=mmap.MAP_PRIVATE); m[5:8] = b"map"; assert m[:8] == big[:5] + b"map"; m.close(); os.close(fd); return big
+    def seen(p):
+        """A shared mapping to read sees what's written later."""
+        fd = os.open(p, os.O_RDONLY); m = mmap.mmap(fd, 0, prot=mmap.PROT_READ); assert m[:] == big
+        out = write(p); assert m[:] == out; m.close(); os.close(fd); return out
+    def held(p):
+        """So does who has it open."""
+        fd = os.open(p, os.O_RDONLY); assert os.read(fd, 100) == big[:100]; out = write(p); assert os.pread(fd, 1 << 20, 0) == out; os.close(fd); return out
+    def only_open(p): a = attrs(p); os.close(os.open(p, os.O_RDWR)); assert attrs(p) == a, "opening it changed it"; return big
+    def mode(p): os.chmod(p, 0o600); os.setxattr(p, "user.a", b"1"); assert shared(p); return big
+    def settled(p): q = p[:-1] + "c"; os.rename(p, q); assert get(q) == big; os.rename(q, p); return big
+    def clone(p):
+        i, o = os.open(p, os.O_RDONLY), os.open(p + ".o", os.O_CREAT | os.O_RDWR | os.O_TRUNC); n = 0
+        while (k := os.copy_file_range(i, o, 1 << 20)): n += k
+        assert os.pread(o, 1 << 20, 0) == big; n = 0; os.lseek(o, 0, 0); os.ftruncate(o, 0)
+        while (k := os.sendfile(o, i, n, 1 << 20)): n += k
+        assert os.pread(o, 1 << 20, 0) == big; os.close(i); os.close(o); os.unlink(p + ".o"); return big
+    def link(p): os.link(p, p + "l.o"); out = write(p + "l.o"); assert get(p) == out; os.unlink(p + "l.o"); return out
+    def deleted(p):
+        fd = os.open(p, os.O_RDONLY); os.unlink(p); assert os.pread(fd, 1 << 20, 0) == big
+        w = os.open(f"/proc/self/fd/{fd}", os.O_RDWR); os.pwrite(w, b"zz", 0); assert os.pread(fd, 1 << 20, 0) == b"zz" + big[2:]; os.close(w); os.close(fd); return None
+    def replaced(p): put(p + ".t.o", b"t"); os.rename(p + ".t.o", p); return b"t"
+    def reclaimed(p): open("/proc/sys/vm/drop_caches", "w").write("3"); return big
+    for f in (write, append, cut, longer, again, mapped, private, seen, held, only_open, mode, settled, clone, link, deleted, replaced, reclaimed):
+        for i in (0, 3):
+            every(); others = {p: attrs(p) for p in names if p != names[i]}
+            want = f(names[i])
+            assert (get(names[i]) == want) if want is not None else not os.path.exists(names[i]), f.__name__
+            for p, a in others.items(): assert get(p) == big and attrs(p) == a, (f.__name__, p)
+        print(f.__name__, "ok", flush=True)
+
+    # Somebody opens each file to write to it, or is reading it, just when the
+    # worker gets to it: it takes them in the order they were written, so one
+    # that's shared says that the next is about to be
+    def follow(act, size, count, seed):
+        """@act(path, contents), in a process of its own, on each file as it's shared; what went wrong."""
+        r = random.Random(seed); ds = [r.randbytes(size) for _ in range(count)]
+        ps = [[f"{m}/r{i}.o" for i in range(count)] for m in MS]
+        for m in ps:
+            for p, d in zip(m, ds): put(p, d)
+        def child():
+            for i in range(1, count):
+                end = time.time() + 10
+                while blocks(ps[1][i - 1]) and blocks(ps[0][i - 1]) and os.stat(ps[1][i - 1]).st_size == size and time.time() < end: pass
+                spin = time.perf_counter() + r.random() * 2 * size / 1e9 + r.random() * 3e-4
+                while time.perf_counter() < spin: pass
+                act(ps[1][i], ds[i])
+        pid = os.fork()
+        if pid == 0:
+            try: child(); os._exit(0)
+            except BaseException as e: print(f"{act.__name__}: {e!r}"[:300], flush=True); os._exit(1)
+        assert os.waitpid(pid, 0)[1] == 0, act.__name__
+        for p, d in zip(ps[0], ds): assert get(p) == d, "the other one"
+        for m in ps: [os.unlink(p) for p in m]
+    def strike(p, d):
+        fd = os.open(p, os.O_RDWR); os.pwrite(fd, b"struck", 10); w = d[:10] + b"struck" + d[16:]
+        time.sleep(.0005); assert os.pread(fd, len(d), 0) == w, "what was written"; os.close(fd); assert get(p) == w, "later"
+    def reading(p, d):
+        fd = os.open(p, os.O_RDONLY); end = time.perf_counter() + .004
+        while time.perf_counter() < end: assert os.pread(fd, len(d), 0) == d, "what was read"
+        os.close(fd)
+    for seed in range(4): follow(strike, 5000, 1500, seed)
+    print("written to as they're shared ok", flush=True)
+    for seed in range(2): follow(reading, 2 << 20, 60, seed)
+    print("read as they're shared ok", flush=True)
+
+    # an unmount takes its own, and writes them all
+    every(); want = {n: get(f"{MS[0]}/{n}") for n in list(data) + ["x.o", "y.o", "own.o"]}
+    sh("umount", MS[0])
+    for n, d in want.items(): assert get(f"{LS[0]}/{n}") == d, n
+    for n, d in data.items(): assert get(f"{MS[1]}/{n}") == d, n
+    # all gone: no object is left
+    for n in os.listdir(MS[1]):
+        if n.endswith(".o"): os.unlink(f"{MS[1]}/{n}")
+    until("RAM kept after all was deleted", lambda: shmem() - base <= 2)
+    # one that's left at once, with files still to be looked at
+    mount(0)
+    for i in range(500): put(f"{MS[0]}/z{i}.o", big[:5000])
+    sh("umount", MS[0]); sh("umount", MS[1]); assert get(LS[0] + "/z7.o") == big[:5000]
+    # not if it isn't wanted
+    mount(0, ",noshare"); put(MS[0] + "/n1.o", big); put(MS[0] + "/n2.o", big); time.sleep(4); assert not shared(MS[0] + "/n1.o"); sh("umount", MS[0])
+    log = subprocess.run(["dmesg"], capture_output=True, text=True).stdout.split("kmod-share: start")[-1]
+    assert not any(w in log for w in ("WARNING", "BUG", "Oops", "not written", "Busy inodes", "error")), log
+    print("ok")
+finally:
+    [subprocess.run(["umount", "-l", d], check=False, stderr=subprocess.DEVNULL) for d in MS + [top + "/fs"]]
+    shutil.rmtree(top, ignore_errors=True)

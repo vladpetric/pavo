@@ -293,7 +293,47 @@ is that ignored files need no storage in most cases; so a full RAM layer has to
 overflow to the disk, not fail, before its numbers count as PAVO's. That part of
 step 4 moves to step 2.
 
-## Sharing files by content (to be tried)
+## Sharing files by content
+
+### In RAM: done
+
+`share.rs`. Files in RAM with the same contents have them once, in all mounts:
+their data is in an object, a file of the tmpfs with no name that nobody writes
+to. Only data is shared: attributes, xattrs and size stay with each file.
+
+- A file is looked at 2 s after its last writer closed it, by one worker, which
+  names its contents: the SHA-256 that git gives a blob. Of the first file with
+  some contents only that name is kept; the second makes the object, and both
+  give back their own pages.
+- A file opened for writing, or cut by its path, gets its data back first. So no
+  path that writes knows of objects. What's mapped shared, too, even to be read:
+  it has to see later writes.
+- With no room for its data in RAM, it goes on below, as others do.
+- At an unmount each file is written on its own. `noshare` turns all of it off.
+
+The bench kernel built in two work trees from a warm compiler cache
+(`twotrees.sh`, VM 1, 3 rounds, the same in each):
+
+| | shared | not |
+|---|---|---|
+| MiB in RAM after the first build | 575 | 583 |
+| ... and after the second | 575 | 1167 |
+| second build, s | 16.8 | 16.4 |
+| CPU time of the worker, both trees, s | 2.4 | |
+
+The rounds differ by 0.8 s, so the build times say little. How much is the same
+depends on the build (`same-files.py`): with the build's time in the outputs, as
+is the kernel's default, one copy of each saves 26% of two trees' and not 50. In
+one tree there's 1% to save; of tracked files in two trees, 50%.
+
+Tests: `kmod-share.py`, which changes a file in every way while three more have
+its contents, and writes to and reads files just as they are shared;
+`kmod-overflow.py --same`.
+
+Not done: an object while RAM is full, as making one needs room for a moment;
+tracked files, and what is below. For those:
+
+### Below: to be tried
 
 Many copies of a file, one stored: clones and work trees of one repository, the
 same outputs built in each, a branch checked out again. Two ways, not exclusive:
@@ -310,8 +350,7 @@ same outputs built in each, a branch checked out again. Two ways, not exclusive:
 The RAM layer takes part: an object can be in RAM or below, and several inodes
 of ours can be over one in RAM, which shares its memory. For that to reach
 across work trees, where most of the copies are, the store has to be one for all
-mounts on the machine, not one for each: it is, since 2026-12-23. So step 2 must not tie an inode of ours
-to one inode for life, nor the RAM layer to one mount's names.
+mounts on the machine, not one for each: it is.
 
 An object's name is the SHA-256 that git gives a blob, of `blob SIZE\0` and the
 contents: git 3's default. One hash then finds copies, checks an object, and

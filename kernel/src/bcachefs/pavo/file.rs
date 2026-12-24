@@ -33,7 +33,7 @@ use crate::util::ffi::{c_char, c_long, c_void};
 use super::content::{self, content, content_inode, Reading};
 use super::inode::refresh;
 use super::ram::{self, ram_dir};
-use super::{fs_of, lower_dentry};
+use super::{fs_of, lower_dentry, share};
 
 /// A file opened below: closed when it drops.
 pub(super) struct Real(NonNull<c::file>);
@@ -223,6 +223,18 @@ unsafe fn open_below(file: *mut c::file) -> Result<Real, Errno> {
     }
 }
 
+unsafe fn is_reg(file: *mut c::file) -> bool {
+    unsafe { (*(*file).f_inode).i_mode as u32 & c::S_IFMT == c::S_IFREG }
+}
+
+/// What to read @file's data from: the file below, or the object it's in.
+///
+/// # Safety
+/// As real()'s; the caller is Reading, or has the inode locked.
+unsafe fn source(file: *mut c::file) -> Result<*mut c::file, Errno> {
+    unsafe { share::object((*file).f_inode).map_or_else(|| real(file), |o| Ok(o.file())) }
+}
+
 unsafe fn dentry_of(file: *mut c::file) -> *mut c::dentry {
     unsafe { crate::os::file::File::from_raw(file) }.dentry()
 }
@@ -342,12 +354,20 @@ crate::vfs_ops! {
         unsafe {
             // done with: the VFS has created and truncated
             (*file).f_flags &= !(c::O_CREAT | c::O_EXCL | c::O_NOCTTY | c::O_TRUNC);
+            if (*file).f_mode & c::FMODE_WRITE != 0 && is_reg(file) {
+                share::own((*file).f_inode, dentry_of(file), false)?;
+            }
             if can_wait(file) { Ok(()) } else { give(file, open_below(file)?) }
         }
     };
     fn release(_inode: *mut c::inode, file: *mut c::file) -> Result<(), Errno>
     {
-        unsafe { take(file) };
+        unsafe {
+            if (*file).f_mode & c::FMODE_WRITE != 0 && is_reg(file) {
+                share::written((*file).f_inode);
+            }
+            take(file)
+        };
         Ok(())
     };
     fn fsync(file: *mut c::file, start: i64, end: i64, datasync: i32) -> Result<(), Errno>
@@ -528,7 +548,7 @@ impl StackFileOps for DataFile {
             }
             // where the one below is doesn't matter, but as what this moves
             let _writing = Writing::lock(file);
-            let real = real(file)?;
+            let real = source(file)?;
             let _mounter = as_mounter(file);
             let pos = loff_to_result(c::vfs_llseek(real, offset, whence))?;
             loff_to_result(c::vfs_setpos(file, pos as i64, (*(*(*file).f_inode).i_sb).s_maxbytes))
@@ -540,15 +560,21 @@ impl StackFileOps for DataFile {
             let file = (*iocb).ki_filp;
             let _reading = Reading::start();
             let mut done = 0;
-            if opened_below(file).is_none() {
+            let shared = share::object((*file).f_inode);
+            if shared.is_some() || opened_below(file).is_none() {
                 let (asked, mut rest) = (c::rust_iov_iter_count(iter) != 0, false);
-                done = c::rust_pavo_read_cached(content_inode((*file).f_inode), iocb, iter, &mut rest);
+                done = c::rust_pavo_read_cached(shared.map_or_else(|| content_inode((*file).f_inode), |o| o.inode()), iocb, iter, &mut rest);
                 if !rest {
                     if asked {
                         accessed(file);
                     }
                     return done;
                 }
+            }
+            if let Some(o) = shared {
+                let ret = c::rust_pavo_read_object(o.file(), iocb, iter);
+                accessed(file);
+                return if ret < 0 && done > 0 { done } else { done + ret };
             }
             let ret = ret_len(real(file).map(|real| {
                 c::backing_file_read_iter(real, iter, iocb, (*iocb).ki_flags, &mut ctx(file))
@@ -589,6 +615,11 @@ impl StackFileOps for DataFile {
     {
         unsafe {
             let _reading = Reading::start();
+            if let Some(o) = share::object((*file).f_inode) {
+                let ret = c::rust_pavo_splice_object(o.file(), pos, pipe, len, flags);
+                accessed(file);
+                return ret;
+            }
             ret_len(real(file).map(|real| {
                 let mut iocb = sync_kiocb(file, *pos);
                 let ret = c::backing_file_splice_read(real, &mut iocb, pipe, len, flags, &mut ctx(file));
@@ -637,7 +668,28 @@ impl StackFileOps for DataFile {
                     c::inode_unlock(inode);
                 }
             }
+            // One that would see what's written later mustn't be of an object.
+            // Nobody has the lock for long who isn't writing, and then there is
+            // none; if it can't be had, it's as when contents move below
+            if !share::object_now(inode).is_null() && c::rust_vma_shared(vma) {
+                for _ in 0..100 {
+                    if c::rust_inode_trylock(inode) {
+                        let ret = share::own(inode, dentry_of(file), true);
+                        c::inode_unlock(inode);
+                        ret?;
+                        break;
+                    }
+                    c::rust_pavo_nap();
+                }
+            }
             let _reading = Reading::start();
+            if let Some(o) = share::object(inode) {
+                let fs = fs_of(inode);
+                let mnt = fs.mnt_of(o.dentry());
+                // the mapping holds it
+                let real = opened(c::backing_file_open(file, flags_below(file), &mnt.path(o.dentry()), fs.lower.cred()))?;
+                return ret_to_result_void(c::backing_file_mmap(real.0.as_ptr(), vma, &mut ctx(file)));
+            }
             let real = real(file)?;
             ret_to_result_void(c::backing_file_mmap(real, vma, &mut ctx(file)))
         }
@@ -735,7 +787,7 @@ unsafe fn write_range<R>(file_in: *mut c::file, file_out: *mut c::file, modifies
         loop {
             let ret = {
                 let _reading = Reading::start();
-                let (real_in, real_out) = (real(file_in)?, real(file_out)?);
+                let (real_in, real_out) = (source(file_in)?, real(file_out)?);
                 let _mounter = as_mounter(file_out);
                 f(real_in, real_out)
             };

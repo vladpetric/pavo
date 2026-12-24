@@ -43,6 +43,7 @@ pub(super) struct Params {
     size:     Option<CString>,
     /// What's in RAM isn't written below at unmount
     nospill:  bool,
+    noshare:  bool,
 }
 
 /// A directory mounted twice is one filesystem, as a disk is: two would each
@@ -88,12 +89,16 @@ impl FsType for Pavo {
     }
 
     fn new_context() -> impl Init<Params, Errno> {
-        init!(Params { lowerdir: None, rules: None, size: None, nospill: false }? Errno)
+        init!(Params { lowerdir: None, rules: None, size: None, nospill: false, noshare: false }? Errno)
     }
 
     /// What isn't ours is the VFS's: it takes "source", and refuses the rest.
     fn parse_param(fc: &mut FsContext<Self>, param: &mut FsParam) -> Result<i32, Errno> {
         let (key, val) = param.key_value();
+        if key == c"noshare" {
+            fc.ctx().noshare = true;
+            return Ok(0);
+        }
         if key == c"nospill" {
             fc.ctx().nospill = true;
             return Ok(0);
@@ -124,8 +129,8 @@ impl FsType for Pavo {
         let rules = fc.ctx().rules.take();
         let table = rules.as_deref().map(Table::read).transpose()?;
         let size = fc.ctx().size.take();
-        let spill = !fc.ctx().nospill;
-        let ram = table.map(|t| Ram::new(size.as_deref(), t, spill)).transpose().inspect_err(|e| {
+        let (spill, share) = (!fc.ctx().nospill, !fc.ctx().noshare);
+        let ram = table.map(|t| Ram::new(size.as_deref(), t, spill, share)).transpose().inspect_err(|e| {
             if *e == Errno::EBUSY {
                 fc.errorfc(format_args!("size: PAVO's mounts share one limit, and it's another"));
             }
@@ -176,6 +181,7 @@ impl FsType for Pavo {
     fn unmounting(sb: &SuperBlock<PavoFs>) {
         if let Some(ram) = &sb.data().ram {
             crate::os::lower::on_worker(|| {
+                super::share::unmounting(sb.as_ptr());
                 if ram.spill {
                     super::spill::spill(sb, ram);
                 }

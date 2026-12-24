@@ -101,6 +101,22 @@ void rust_call_on_worker(void (*fn)(void *), void *arg);
 ssize_t rust_pavo_read_cached(struct inode *inode, struct kiocb *iocb,
 			      struct iov_iter *to, bool *rest);
 
+void rust_pavo_sharing_lock(void);
+void rust_pavo_sharing_unlock(void);
+unsigned int rust_pavo_objects_lock(void);
+void rust_pavo_objects_unlock(unsigned int flags);
+void rust_pavo_share_later(void (*fn)(void), unsigned int ms);
+void rust_pavo_share_stop(void);
+void rust_pavo_nap(void);
+u64 rust_ms(void);
+bool rust_open_for_write(struct inode *inode);
+bool rust_vma_shared(struct vm_area_struct *vma);
+int rust_pavo_blob_id(struct file *file, u8 *id);
+ssize_t rust_pavo_read_object(struct file *file, struct kiocb *iocb,
+			      struct iov_iter *to);
+ssize_t rust_pavo_splice_object(struct file *file, loff_t *pos,
+				struct pipe_inode_info *pipe, size_t len,
+				unsigned int flags);
 void rust_make_linkable(struct inode *inode);
 void rust_d_add_negative(struct dentry *dir, const struct qstr *name);
 

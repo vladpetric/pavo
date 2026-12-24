@@ -16,7 +16,8 @@ import argparse, array, collections, ctypes, errno, mmap, multiprocessing, os, r
 ap = argparse.ArgumentParser()
 ap.add_argument("--size", default="512M"); ap.add_argument("--seconds", type=float, default=60)
 ap.add_argument("--threads", type=int, default=8); ap.add_argument("--files", type=int, default=400)
-ap.add_argument("--fs", default="ext4"); ap.add_argument("--full", action="store_true")
+ap.add_argument("--fill", type=float, default=4, help="how much there is, of what fits"); ap.add_argument("--fs", default="ext4"); ap.add_argument("--full", action="store_true")
+ap.add_argument("--same", action="store_true", help="few different contents, in files left alone at times: they're shared")
 ap.add_argument("--plain", action="store_true", help="on the filesystem below alone: whether the test itself is right")
 ap.add_argument("--seed", type=int, default=random.randrange(1 << 30))
 a = ap.parse_args()
@@ -25,13 +26,13 @@ top = tempfile.mkdtemp(prefix="kmod-overflow.", dir="/var/tmp")
 L, M, S = top + "/l", top + "/m", top + "/store"
 [os.mkdir(d) for d in (L, M)]
 def sh(*c): subprocess.run(c, check=True)
-sh("truncate", "-s", str(limit * 2 if a.full else limit * 12), top + "/img")
+sh("truncate", "-s", str(int(limit * (2 if a.full else max(3 * a.fill, 2)))), top + "/img")
 sh("mkfs." + a.fs, "-q", top + "/img"); sh("mount", "-o", "loop,discard", top + "/img", L)
 open(top + "/rules", "w").write("*.o\nout/\n")
 def mount(): sh("mount", "--bind", L, M) if a.plain else sh("mount", "-t", "pavofs", "-o", f"rules={top}/rules,size={a.size}", L, M)
 def shmem(): return int(next(l for l in open("/proc/meminfo") if l.startswith("Shmem:")).split()[1]) << 10
 def used(p): s = os.statvfs(p); return (s.f_blocks - s.f_bfree) * s.f_frsize
-mean = max(limit * 4 // (a.threads * a.files), 4096)
+mean = max(int(limit * a.fill) // (a.threads * a.files), 4096)
 multiprocessing.set_start_method("fork"); done = multiprocessing.Event()
 stop = threading.Event(); bad = []; ops = collections.Counter(); refused = collections.Counter()
 names = [{} for _ in range(a.threads)]              # of each thread, a path and its contents, a bytearray
@@ -50,7 +51,9 @@ def check(path, fd, want, why):
 def worker(k):
     r = random.Random(a.seed * 1000 + k); mine = names[k]; seq = 0; held = []; op = os.mkdir
     pool = r.randbytes(4 << 20)
+    kinds = [random.Random(i).randbytes(mean + i * 1000 + 1) for i in range(20)]
     def some(n):
+        if a.same and n > 100 and r.random() < .7: return r.choice(kinds)
         at = r.randrange(len(pool) - 1); out = pool[at:at + n]
         while len(out) < n: out += pool[:n - len(out)]
         return out
@@ -93,7 +96,7 @@ def worker(k):
             with mmap.mmap(fd, 0) as m:
                 assert m[:] == mine[p], f"mapping of {p}"
                 for _ in range(r.randrange(20)):
-                    d = some(min(r.randrange(1, 20000), len(m))); at = r.randrange(len(m) - len(d) + 1)
+                    d = some(min(r.randrange(1, 20000), len(m)))[:len(m)]; at = r.randrange(len(m) - len(d) + 1)
                     m[at:at + len(d)] = d; mine[p][at:at + len(d)] = d
                 if r.random() < .3: m.flush()
         finally: os.close(fd)
@@ -165,6 +168,7 @@ def worker(k):
     try:
         while not stop.is_set():
             few = len(mine) < a.files
+            if a.same: time.sleep(r.choice((0, 0, .001, .01)))
             op = create if few and r.random() < .5 or not mine else unlink if not few and r.random() < .3 else r.choice(change)
             try:
                 op() if op is create else op(pick())
@@ -260,7 +264,7 @@ try:
     print(" ".join(f"{k}:{v}" for k, v in sorted(ops.items())))
     if a.plain: everything(M, "plain"); print("ok, plain"); sys.exit()
     assert most <= limit + (32 << 20), "over the limit"
-    assert below > limit // 4, "nothing much went below"
+    assert a.fill < 1 or below > limit // 4, "nothing much went below"
     if not a.full:
         t = time.time(); sh("umount", M); print(f"unmounted in {time.time() - t:.1f} s")
         everything(L, "below after the unmount"); mount(); everything(M, "in the next mount")

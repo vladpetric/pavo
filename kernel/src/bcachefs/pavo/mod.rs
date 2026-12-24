@@ -29,6 +29,7 @@ mod fs_type;
 mod inode;
 mod ram;
 mod rules;
+mod share;
 mod spill;
 mod super_block;
 mod xattr;
@@ -84,5 +85,6 @@ pub(crate) fn unregister() {
 }
 
 pub(crate) fn exit(q: &Quiesced<'_>) {
+    share::stop();
     inode::exit(q)
 }

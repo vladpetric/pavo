@@ -29,7 +29,7 @@ use crate::util::os_str::{OsStr, OsStrExt};
 use super::content::{self, copy_meta};
 use super::inode::{content_slot, PavoInode};
 use super::ram::{names, warn, Name, Ram};
-use super::PavoFs;
+use super::{share, PavoFs};
 
 struct Spill<'a> {
     sb:    &'a SuperBlock<PavoFs>,
@@ -79,6 +79,7 @@ pub(super) fn spill(sb: &SuperBlock<PavoFs>, ram: &Ram) {
 /// spill() comes to it. An unmount can't fail; this can, before it.
 pub(super) fn save(sb: &SuperBlock<PavoFs>, ram: &Ram) -> Result<(), Errno> {
     let _mounter = sb.data().lower.as_mounter();
+    let _paused = share::pause();
     let mut s = Spill::new(sb, ram);
     let staged = s.copy(ram).and_then(|staged| s.why.map_or(Ok(staged), Err));
     // the first copies of linked files, held
@@ -262,7 +263,9 @@ impl<'a> Spill<'a> {
                         // it's below already, but for its name
                         Some(moved) => start()?.link(moved.dentry())?,
                         None => {
-                            let (_, file) = content::copy(self.ram, from.as_ptr(), self.lower)?;
+                            let shared = ours.as_ref().and_then(|i| share::object(core::ptr::from_ref(&**i).cast_mut().cast()));
+                            let data = shared.map_or(from.as_ptr(), |o| o.dentry());
+                            let (_, file) = content::copy(self.ram, from.as_ptr(), data, self.lower)?;
                             let file = crate::os::file::File::from_raw(file.as_ptr());
                             start()?.link(file.dentry())?
                         }

@@ -30,6 +30,7 @@ use crate::util::refcount::RefGuard;
 
 use super::content::{self, content, content_inode};
 use super::ram::{self, ram_dir};
+use super::share::{self, Share};
 use super::{dir, file, fs_of, lower_dentry, PavoFs};
 
 #[repr(C)]
@@ -50,6 +51,8 @@ pub(crate) struct PavoInode<St = Live> {
     /// Of a directory, what the table of ignored names says of its path, and
     /// that table's number: ram.rs's
     class:   AtomicU64,
+    /// Its data, if other files have the same: share.rs's
+    share:   Share,
 }
 
 unsafe impl<St> Send for PavoInode<St> {}
@@ -81,6 +84,14 @@ pub(super) unsafe fn lower_inode(inode: *mut c::inode) -> *mut c::inode {
 /// @inode is one of ours, live for 'a.
 pub(super) unsafe fn class_of<'a>(inode: *mut c::inode) -> &'a AtomicU64 {
     unsafe { &(*inode.cast::<PavoInode>()).class }
+}
+
+/// PavoInode's share.
+///
+/// # Safety
+/// @inode is one of ours, live for 'a.
+pub(super) unsafe fn share_of<'a>(inode: *mut c::inode) -> &'a Share {
+    unsafe { &(*inode.cast::<PavoInode>()).share }
 }
 
 /// PavoInode's pin.
@@ -134,7 +145,7 @@ pub(super) unsafe fn content_slot<'a>(inode: *mut c::inode) -> &'a content::Slot
 pub(super) unsafe fn refresh(inode: *mut c::inode) {
     unsafe {
         let with = ram_dir(inode).map_or(null_mut(), |d| (*d.dentry()).d_inode);
-        lower::copy_attrs(inode, content_inode(inode), lower_inode(inode), with)
+        share_of(inode).steady(|| lower::copy_attrs(inode, content_inode(inode), lower_inode(inode), with))
     }
 }
 
@@ -176,6 +187,7 @@ impl PavoInode {
             content: content::Slot::new(null_mut()),
             pin: AtomicUsize::new(ram::NOWHERE),
             class: AtomicU64::new(0),
+            share: Share::new(),
         }? Errno)) else {
             unsafe { c::iput(lower) };
             return Err(Errno::ENOMEM);
@@ -207,6 +219,7 @@ impl PavoInode {
         self.vfs().truncate_pages_final();
         self.vfs().clear();
         unsafe {
+            share::evicted(self.vfs().as_ptr(), &self.share);
             ram::free_slot(&self.ram_dir);
             content::free_slot(&self.content);
             c::iput(self.lower.load(Relaxed))
@@ -338,7 +351,9 @@ unsafe fn getattr(dentry: *mut c::dentry, stat: &mut c::kstat, request_mask: u32
     unsafe {
         let inode = (*dentry).d_inode;
         let (fs, below) = (fs_of(inode), content(dentry));
-        ret_to_result_void(c::vfs_getattr_nosec(&fs.mnt_of(below).path(below), stat, request_mask, flags))?;
+        share_of(inode).steady(|| {
+            ret_to_result_void(c::vfs_getattr_nosec(&fs.mnt_of(below).path(below), stat, request_mask, flags))
+        })?;
         stat.dev = (*(*inode).i_sb).s_dev;
         if fs.in_ram(lower_dentry(dentry)) {
             // the name's, which stay when the contents move
@@ -363,6 +378,9 @@ unsafe fn setattr(idmap: RawIdmap, dentry: *mut c::dentry, attr: &mut c::iattr) 
         ret_to_result_void(c::setattr_prepare(idmap, dentry, core::ptr::from_mut(attr).cast()))?;
 
         let inode = (*dentry).d_inode;
+        if attr.ia_valid & c::ATTR_SIZE != 0 {
+            share::own(inode, dentry, true)?;
+        }
         let lower = content_inode(inode);
         let mut attr = core::ptr::read(attr);
         // the VFS has made a mode of these; below, it does again, and takes

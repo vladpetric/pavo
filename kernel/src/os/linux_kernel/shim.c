@@ -14,6 +14,8 @@
 #include <linux/jump_label.h>
 #include <linux/local_lock.h>
 #include <linux/mutex.h>
+#include <linux/delay.h>
+#include <linux/ktime.h>
 #include <linux/pagemap.h>
 #include <linux/percpu.h>
 #include <linux/percpu-rwsem.h>
@@ -27,7 +29,9 @@
 #include <linux/srcu.h>
 #include <linux/swap.h>
 #include <linux/uio.h>
+#include <linux/splice.h>
 #include <linux/version.h>
+#include <crypto/sha2.h>
 #include <linux/workqueue.h>
 #include <trace/events/lock.h>
 
@@ -559,6 +563,115 @@ void rust_pavo_read_unlock(int idx)
 void rust_pavo_synchronize(void)
 {
 	synchronize_srcu_expedited(&pavo_reading);
+}
+
+/*
+ * pavo/share.rs's: the worker's lock, and that of the table of contents, in
+ * which nothing may be evicted
+ */
+static DEFINE_MUTEX(pavo_sharing);
+static DEFINE_MUTEX(pavo_objects);
+static void (*pavo_share_fn)(void);
+
+static void pavo_share_work(struct work_struct *work)
+{
+	pavo_share_fn();
+}
+static DECLARE_DELAYED_WORK(pavo_share, pavo_share_work);
+
+void rust_pavo_sharing_lock(void)
+{
+	mutex_lock(&pavo_sharing);
+}
+
+void rust_pavo_sharing_unlock(void)
+{
+	mutex_unlock(&pavo_sharing);
+}
+
+unsigned int rust_pavo_objects_lock(void)
+{
+	mutex_lock(&pavo_objects);
+	return memalloc_nofs_save();
+}
+
+void rust_pavo_objects_unlock(unsigned int flags)
+{
+	memalloc_nofs_restore(flags);
+	mutex_unlock(&pavo_objects);
+}
+
+void rust_pavo_share_later(void (*fn)(void), unsigned int ms)
+{
+	WRITE_ONCE(pavo_share_fn, fn);
+	queue_delayed_work(system_dfl_wq, &pavo_share, msecs_to_jiffies(ms));
+}
+
+void rust_pavo_share_stop(void)
+{
+	cancel_delayed_work_sync(&pavo_share);
+}
+
+void rust_pavo_nap(void)
+{
+	usleep_range(50, 200);
+}
+
+u64 rust_ms(void)
+{
+	return ktime_to_ms(ktime_get());
+}
+
+bool rust_open_for_write(struct inode *inode)
+{
+	return inode_is_open_for_write(inode);
+}
+
+bool rust_vma_shared(struct vm_area_struct *vma)
+{
+	return vma->vm_flags & VM_MAYSHARE;
+}
+
+/* The SHA-256 git gives a blob with what's in @file */
+int rust_pavo_blob_id(struct file *file, u8 *id)
+{
+	const size_t max = 128 << 10;
+	loff_t pos = 0, size = i_size_read(file_inode(file));
+	struct sha256_ctx sha;
+	char head[32];
+	void *buf = kvmalloc(max, GFP_KERNEL);
+	ssize_t n = 0;
+
+	if (!buf)
+		return -ENOMEM;
+	sha256_init(&sha);
+	sha256_update(&sha, head, 1 + scnprintf(head, sizeof(head), "blob %lld", size));
+	while (pos < size) {
+		n = kernel_read(file, buf, min_t(loff_t, max, size - pos), &pos);
+		if (n <= 0)
+			break;
+		sha256_update(&sha, buf, n);
+		cond_resched();
+	}
+	sha256_final(&sha, id);
+	kvfree(buf);
+	return n < 0 ? n : pos < size ? -EBUSY : 0;
+}
+
+/* pavo/file.rs's: rust_pavo_read_cached()'s rest, from an object's own file */
+ssize_t rust_pavo_read_object(struct file *file, struct kiocb *iocb,
+			      struct iov_iter *to)
+{
+	if (iocb->ki_flags & IOCB_NOWAIT)
+		return -EAGAIN;
+	return vfs_iter_read(file, to, &iocb->ki_pos, 0);
+}
+
+ssize_t rust_pavo_splice_object(struct file *file, loff_t *pos,
+				struct pipe_inode_info *pipe, size_t len,
+				unsigned int flags)
+{
+	return vfs_splice_read(file, pos, pipe, len, flags);
 }
 
 /*

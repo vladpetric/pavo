@@ -1,3 +1,4 @@
 /target
 scripts/testvm/vm.local
 __pycache__/
+*.o
