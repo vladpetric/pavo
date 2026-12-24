@@ -32,9 +32,10 @@ for rep in $(seq "$reps"); do
             *) mkfs.ext4 -q -F -E lazy_itable_init=0,lazy_journal_init=0 "$DEV"; mount "$DEV" "$W" ;;
         esac
         mkdir "$W/tree"
-        tar -C "$TREE" --exclude=./build --exclude=./prefix --exclude=./log -c . | tar -C "$W/tree" -x
+        # ours: cargo reads no index of another's tree
+        tar -C "$TREE" --exclude=./build --exclude=./prefix --exclude=./log -c . | tar -C "$W/tree" --no-same-owner -x
         [[ -z ${CACHE:-} ]] || cp -a "$CACHE" "$W/vcache"
-        git config --global --replace-all safe.directory '*'
+        export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="*" # others own the tree
         (cd "$W/tree" && git status --short > /dev/null)
         dir=$W/tree
         if [[ $arm == pavo* ]]; then
