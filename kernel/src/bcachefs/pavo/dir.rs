@@ -210,7 +210,8 @@ unsafe fn move_name(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentry, flags
         let in_ram = fs.in_ram(from);
         let to = if in_ram { fs.place(Some(table), new, is_dir)? } else { fs.below((*new).d_parent) };
         if in_ram != fs.in_ram(to.dir) {
-            if !in_ram {
+            // nor is there a way to leave a whiteout
+            if !in_ram || flags & c::RENAME_WHITEOUT != 0 {
                 return Err(Errno::EXDEV);
             }
             // out of RAM: it replaces one below, and then one in RAM is left

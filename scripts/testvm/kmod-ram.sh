@@ -36,6 +36,12 @@ echo t > out/kept/other; ram out/kept/other
 ln -s a.c src/l.o; ram_link() { [[ -L $M/src/l.o && ! -L $L/src/l.o ]]; }; ram_link
 mkdir src/dir.o; ram src/dir.o; mkfifo src/p.o; ram src/p.o
 
+# a whiteout can't be left by a file that leaves RAM: it has to say so
+echo w > src/w.o; python3 -c 'import ctypes, errno, sys
+c = ctypes.CDLL(None, use_errno=True); r = c.renameat2(-100, b"src/w.o", -100, b"src/w.c", 4)
+sys.exit(r == 0 or ctypes.get_errno() != errno.EXDEV)'
+[[ $(< src/w.o) == w && ! -e src/w.c ]]; rm src/w.o
+
 # one directory
 [[ $(ls src | tr '\n' ' ') == "a.c a.o below.o dir.o keep.o l.o p.o sub " ]]
 [[ $(ls -f src | sort | uniq -d) == "" ]]
