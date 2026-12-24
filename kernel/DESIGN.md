@@ -237,14 +237,30 @@ open (0.89 s against 0.46), unlink and stat, each done in two layers. XFS's
 checkout takes twice ext4's CPU time in user space too, in all rounds: not
 explained.
 
-### Not safe yet: rules that change
+### Rules that change
 
-The table is made at the mount, by `ignore-rules.py`: nothing makes a new one when a
-.gitignore or the index changes. Till then a new file goes where the old rules say. And
-a remount with a new table leaves what's in RAM there, a file that isn't ignored any
-more, or that `git add -f` has made a tracked one, till the unmount: a crash loses it,
-though git cares about it. Before PAVO is used for work, a new table has to come by
-itself, and what it says is persistent has to go below, durably.
+A file in RAM that isn't ignored any more, or that `git add -f` has made a tracked
+one, is one that git cares about, and a crash would lose it. So a remount with a new
+table (`-o remount,rules=`) moves all such files below, and has them on disk when it
+returns (`reclass.rs`). A file moves as a rename to such a name moves it, and who has
+it open notices nothing; a directory in RAM gets one below in its place, and becomes
+the part of that one that's in RAM. What's ignored only now stays below.
+
+Not moved are a file that's mapped to be written to, one with several names, and what
+the disk has no room for: the remount fails then, with EBUSY, though the new table is
+in force; another tries again.
+
+`/proc/fs/pavofs` counts, for each mount, the changes to a .gitignore, or to .git's
+index, config or info/exclude, and polls as /proc/mounts does. `kernel/tools/pavo-rules`
+waits for them, one for all mounts, makes the table as the work tree's owner, and
+remounts: a file is below 0.1 s after the change, for a small tree. `mount.pavofs`
+(for `/sbin`, with it and `ignore-rules.py` beside) makes the first table, and doesn't
+mount without a `pavo-rules` running; `umount.pavofs` waits for one that's at work,
+as the mount is busy then. A crash within that 0.1 s, or an fsync(2) of the file in
+it, is not covered.
+
+Tests: `kmod-reclass.py`: each kind of file, open and mapped, files and directories
+changed at random while tables come, and crashes after.
 
 ### Big builds
 

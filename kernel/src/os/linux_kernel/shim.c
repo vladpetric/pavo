@@ -35,6 +35,9 @@
 #include <linux/bvec.h>
 #include <linux/magic.h>
 #include <linux/oom.h>
+#include <linux/poll.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
 #include <linux/shmem_fs.h>
 #include <linux/shrinker.h>
 #include <linux/swap.h>
@@ -1023,4 +1026,143 @@ void rust_pavo_store_lock(void)
 void rust_pavo_store_unlock(void)
 {
 	mutex_unlock(&pavo_store_lock);
+}
+
+/*
+ * /proc/fs/pavofs: a line for each mount with a RAM layer, MAJOR:MINOR and how
+ * often there's been a change to what its table of ignored names is made from. It
+ * polls as /proc/mounts does: EPOLLPRI, once for what's changed since a read.
+ */
+struct pavo_touched {
+	struct list_head list;
+	dev_t dev;
+	atomic64_t count;
+};
+static LIST_HEAD(pavo_mounts);
+static DEFINE_MUTEX(pavo_mounts_lock);
+static DECLARE_WAIT_QUEUE_HEAD(pavo_touches);
+static atomic_t pavo_touch_count;
+
+static void pavo_told(void)
+{
+	atomic_inc(&pavo_touch_count);
+	wake_up_interruptible(&pavo_touches);
+}
+
+struct pavo_touched *rust_pavo_touched_new(dev_t dev)
+{
+	struct pavo_touched *t = kzalloc(sizeof(*t), GFP_KERNEL);
+
+	if (!t)
+		return NULL;
+	t->dev = dev;
+	mutex_lock(&pavo_mounts_lock);
+	list_add_tail(&t->list, &pavo_mounts);
+	mutex_unlock(&pavo_mounts_lock);
+	pavo_told();
+	return t;
+}
+
+/* Nobody touches it any more */
+void rust_pavo_touched_free(struct pavo_touched *t)
+{
+	if (!t)
+		return;
+	mutex_lock(&pavo_mounts_lock);
+	list_del(&t->list);
+	mutex_unlock(&pavo_mounts_lock);
+	kfree(t);
+	pavo_told();
+}
+
+void rust_pavo_touch(struct pavo_touched *t)
+{
+	if (!t)
+		return;
+	atomic64_inc(&t->count);
+	pavo_told();
+}
+
+static bool pavo_named(struct dentry *d, const char *name, unsigned int len)
+{
+	bool is;
+
+	spin_lock(&d->d_lock);
+	is = d->d_name.len == len && !memcmp(d->d_name.name, name, len);
+	spin_unlock(&d->d_lock);
+	return is;
+}
+#define PAVO_NAMED(d, name) pavo_named(d, name, sizeof(name) - 1)
+
+/* Whether @dentry is a .gitignore, or one of the files in .git that say too */
+bool rust_pavo_makes_rules(struct dentry *dentry)
+{
+	unsigned int len = READ_ONCE(dentry->d_name.len);
+	struct dentry *dir, *up;
+	bool is;
+
+	/* nearly nothing is */
+	if (len != 10 && len != 5 && len != 6 && len != 7)
+		return false;
+	if (PAVO_NAMED(dentry, ".gitignore"))
+		return true;
+	if (!PAVO_NAMED(dentry, "index") && !PAVO_NAMED(dentry, "config") && !PAVO_NAMED(dentry, "exclude"))
+		return false;
+	dir = dget_parent(dentry);
+	up = dget_parent(dir);
+	is = PAVO_NAMED(dir, ".git") || (PAVO_NAMED(dir, "info") && PAVO_NAMED(up, ".git"));
+	dput(up);
+	dput(dir);
+	return is;
+}
+
+static int pavo_proc_show(struct seq_file *m, void *v)
+{
+	struct pavo_touched *t;
+
+	mutex_lock(&pavo_mounts_lock);
+	list_for_each_entry(t, &pavo_mounts, list)
+		seq_printf(m, "%u:%u %lld\n", MAJOR(t->dev), MINOR(t->dev), atomic64_read(&t->count));
+	mutex_unlock(&pavo_mounts_lock);
+	return 0;
+}
+
+static int pavo_proc_open(struct inode *inode, struct file *file)
+{
+	int ret = single_open(file, pavo_proc_show, NULL);
+
+	if (!ret)
+		((struct seq_file *)file->private_data)->poll_event = atomic_read(&pavo_touch_count);
+	return ret;
+}
+
+static __poll_t pavo_proc_poll(struct file *file, poll_table *wait)
+{
+	struct seq_file *m = file->private_data;
+	int now;
+
+	poll_wait(file, &pavo_touches, wait);
+	now = atomic_read(&pavo_touch_count);
+	if (m->poll_event == now)
+		return EPOLLIN | EPOLLRDNORM;
+	m->poll_event = now;
+	return EPOLLIN | EPOLLRDNORM | EPOLLERR | EPOLLPRI;
+}
+
+static const struct proc_ops pavo_proc_ops = {
+	.proc_open	= pavo_proc_open,
+	.proc_read	= seq_read,
+	.proc_lseek	= seq_lseek,
+	.proc_poll	= pavo_proc_poll,
+	.proc_release	= single_release,
+};
+
+int rust_pavo_proc_make(void)
+{
+	return proc_create("fs/pavofs", 0444, NULL, &pavo_proc_ops) ? 0 : -ENOMEM;
+}
+
+void rust_pavo_proc_remove(void)
+{
+	remove_proc_entry("fs/pavofs", NULL);
 }

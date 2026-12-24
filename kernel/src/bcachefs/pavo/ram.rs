@@ -157,6 +157,10 @@ impl RamDir {
     pub(super) fn dentry(&self) -> *mut c::dentry {
         self.ram.as_ptr()
     }
+
+    pub(super) fn below(&self) -> *mut c::dentry {
+        self.below.as_ptr()
+    }
 }
 
 /// The next RamDir's name: all mounts' are in one tmpfs.
@@ -179,6 +183,8 @@ pub(super) struct Ram {
     /// All that's in RAM as it's below already, of a mount made read-only
     #[pin]
     pub(super) staged: Locked<Mutex, Option<super::spill::Staged>>,
+    /// What tells of a change to what the table is made from
+    touched: AtomicPtr<c::pavo_touched>,
 }
 
 struct Pinned(NonNull<c::inode>);
@@ -204,7 +210,36 @@ impl Ram {
             spill,
             share,
             staged <- new_lock!(None, "pavofs staged"),
+            touched: AtomicPtr::new(null_mut()),
         }? Errno))
+    }
+
+    /// Told of, from here on, as the mount @dev's: until quiet().
+    pub(super) fn tell(&self, dev: c::dev_t) -> Result<(), Errno> {
+        let t = NonNull::new(unsafe { c::rust_pavo_touched_new(dev) }).ok_or(Errno::ENOMEM)?;
+        self.touched.store(t.as_ptr(), Release);
+        Ok(())
+    }
+
+    pub(super) fn quiet(&self) {
+        unsafe { c::rust_pavo_touched_free(self.touched.swap(null_mut(), AcqRel)) }
+    }
+
+    /// @dentry's file, or name, has changed: that may mean another table.
+    ///
+    /// # Safety
+    /// @dentry is ours, held.
+    pub(super) unsafe fn touch(&self, dentry: *mut c::dentry) {
+        unsafe {
+            if c::rust_pavo_makes_rules(dentry) {
+                self.touch_all()
+            }
+        }
+    }
+
+    /// Names moved with their directory, any of which may be one of those.
+    pub(super) fn touch_all(&self) {
+        unsafe { c::rust_pavo_touch(self.touched.load(Acquire)) }
     }
 
     /// @dir's RamDir, made if it has none.
@@ -237,6 +272,49 @@ impl Ram {
             slot.store(KBox::into_raw(new), Release);
             Ok(d)
         }
+    }
+
+    /// The directory @was, in RAM, in @from there, made the RamDir of @dir,
+    /// which it was below: @new is about to be.
+    ///
+    /// # Safety
+    /// @dir is a directory of ours, locked, and so is the one it's in.
+    pub(super) unsafe fn adopt(&self, dir: *mut c::inode, from: *mut c::dentry, was: &LowerRef, new: &LowerRef)
+        -> Result<(), Errno>
+    {
+        let mut name = Name::new();
+        name.number("", NEXT.fetch_add(1, Relaxed))?;
+        unsafe {
+            let part = kbox_new(RamDir {
+                ram: LowerRef::get(was.as_ptr()), below: LowerRef::get(new.as_ptr()), gone: AtomicBool::new(false), _last: None,
+            })?;
+            self.pin(dir)?;
+            let _mounter = self.mnt.as_mounter();
+            let q = crate::os::dentry::qstr(name.as_os_str());
+            if let Err(e) = lower::rename(&self.mnt, from, was.as_ptr(), self.mnt.root(), &q, 0) {
+                self.unpin(dir);
+                return Err(e);
+            }
+            // it was in RAM till now, so it never had one
+            ram_dir_slot(dir).store(KBox::into_raw(part), Release);
+        }
+        Ok(())
+    }
+
+    /// inherit(), for a RamDir that's there already: a file made in it has the
+    /// wrong group at worst.
+    ///
+    /// # Safety
+    /// @dir is a directory of ours, locked.
+    pub(super) unsafe fn inherited(&self, dir: *mut c::inode) {
+        if let Some(Err(e)) = unsafe { ram_dir(dir).map(|d| inherit(&self.mnt, d, dir)) } {
+            warn(format_args!("a directory's group or default ACL isn't its ignored files': {}", e.to_errno()));
+        }
+    }
+
+    /// @f called with every inode that has a RamDir.
+    pub(super) fn each_dir<E>(&self, mut f: impl FnMut(*mut c::inode) -> Result<(), E>) -> Result<(), E> {
+        self.pinned.lock().iter().map(|p| p.0.as_ptr()).filter(|i| unsafe { ram_dir(*i) }.is_some()).try_for_each(|i| f(i))
     }
 
     /// @inode kept in memory till unpin().

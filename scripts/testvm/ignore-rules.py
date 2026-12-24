@@ -3,14 +3,15 @@
 tree: every .gitignore in it, written as if at the root, .git/info/exclude and
 core.excludesFile before them, and the tracked files that these would ignore.
     ignore-rules.py WORKTREE > TABLE
-pavod will do this. The table's format: kernel/src/bcachefs/pavo/rules.rs."""
+kernel/tools/pavo-rules keeps it up to date. The table's format: kernel/src/bcachefs/pavo/rules.rs."""
 import os
 import subprocess
 import sys
 
 
-def git(top, *args):
-    return subprocess.run(["git", "-C", top, *args], stdout=subprocess.PIPE, check=False).stdout
+def git(top, *args, check=True):
+    """Its output: a table made without it would have tracked files in RAM."""
+    return subprocess.run(["git", "-C", top, *args], stdout=subprocess.PIPE, check=check).stdout
 
 
 def at_root(line, where):
@@ -30,7 +31,7 @@ def main():
     top = os.fsencode(os.path.abspath(sys.argv[1]))
     out = []
     # weakest first
-    excludes = git(top, "config", "--type=path", "core.excludesFile").rstrip(b"\n")
+    excludes = git(top, "config", "--type=path", "core.excludesFile", check=False).rstrip(b"\n")
     for name in (excludes, os.path.join(top, git(top, "rev-parse", "--git-path", "info/exclude").rstrip(b"\n"))):
         if name and os.path.exists(name):
             out += [at_root(l, b"") for l in open(name, "rb").read().split(b"\n")]

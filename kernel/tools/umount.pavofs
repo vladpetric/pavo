@@ -6,6 +6,8 @@
 at=$1; shift
 lazy=
 for o in "$@"; do case $o in -*l*) lazy=1 ;; esac; done
+# pavo-rules uses the mount while it gives it a new table: not now
+if [ -d /run/pavofs ] && exec 9>> /run/pavofs/updating; then flock -w 10 9; fi
 case ,$(findmnt -nro FS-OPTIONS -M "$at"), in *,ro,*) exec umount -i "$@" "$at" ;; esac
 if ! why=$(mount -i -o remount,ro "$at" 2>&1); then
     case $why in

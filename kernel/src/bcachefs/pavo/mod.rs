@@ -29,6 +29,7 @@ mod file;
 mod fs_type;
 mod inode;
 mod ram;
+mod reclass;
 mod reflink;
 mod rules;
 mod share;
@@ -45,7 +46,7 @@ use crate::os::lower::LowerMnt;
 use crate::os::module::{Quiesced, ThisModule};
 use crate::os::super_block::MountedOn;
 use crate::util::alloc::KBox;
-use crate::util::errno::Errno;
+use crate::util::errno::{ret_to_result_void, Errno};
 
 use ram::Ram;
 
@@ -81,6 +82,7 @@ unsafe fn lower_dentry(d: *mut c::dentry) -> *mut c::dentry {
 pub(crate) fn init(m: &ThisModule) -> Result<(), Errno> {
     inode::init(m)?;
     share::start()?;
+    ret_to_result_void(unsafe { c::rust_pavo_proc_make() })?;
     fs_type::register()
 }
 
@@ -90,6 +92,7 @@ pub(crate) fn unregister() {
 }
 
 pub(crate) fn exit(q: &Quiesced<'_>) {
+    unsafe { c::rust_pavo_proc_remove() };
     share::stop();
     inode::exit(q)
 }

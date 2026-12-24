@@ -103,7 +103,19 @@ unsafe fn make(dir: *mut c::inode, dentry: *mut c::dentry, is_dir: bool,
             Err(e) if ram::is_full(e) && home.dir != below.dir => make_in(below)?,
             r => r?,
         };
-        finish(dir, dentry, lower)
+        finish(dir, dentry, lower)?;
+        touched(fs, dentry);
+        Ok(())
+    }
+}
+
+/// @dentry made, removed, or given another name.
+///
+/// # Safety
+/// It's ours, held.
+unsafe fn touched(fs: &PavoFs, dentry: *mut c::dentry) {
+    if let Some(ram) = &fs.ram {
+        unsafe { ram.touch(dentry) }
     }
 }
 
@@ -143,6 +155,7 @@ unsafe fn remove(dir: *mut c::inode, dentry: *mut c::dentry, is_dir: bool) -> Re
         refresh((*dentry).d_inode);
         ram::name_gone(fs, (*dentry).d_inode);
         refresh(dir);
+        touched(fs, dentry);
         ret
     }
 }
@@ -346,7 +359,14 @@ impl StackInodeOps for DirOps {
               new: *mut c::dentry, flags: u32) -> Result<(), Errno>
     {
         unsafe {
-            let ret = move_name(fs_of(old_dir), old, new, flags);
+            let fs = fs_of(old_dir);
+            // by both names it has had
+            touched(fs, old);
+            let ret = move_name(fs, old, new, flags);
+            touched(fs, old);
+            if let Some(ram) = &fs.ram && ram::is_dir(old) && !fs.in_ram(lower_dentry(old)) {
+                ram.touch_all()
+            }
             refresh(old_dir);
             refresh(new_dir);
             refresh((*old).d_inode);

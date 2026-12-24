@@ -7,7 +7,9 @@
 //! With -o rules=FILE, what the table in FILE says is ignored is kept in RAM
 //! (ram.rs), at most size=SIZE of it, or half of the machine's: for all mounts
 //! together, as the first has it. A remount with
-//! rules=FILE reads the table again; what's there stays where it is. An unmount
+//! rules=FILE reads the table again, and moves what isn't ignored any more below
+//! (reclass.rs): it fails, with EBUSY, if some of it can't be, though the table
+//! is the new one. /proc/fs/pavofs says when there should be another. An unmount
 //! writes what's in RAM below (spill.rs), unless it was mounted with nospill.
 
 use core::ffi::CStr;
@@ -179,12 +181,16 @@ impl FsType for Pavo {
         let sb = unsafe { (*root.dentry().as_ptr()).d_sb };
         let fs = unsafe { SuperBlock::<PavoFs>::from_raw(sb) }.data();
         super::share::mounting(sb, fs.lower.sb(), fs.ram.is_some())?;
+        if let Some(ram) = &fs.ram {
+            ram.tell(unsafe { (*sb).s_dev })?;
+        }
         Ok(root)
     }
 
     fn unmounting(sb: &SuperBlock<PavoFs>) {
         super::share::unmounting(sb.as_ptr(), sb.data().lower.sb());
         if let Some(ram) = &sb.data().ram {
+            ram.quiet();
             crate::os::lower::on_worker(|| {
                 if ram.spill {
                     super::spill::spill(sb, ram);
@@ -195,11 +201,12 @@ impl FsType for Pavo {
     }
 
     fn reconfigure(fc: &mut FsContext<Self>, sb: ReconfSuper<'_, PavoFs>) -> Result<(), Errno> {
-        if let Some(file) = fc.ctx().rules.take() {
+        let rules = fc.ctx().rules.take();
+        if let Some(file) = &rules {
             let Some(ram) = &sb.sb().data().ram else {
                 return Err(fc.invalf(format_args!("mounted without rules, so it has no place in RAM")));
             };
-            let mut new = Table::read(&file)?;
+            let mut new = Table::read(file)?;
             let mut table = ram.table.write();
             new.renumber(table.number());
             *table = new;
@@ -221,6 +228,13 @@ impl FsType for Pavo {
             }
         } else if let (Some(ram), true) = (kept, sb.rdonly() && !fc.rdonly()) {
             super::spill::undo(sb, ram);
+        }
+        // a table that came while it was read-only, too
+        if let (Some(ram), true) = (&sb.data().ram, !fc.rdonly() && (rules.is_some() || sb.rdonly())) {
+            if super::reclass::resettle(sb, ram)? != 0 {
+                fc.errorfc(format_args!("files that aren't ignored any more are still only in RAM: see the kernel's log"));
+                return Err(Errno::EBUSY);
+            }
         }
         Ok(())
     }

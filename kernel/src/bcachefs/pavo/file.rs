@@ -367,7 +367,11 @@ crate::vfs_ops! {
     {
         unsafe {
             if is_reg(file) {
-                share::closed((*file).f_inode, (*file).f_mode & c::FMODE_WRITE != 0);
+                let writer = (*file).f_mode & c::FMODE_WRITE != 0;
+                share::closed((*file).f_inode, writer);
+                if let (Some(ram), true) = (&fs_of((*file).f_inode).ram, writer) {
+                    ram.touch(dentry_of(file))
+                }
             }
             take(file)
         };
