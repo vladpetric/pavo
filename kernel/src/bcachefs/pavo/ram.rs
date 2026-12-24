@@ -509,10 +509,17 @@ impl PavoFs {
             if self.in_ram(below.dir) {
                 return Ok(below);
             }
-            match PathBuf::new()?.path(dentry) {
-                Ok(path) if table.ignored((*dir).d_inode, path, is_dir) => {}
+            let ignored = |path: &[u8]| table.ignored((*dir).d_inode, path, is_dir);
+            // most are short, and room for a long one costs more than the rest
+            let mut short = [0; 200];
+            let ignored = match path_in(dentry, &mut short) {
+                Err(Errno::ENAMETOOLONG) => PathBuf::new()?.path(dentry).map(ignored),
+                r => r.map(ignored),
+            };
+            match ignored {
+                Ok(true) => {}
                 // one too long to be matched is durable, which is always right
-                Ok(_) | Err(Errno::ENAMETOOLONG) => return Ok(below),
+                Ok(false) | Err(Errno::ENAMETOOLONG) => return Ok(below),
                 Err(e) => return Err(e),
             }
             match ram.dir_for((*dir).d_inode, below.dir) {
@@ -554,11 +561,19 @@ impl PathBuf {
     /// # Safety
     /// @dentry is held.
     pub(super) unsafe fn path(&mut self, dentry: *mut c::dentry) -> Result<&[u8], Errno> {
-        let p = unsafe { c::dentry_path_raw(dentry, self.0.as_mut_ptr().cast(), self.0.len() as c_int) };
-        let p = errptr_to_result(NonNull::new(p).expect("a path, or an error"))?;
-        let p = unsafe { core::ffi::CStr::from_ptr(p.as_ptr().cast()) }.to_bytes();
-        Ok(p.strip_prefix(b"/").unwrap_or(p))
+        unsafe { path_in(dentry, &mut self.0[..]) }
     }
+}
+
+/// @dentry's path in its filesystem, with no slash at the start, in @buf.
+///
+/// # Safety
+/// @dentry is held.
+unsafe fn path_in(dentry: *mut c::dentry, buf: &mut [u8]) -> Result<&[u8], Errno> {
+    let p = unsafe { c::dentry_path_raw(dentry, buf.as_mut_ptr().cast(), buf.len() as c_int) };
+    let p = errptr_to_result(NonNull::new(p).expect("a path, or an error"))?;
+    let p = unsafe { core::ffi::CStr::from_ptr(p.as_ptr().cast()) }.to_bytes();
+    Ok(p.strip_prefix(b"/").unwrap_or(p))
 }
 
 /// To the log, as a warning.

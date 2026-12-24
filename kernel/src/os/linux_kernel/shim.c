@@ -623,6 +623,14 @@ void rust_pavo_nap(void)
 	usleep_range(50, 200);
 }
 
+/* @inode is new */
+void rust_inode_has_no_xattr(struct inode *inode)
+{
+	spin_lock(&inode->i_lock);
+	inode_has_no_xattr(inode);
+	spin_unlock(&inode->i_lock);
+}
+
 void rust_mark_inode_dirty(struct inode *inode)
 {
 	mark_inode_dirty(inode);

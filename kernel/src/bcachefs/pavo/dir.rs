@@ -293,7 +293,13 @@ impl StackInodeOps for DirOps {
     }
 
     fn create(_idmap: RawIdmap, dir: *mut c::inode, dentry: *mut c::dentry, mode: umode_t) -> Result<(), Errno> {
-        unsafe { make(dir, dentry, false, |new| new.create(mode)) }
+        unsafe {
+            make(dir, dentry, false, |new| new.create(mode))?;
+            // nobody has given it any yet, so its first write needn't ask
+            c::rust_inode_has_no_xattr(lower_dentry(dentry).as_ref().expect("made").d_inode);
+            c::rust_inode_has_no_xattr((*dentry).d_inode);
+        }
+        Ok(())
     }
 
     fn mkdir(_idmap: RawIdmap, dir: *mut c::inode, dentry: *mut c::dentry, mode: umode_t) -> Result<(), Errno> {
