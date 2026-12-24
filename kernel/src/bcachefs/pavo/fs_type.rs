@@ -9,7 +9,7 @@
 //! together, as the first has it. A remount with
 //! rules=FILE reads the table again, and moves what isn't ignored any more below
 //! (reclass.rs): it fails, with EBUSY, if some of it can't be, though the table
-//! is the new one. /proc/fs/pavofs says when there should be another. An unmount
+//! is the new one. /sys/fs/pavofs/mounts says when there should be another. An unmount
 //! writes what's in RAM below (spill.rs), unless it was mounted with nospill.
 
 use core::ffi::CStr;

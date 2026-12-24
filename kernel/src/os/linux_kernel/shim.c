@@ -35,9 +35,8 @@
 #include <linux/bvec.h>
 #include <linux/magic.h>
 #include <linux/oom.h>
-#include <linux/poll.h>
-#include <linux/proc_fs.h>
-#include <linux/seq_file.h>
+#include <linux/kobject.h>
+#include <linux/sysfs.h>
 #include <linux/shmem_fs.h>
 #include <linux/shrinker.h>
 #include <linux/swap.h>
@@ -1029,9 +1028,10 @@ void rust_pavo_store_unlock(void)
 }
 
 /*
- * /proc/fs/pavofs: a line for each mount with a RAM layer, MAJOR:MINOR and how
- * often there's been a change to what its table of ignored names is made from. It
- * polls as /proc/mounts does: EPOLLPRI, once for what's changed since a read.
+ * /sys/fs/pavofs/mounts: a line for each mount with a RAM layer, MAJOR:MINOR and
+ * how often there's been a change to what its table of ignored names is made from.
+ * It polls as sysfs's files do: EPOLLPRI, for what's changed since a read. A file in
+ * /proc of our own would have pollers wait on what goes with the module.
  */
 struct pavo_touched {
 	struct list_head list;
@@ -1040,13 +1040,11 @@ struct pavo_touched {
 };
 static LIST_HEAD(pavo_mounts);
 static DEFINE_MUTEX(pavo_mounts_lock);
-static DECLARE_WAIT_QUEUE_HEAD(pavo_touches);
-static atomic_t pavo_touch_count;
+static struct kobject *pavo_kobj;
 
 static void pavo_told(void)
 {
-	atomic_inc(&pavo_touch_count);
-	wake_up_interruptible(&pavo_touches);
+	sysfs_notify(pavo_kobj, NULL, "mounts");
 }
 
 struct pavo_touched *rust_pavo_touched_new(dev_t dev)
@@ -1116,53 +1114,37 @@ bool rust_pavo_makes_rules(struct dentry *dentry)
 	return is;
 }
 
-static int pavo_proc_show(struct seq_file *m, void *v)
+/* A page has room for some 200 */
+static ssize_t mounts_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
 	struct pavo_touched *t;
+	int len = 0;
 
 	mutex_lock(&pavo_mounts_lock);
 	list_for_each_entry(t, &pavo_mounts, list)
-		seq_printf(m, "%u:%u %lld\n", MAJOR(t->dev), MINOR(t->dev), atomic64_read(&t->count));
+		len += sysfs_emit_at(buf, len, "%u:%u %lld\n", MAJOR(t->dev), MINOR(t->dev), atomic64_read(&t->count));
 	mutex_unlock(&pavo_mounts_lock);
-	return 0;
+	return len;
 }
+static struct kobj_attribute pavo_mounts_attr = __ATTR_RO(mounts);
 
-static int pavo_proc_open(struct inode *inode, struct file *file)
+int rust_pavo_sysfs_make(void)
 {
-	int ret = single_open(file, pavo_proc_show, NULL);
+	int ret;
 
-	if (!ret)
-		((struct seq_file *)file->private_data)->poll_event = atomic_read(&pavo_touch_count);
+	pavo_kobj = kobject_create_and_add("pavofs", fs_kobj);
+	if (!pavo_kobj)
+		return -ENOMEM;
+	ret = sysfs_create_file(pavo_kobj, &pavo_mounts_attr.attr);
+	if (ret) {
+		kobject_put(pavo_kobj);
+		pavo_kobj = NULL;
+	}
 	return ret;
 }
 
-static __poll_t pavo_proc_poll(struct file *file, poll_table *wait)
+void rust_pavo_sysfs_remove(void)
 {
-	struct seq_file *m = file->private_data;
-	int now;
-
-	poll_wait(file, &pavo_touches, wait);
-	now = atomic_read(&pavo_touch_count);
-	if (m->poll_event == now)
-		return EPOLLIN | EPOLLRDNORM;
-	m->poll_event = now;
-	return EPOLLIN | EPOLLRDNORM | EPOLLERR | EPOLLPRI;
-}
-
-static const struct proc_ops pavo_proc_ops = {
-	.proc_open	= pavo_proc_open,
-	.proc_read	= seq_read,
-	.proc_lseek	= seq_lseek,
-	.proc_poll	= pavo_proc_poll,
-	.proc_release	= single_release,
-};
-
-int rust_pavo_proc_make(void)
-{
-	return proc_create("fs/pavofs", 0444, NULL, &pavo_proc_ops) ? 0 : -ENOMEM;
-}
-
-void rust_pavo_proc_remove(void)
-{
-	remove_proc_entry("fs/pavofs", NULL);
+	kobject_put(pavo_kobj);
+	pavo_kobj = NULL;
 }

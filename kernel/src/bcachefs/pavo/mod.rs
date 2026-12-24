@@ -82,7 +82,7 @@ unsafe fn lower_dentry(d: *mut c::dentry) -> *mut c::dentry {
 pub(crate) fn init(m: &ThisModule) -> Result<(), Errno> {
     inode::init(m)?;
     share::start()?;
-    ret_to_result_void(unsafe { c::rust_pavo_proc_make() })?;
+    ret_to_result_void(unsafe { c::rust_pavo_sysfs_make() })?;
     fs_type::register()
 }
 
@@ -92,7 +92,7 @@ pub(crate) fn unregister() {
 }
 
 pub(crate) fn exit(q: &Quiesced<'_>) {
-    unsafe { c::rust_pavo_proc_remove() };
+    unsafe { c::rust_pavo_sysfs_remove() };
     share::stop();
     inode::exit(q)
 }

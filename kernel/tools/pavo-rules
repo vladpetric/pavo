@@ -5,7 +5,7 @@ again and gives it to the mount, which moves what isn't ignored any more out of
 RAM. As root; one is enough.
     pavo-rules IGNORE-RULES [-v]            IGNORE-RULES: what makes a table, ignore-rules.py
     pavo-rules IGNORE-RULES --table TREE    only that: the table for TREE, printed
-The module says in /proc/fs/pavofs that something has changed. git reads the
+The module says in /sys/fs/pavofs/mounts that something has changed. git reads the
 work tree as its owner: what's in it could have git run any program. What git
 reads outside of the mount - the index of a linked work tree, the user's
 excludes - is looked at once a second."""
@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time
 
-PROC = "/proc/fs/pavofs"
+MOUNTS = "/sys/fs/pavofs/mounts"
 RUN = "/run/pavofs"
 maker = os.path.abspath(sys.argv[1])
 verbose = "-v" in sys.argv[2:]
@@ -112,13 +112,22 @@ def main():
     # umount.pavofs waits for it, or the mount would be busy; and then has it, so
     # that there's no update in the middle of an unmount
     updating = open(RUN + "/updating", "a")
-    proc = open(PROC, "rb", buffering=0)
-    poll = select.poll()
-    poll.register(proc, select.POLLPRI)
+    said = None
     log("watching")
     while True:
-        proc.seek(0)
-        now = dict(l.split() for l in proc.read(1 << 20).decode().splitlines())
+        try:
+            if not said:
+                said = open(MOUNTS, "rb", buffering=0)
+                poll = select.poll()
+                poll.register(said, select.POLLPRI)
+            said.seek(0)
+            now = dict(l.split() for l in said.read(1 << 20).decode().splitlines())
+        except OSError:
+            # the module isn't loaded, or is another one
+            said = None
+            mounts.clear()
+            time.sleep(1)
+            continue
         for dev in set(mounts) - set(now):
             del mounts[dev]
         for dev, count in now.items():

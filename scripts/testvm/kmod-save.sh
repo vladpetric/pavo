@@ -8,7 +8,8 @@ set -euo pipefail
 helper=$1
 D=$(mktemp -d /var/tmp/kmod-save.XXXX)
 L=$D/l M=$D/m
-trap 'cd /; umount -i -q "$M" 2> /dev/null || true; umount -q "$L" 2> /dev/null || true; rm -rf --one-file-system "$D" /sbin/umount.pavofs' EXIT
+had=$(readlink /sbin/umount.pavofs || true)
+trap 'cd /; umount -i -q "$M" 2> /dev/null || true; umount -q "$L" 2> /dev/null || true; rm -rf --one-file-system "$D" /sbin/umount.pavofs; [ -z "$had" ] || ln -sf "$had" /sbin/umount.pavofs' EXIT
 trap 'echo "FAILED at line $LINENO: $BASH_COMMAND" >&2' ERR
 mkdir "$L" "$M"; printf '%s\n' '*.o' 'out/' > "$D/rules"
 state() { (cd "$1"; find . -path ./.pavo -prune -o -path ./lost+found -prune -o -name 'ballast*' -prune -o -path . -o -type d -printf '%p d %m %T@\n' -o -printf '%p %y %m %U %s %n %l %T@\n' | sort

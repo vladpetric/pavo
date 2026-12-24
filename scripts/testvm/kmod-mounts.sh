@@ -8,16 +8,16 @@ D=$(mktemp -d /var/tmp/kmod-mounts.XXXX)
 trap 'umount -q "$D"/m* 2>/dev/null || true; rm -rf --one-file-system "$D"' EXIT
 mkdir "$D"/{lower,other,m1,m2,m3,m4,m5,m6}
 
-mount -t pavofs "$D/lower" "$D/m1"
-mount -t pavofs "$D/lower" "$D/m2"
-mount -t pavofs "$D/other" "$D/m3"
+mount -i -t pavofs "$D/lower" "$D/m1"
+mount -i -t pavofs "$D/lower" "$D/m2"
+mount -i -t pavofs "$D/other" "$D/m3"
 dev() { stat -c %d "$1"; }
 [[ $(dev "$D/m1") == $(dev "$D/m2") ]] || { echo "two filesystems for one directory"; exit 1; }
 [[ $(dev "$D/m1") != $(dev "$D/m3") ]] || { echo "one filesystem for two directories"; exit 1; }
 mkdir "$D/m1/a" "$D/m1/b"; echo x > "$D/m1/a/f"
 cat "$D/m2/a/f" > /dev/null; mv "$D/m2/a/f" "$D/m2/b/f"
 [[ ! -e $D/m1/a/f && $(< "$D/m1/b/f") == x ]] || { echo "a rename the other mount doesn't show"; exit 1; }
-if mount -t pavofs -o ro "$D/lower" "$D/m4" 2> /dev/null; then echo "read-only and not, both"; exit 1; fi
+if mount -i -t pavofs -o ro "$D/lower" "$D/m4" 2> /dev/null; then echo "read-only and not, both"; exit 1; fi
 umount "$D"/m1 "$D"/m2 "$D"/m3
 
 # Mounts racing each other's unmount: found, made, or dying when looked for.
@@ -25,7 +25,7 @@ end=$((SECONDS + ${1:-20}))
 one() {
     local n=0
     while ((SECONDS < end)); do
-        mount -t pavofs "$D/lower" "$1" && [[ $(< "$1/b/f") == x ]] && umount "$1" || return 1
+        mount -i -t pavofs "$D/lower" "$1" && [[ $(< "$1/b/f") == x ]] && umount "$1" || return 1
         n=$((n + 1))
     done
     echo "$n mounts"
@@ -42,7 +42,7 @@ ram() {
     local n=0 l="$D/r$1" m="$D/m$1"
     mkdir "$l"
     while ((SECONDS < end)); do
-        mount -t pavofs -o "rules=$D/rules,nospill" "$l" "$m" || return 1
+        mount -i -t pavofs -o "rules=$D/rules,nospill" "$l" "$m" || return 1
         [[ -z $(ls "$m") ]] || { echo "somebody else's files: $(ls "$m")"; return 1; }
         mkdir "$m/d"; for i in 1 2 3 4 5; do echo "$1 $n $i" > "$m/$i.o"; echo "$1 $n $i" > "$m/d/$i.o"; done
         head -c 1M /dev/zero > "$m/big.o"

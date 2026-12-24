@@ -250,8 +250,8 @@ Not moved are a file that's mapped to be written to, one with several names, and
 the disk has no room for: the remount fails then, with EBUSY, though the new table is
 in force; another tries again.
 
-`/proc/fs/pavofs` counts, for each mount, the changes to a .gitignore, or to .git's
-index, config or info/exclude, and polls as /proc/mounts does. `kernel/tools/pavo-rules`
+`/sys/fs/pavofs/mounts` counts, for each mount, the changes to a .gitignore, or to .git's
+index, config or info/exclude, and polls as files in sysfs do. `kernel/tools/pavo-rules`
 waits for them, one for all mounts, makes the table as the work tree's owner, and
 remounts: a file is below 0.1 s after the change, for a small tree. `mount.pavofs`
 (for `/sbin`, with it and `ignore-rules.py` beside) makes the first table, and doesn't
