@@ -170,6 +170,16 @@ All mounts keep their files in one tmpfs, so one limit is for all of them: the
 first mount's `size=`, and another's that differs is refused. It goes with the
 last of them; a mount that goes before removes its own files from it.
 
+What a remount read-only has saved isn't shared any more: of a file whose contents had
+gone below, the saved copy is those contents, and sharing them punches a hole in it. That
+lost files at an unmount by umount.pavofs, if two were the same and one of them below,
+and the worker came to them before the unmount: milliseconds, but seconds on a kernel
+with KASAN and lockdep, which found it (`kmod-saved.py`: 73 files of 120).
+
+mmap(2) waits for no reader: its lock is the one that a reader's page fault needs. So a
+file that's to have its own data for a mapping leaves what has to wait to the worker, and
+the next to open it for writing waits (share.rs, own_unwaited()). Lockdep's, too.
+
 A file mapped to be written to can't be moved, and one that's being moved can't be
 mapped so till that's done: `content.rs`'s Maps. The kernel's own means for that,
 mapping_deny_writable(), doesn't hold for a file mapped by one stacked on it.

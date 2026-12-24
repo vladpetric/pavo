@@ -689,7 +689,7 @@ impl StackFileOps for DataFile {
             if !share::object_now(inode).is_null() && c::rust_vma_shared(vma) {
                 for _ in 0..100 {
                     if c::rust_inode_trylock(inode) {
-                        let ret = share::own(inode, dentry_of(file), true);
+                        let ret = share::own_unwaited(inode);
                         c::inode_unlock(inode);
                         ret?;
                         break;
