@@ -270,6 +270,12 @@ and one with 2 GiB, whose ext4 took 212.2 s:
 
 Its installed files are the same, bit for bit, in all rounds.
 
+What PAVO's KDE build writes before the unmount isn't what's built, by a trace of
+every request to the disk: of 2149 MiB, 1229 go to ext4's journal, 378 to other
+metadata, and 542 are data, half of it the compiler cache's list of files' hashes. The
+cache is outside the mount, and has 144,000 files changed in a build. With noatime
+it's no less.
+
 So less is written at all only if what's built isn't there any more at the unmount,
 as in a clean build after another, or if a mount with nothing worth keeping could
 say so. Rounds of one filesystem differ by up to 2% themselves, so the times are the same.
