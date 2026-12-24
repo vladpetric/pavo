@@ -21,8 +21,10 @@ mkdir -p "$B/metrics" "$W" "$M"
 read -r -a arms <<< "${ARMS:-ext4 pavo}"
 now() { date +%s.%N; }
 since() { awk -v a="$1" -v b="$(now)" 'BEGIN { printf "%.2f", b - a }'; }
+# MiB written to the disk since the machine started
+written() { awk -v d="$(basename "$(readlink -f "$DEV")")" '$3 == d { printf "%d", $10 / 2048 }' /proc/diskstats; }
 shmem() { awk '/^Shmem:/ { printf "%d", $2 / 1024 }' /proc/meminfo; }
-echo -e "rep\tarm\tbuild_s\tstatus_s\tunmount_s\twritten_MiB\twritten_all_MiB\tmost_RAM_MiB\tbuild_MiB\tfiles" > "$out"
+echo -e "rep\tarm\tbuild_s\tstatus_s\tunmount_s\twritten_MiB\twritten_all_MiB\twith_unmount_MiB\tmost_RAM_MiB\tbuild_MiB\tfiles" > "$out"
 for rep in $(seq "$reps"); do
     for arm in "${arms[@]}"; do
         if findmnt -S "$DEV" > /dev/null; then echo "workbench: $DEV is mounted" >&2; exit 1; fi
@@ -50,6 +52,7 @@ for rep in $(seq "$reps"); do
         echo 3 > /proc/sys/vm/drop_caches
         ram=$(shmem) most=$B/most; echo 0 > "$most"
         (m=0; while sleep 0.5; do s=$(shmem); if ((s > m)); then m=$s; echo "$m" > "$most"; fi; done) & watch=$!
+        before=$(written)
         json=$B/metrics/$set_-$arm-$rep${TRACE:+-traced}.json
         VCACHE_DIR=${CACHE:+$W/vcache} "$here/io-metrics.py" ${TRACE:+--trace} --disk "$DEV" --out "$json" -- \
             "$here/workloads.sh" "$set_" "$dir" > "$B/$set_-$arm-$rep.log" 2>&1 ||
@@ -61,13 +64,15 @@ for rep in $(seq "$reps"); do
         "$here/workloads.sh" check "$dir" > "$B/$set_-$arm-$rep.check" 2>&1 || { tail "$B/$set_-$arm-$rep.check" >&2; exit 1; }
         size=$(du -sm --apparent-size "$dir/build" "$dir/prefix" | awk '{ s += $1 } END { print s }') files=$(find "$dir/build" "$dir/prefix" | wc -l)
         t=$(now); [[ $dir == "$W/tree" ]] || umount "$M"; um=$(since "$t")
+        # PAVO writes most of what it writes then
+        sync; all=$(($(written) - before))
         # the installed files are what the first arm's are, below too
         (cd "$W/tree/prefix" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$B/$set_-$arm-$rep.sums"
         [[ -e $B/$set_.sums ]] || cp "$B/$set_-$arm-$rep.sums" "$B/$set_.sums"
         differ=$(diff "$B/$set_.sums" "$B/$set_-$arm-$rep.sums" | grep -c '^[<>]' || true)
         [[ $differ == 0 ]] || echo "workbench: $arm: $differ lines of installed files' hashes differ" >&2
         if [[ $arm == zfs ]]; then zpool destroy pavobench; else umount "$W"; fi
-        echo -e "$rep\t$arm\t$build\t$status\t$um\t$(jq -r '[.disk.written_mib, .disk_with_sync.written_mib] | map(floor) | @tsv' "$json")\t$(($(< "$most") - ram))\t$size\t$files" | tee -a "$out"
+        echo -e "$rep\t$arm\t$build\t$status\t$um\t$(jq -r '[.disk.written_mib, .disk_with_sync.written_mib] | map(floor) | @tsv' "$json")\t$all\t$(($(< "$most") - ram))\t$size\t$files" | tee -a "$out"
     done
 done
 dmesg | grep -E 'WARNING|BUG|Oops|not written' | tail -5
