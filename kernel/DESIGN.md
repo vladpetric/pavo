@@ -88,7 +88,7 @@ PAVO, and with the suites that apply to it.
    the lower filesystem. Goal: overlayfs's cost. pjdfstest, xfstests quick.
 2. **Ignored files in RAM.** (Done, 2026-12-23.) Rule table, a tmpfs layer, spill at a clean
    unmount (below).
-3. **Persistent changes.** RAM copy, log, fsync, writeback, checkpoints,
+3. **Persistent changes** (LOG.md). RAM copy, log, fsync, writeback, checkpoints,
    recovery rules 1-4. The crash and power-cut tests, with their mutants, on
    ext4 and ZFS; the class checker.
 4. **The rest.** Eviction (done, 2026-12-24), integrity levels, fsmonitor feed, scrubbing.
