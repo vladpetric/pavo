@@ -257,6 +257,19 @@ what's written with that is from another round.
 | ... most RAM for files, MiB | | 8748 | 3902 |
 | ... unmount, s | | 22.5 | 19.0 |
 
+And LLVM 23.1.8 with Clang and its other tools (44,000 files, 7.7 GiB), 2 rounds,
+and one with 2 GiB, whose ext4 took 212.2 s:
+
+| | ext4 | PAVO | with 2 GiB |
+|---|---|---|---|
+| LLVM, s | 209.7 | 212.0 | 208.0 |
+| ... MiB written, and by a sync after | 9892 | 720 | 5995 |
+| ... with the unmount | 9900 | 8296 | 8943 |
+| ... most RAM for files, MiB | | 7350 | 2046 |
+| ... unmount, s | | 6.3 | 4.0 |
+
+Its installed files are the same, bit for bit, in all rounds.
+
 So less is written at all only if what's built isn't there any more at the unmount,
 as in a clean build after another, or if a mount with nothing worth keeping could
 say so. Rounds of one filesystem differ by up to 2% themselves, so the times are the same.
