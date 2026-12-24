@@ -22,14 +22,14 @@ kde_environment() {
         -DBUILD_SHARED_LIBS=ON -DBUILD_TESTING=OFF -Wno-dev)
     qt_args=(-DQT_BUILD_TESTS=OFF -DQT_BUILD_EXAMPLES=OFF -DBUILD_WITH_PCH=OFF -DQT_GENERATE_SBOM=OFF)
     kf_args=(-DKDE_INSTALL_USE_QT_SYS_PATHS=ON -DBUILD_PYTHON_BINDINGS=OFF -DBUILD_DESIGNERPLUGIN=OFF
-        -DBUILD_QCH=OFF -DBUILD_DOC=OFF -DBUILD_DOCS=OFF -DBUILD_EXAMPLES=OFF -DKDE_SKIP_TEST_SETTINGS=ON)
+        -DBUILD_QCH=OFF -DBUILD_DOC=OFF -DBUILD_DOCS=OFF -DBUILD_EXAMPLES=OFF -DENABLE_PCH=OFF -DBUILD_QT5=OFF)
 }
 
 # One per build system: they are run in an empty build directory.
 cmake_() { # DIR ARGS...
     local d=$S/$1; shift
     "$T/bin/cmake" "$d" "${cmake_args[@]}" "$@"
-    ninja -j"$JOBS"
+    ninja
     ninja install
 }
 meson_() {
@@ -37,20 +37,20 @@ meson_() {
     # disabled is what isn't asked for, not what isn't there
     "$T/bin/meson" setup . "$d" --prefix="$P" --libdir=lib --buildtype=plain -Db_ndebug=true \
         --auto-features=disabled --wrap-mode=nodownload "$@"
-    ninja -j"$JOBS"
+    ninja
     ninja install
 }
 autotools() {
     local d=$S/$1; shift
     "$d/configure" --build=$TRIPLE --prefix="$P" --libdir="$P/lib" --disable-static "$@"
-    make -j"$JOBS"
-    make install
+    make
+    make_install
 }
 # For a source that builds only where it is: a copy, and make's ARGS.
 make_() {
     local n=$1; shift
     cp -a "$S/$n/." .
-    make -j"$JOBS" "$@"
+    make "$@"
 }
 # A source without a configure: made by the distribution's autotools, in a copy.
 autoreconf_() {
@@ -58,9 +58,11 @@ autoreconf_() {
     cp -a "$S/$n/." .
     env -u ACLOCAL -u AUTOCONF -u AUTOMAKE -u AUTOHEADER autoreconf -fi
     ./configure --build=$TRIPLE --prefix="$P" --libdir="$P/lib" --disable-static "$@"
-    make -j"$JOBS"
-    make install
+    make
+    make_install
 }
+# For C from before C23, which is this compiler's default.
+c17() { export CFLAGS="$CFLAGS -std=gnu17"; "$@"; }
 cm() { local n=$1; shift; module "$n" cmake_ "$n" "$@"; }
 ms() { local n=$1; shift; module "$n" meson_ "$n" "$@"; }
 ac() { local n=$1; shift; module "$n" autotools "$n" "$@"; }
@@ -73,16 +75,16 @@ gcc_specs() {
     "$T/bin/gcc" -dumpspecs |
         sed "/^\*link:/{n;s|^|-rpath $P/lib/. -rpath $T/lib64/. |}" > "$T/lib/gcc/$TRIPLE/16.2.0/specs"
 }
-tool() { local n=$1; shift; "$S/$n/configure" -q --build=$TRIPLE --prefix="$T" --disable-nls "$@"; make -j"$JOBS"; make install; }
+tool() { local n=$1; shift; "$S/$n/configure" -q --build=$TRIPLE --prefix="$T" --disable-nls "$@"; make; make_install; }
 ninja_() {
     python3 "$S/ninja/configure.py" --bootstrap
     install -m 755 ninja "$T/bin/"
 }
 cmake_bootstrap() {
-    "$S/cmake/bootstrap" --prefix="$T" --parallel="$JOBS" -- -DCMAKE_USE_OPENSSL=OFF -DBUILD_TESTING=OFF \
+    "$S/cmake/bootstrap" --prefix="$T" -- -DCMAKE_USE_OPENSSL=OFF -DBUILD_TESTING=OFF \
         -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS_RELEASE=-O2 -DCMAKE_CXX_FLAGS_RELEASE=-O2
-    make -j"$JOBS"
-    make install
+    make
+    make_install
 }
 meson_run() {
     printf '#!/bin/sh\nexec python3 %s/meson/meson.py "$@"\n' "$S" > "$T/bin/meson"
@@ -98,39 +100,44 @@ bzip2() {
 }
 openssl() {
     "$S/openssl/Configure" linux-x86_64 --prefix="$P" --libdir=lib --openssldir="$P/etc/ssl" shared no-tests no-docs
-    make -j"$JOBS"
+    make
     make install_sw install_ssldirs
 }
 lmdb() {
     cp -a "$S/lmdb/." .
-    make -C libraries/liblmdb -j"$JOBS" prefix="$P" CC=gcc install
+    make -C libraries/liblmdb prefix="$P" CC=gcc install
+}
+# Qt asks for a column's table
+sqlite() {
+    export CFLAGS="$CFLAGS -DSQLITE_ENABLE_COLUMN_METADATA=1"
+    autotools sqlite
 }
 icu() {
     "$S/icu/source/configure" --build=$TRIPLE --prefix="$P" --libdir="$P/lib" --disable-static --disable-tests --disable-samples
-    make -j"$JOBS"
-    make install
+    make
+    make_install
 }
 boost() { cp -r "$S/boost/boost" "$P/include/"; }
 libcap() {
     cp -a "$S/libcap/." .
-    make -j"$JOBS" prefix="$P" lib=lib GOLANG=no PAM_CAP=no RAISE_SETFCAP=no CC=gcc BUILD_CC=gcc install
+    make prefix="$P" lib=lib GOLANG=no PAM_CAP=no RAISE_SETFCAP=no CC=gcc BUILD_CC=gcc install
 }
 lm_sensors() {
     cp -a "$S/lm-sensors/." .
-    make -j"$JOBS" PREFIX="$P" LIBDIR="$P/lib" ETCDIR="$P/etc" MANDIR="$P/share/man" CC=gcc BUILD_STATIC_LIB=0 user
+    make PREFIX="$P" LIBDIR="$P/lib" ETCDIR="$P/etc" MANDIR="$P/share/man" CC=gcc BUILD_STATIC_LIB=0 user
     make PREFIX="$P" LIBDIR="$P/lib" ETCDIR="$P/etc" MANDIR="$P/share/man" CC=gcc BUILD_STATIC_LIB=0 user_install
 }
 hwdata() {
     cp -a "$S/hwdata/." .
     ./configure --prefix="$P" --datadir="$P/share" --disable-blacklist
-    make install
+    make_install
 }
 ffmpeg() {
     "$S/ffmpeg/configure" --prefix="$P" --libdir="$P/lib" --cc=gcc --cxx=g++ --disable-static --enable-shared \
         --disable-doc --disable-programs --disable-debug --disable-autodetect --enable-zlib --enable-libdrm \
         --enable-vaapi --optflags=-O2
-    make -j"$JOBS"
-    make install
+    make
+    make_install
 }
 cargo_config() {
     mkdir -p "$HOME/.cargo"
@@ -149,6 +156,9 @@ build_tools() {
     module meson meson_run
 }
 
+# meson options NAME...=enabled: for a source that has them all on by default
+enabled() { printf -- '-D%s=enabled ' "$@"; }
+
 build_libraries() {
     # the C library's near kin
     ac libxcrypt
@@ -166,19 +176,21 @@ build_libraries() {
     module libcap libcap
     ac libpng
     cm libjpeg-turbo -DENABLE_STATIC=OFF
-    ms libxml2 -Dpython=disabled -Dzlib=enabled
+    # shellcheck disable=SC2046
+    ms libxml2 $(enabled c14n catalog debugging html http iconv iso8859x modules output pattern push reader regexps \
+        relaxng sax1 schemas schematron threads valid writer xinclude xpath xptr zlib)
     ac libxslt --without-python
     ac util-linux --disable-all-programs --enable-libuuid --enable-libblkid --enable-libmount --enable-libsmartcols \
         --without-python --without-systemd --disable-makeinstall-chown --disable-asciidoc
-    ms pam -Ddocs=disabled
+    ms pam -Dvendordir="$P/share/pam" -Dpam_unix=enabled -Dexamples=false
     ms glib -Dtests=false -Dintrospection=disabled -Dnls=disabled -Dlibmount=enabled
-    ms dbus -Dmodular_tests=disabled -Dsystemd=disabled
+    ms dbus -Depoll=enabled -Dinotify=enabled -Dtools=true
     ac libgpg-error
     ac libgcrypt --disable-doc
-    module gmp-shared autotools gmp --enable-cxx
+    module gmp-shared c17 autotools gmp --enable-cxx
     module mpfr-shared autotools mpfr
     module lmdb lmdb
-    ac sqlite
+    module sqlite sqlite
     module icu icu
     cm double-conversion
     cm md4c
@@ -188,13 +200,13 @@ build_libraries() {
     ms libgudev -Dintrospection=disabled -Dvapi=disabled -Dtests=disabled
     ms freetype -Dzlib=enabled -Dpng=enabled -Dbrotli=enabled -Dharfbuzz=disabled
     ms harfbuzz -Dfreetype=enabled -Dglib=enabled -Dicu=enabled -Dtests=disabled -Ddocs=disabled
-    ms fontconfig -Dtests=disabled -Ddoc=disabled -Dcache-build=disabled
+    ms fontconfig -Dtools=enabled -Dcache-build=disabled
     ac lcms2
     ms pixman -Dtests=disabled
     module hwdata hwdata
     ms iso-codes
-    cm shared-mime-info
-    ac hicolor-icon-theme
+    ms shared-mime-info -Dbuild-spec=false -Dbuild-tests=false
+    ms hicolor-icon-theme
 
     # X11
     ms xorgproto
@@ -233,18 +245,19 @@ build_libraries() {
     ms libei -Dtests=disabled -Ddocumentation=
     module xkbcomp autotools xkbcomp
     ac libtirpc --disable-gssapi
-    ms xwayland -Dxkb_dir="$P/share/X11/xkb" -Dxkb_bin_dir="$P/bin" -Dglamor=true -Ddri3=true -Dsecure-rpc=false
+    ms xwayland -Dxkb_dir="$P/share/X11/xkb" -Dxkb_bin_dir="$P/bin" -Dglamor=true -Ddri3=true
 
     # sound and video
     ac alsa-lib --disable-python
     ac libogg
     ac libvorbis
-    ac libsndfile --disable-external-libs --disable-mpeg --disable-full-suite
-    ac libcanberra --disable-lynx --disable-gtk --disable-gtk3 --disable-oss --with-builtin=dso
+    module libsndfile c17 autotools libsndfile --disable-external-libs --disable-mpeg --disable-full-suite
     ms pulseaudio -Ddaemon=false -Ddoxygen=false -Dman=false -Dtests=false -Ddatabase=simple -Dglib=enabled \
         -Dbashcompletiondir=no -Dzshcompletiondir=no
-    ms pipewire -Dtests=disabled -Dexamples=disabled -Dsession-managers= -Ddbus=enabled -Dalsa=enabled \
-        -Dpipewire-alsa=disabled -Dlibpulse=enabled
+    ac libcanberra --disable-lynx --disable-gtk --disable-gtk3 --disable-oss --disable-gstreamer --disable-tdb
+    ms pipewire -Dtests=disabled -Dexamples=disabled -Dsession-managers=[] -Dudevrulesdir="$P/lib/udev/rules.d" -Ddbus=enabled -Dalsa=enabled \
+        -Dspa-plugins=enabled -Dsupport=enabled -Daudioconvert=enabled -Daudiomixer=enabled -Dcontrol=enabled \
+        -Dvideoconvert=enabled -Dudev=enabled -Dv4l2=enabled -Dsndfile=enabled -Dpw-cat=enabled -Dlibpulse=enabled
     module ffmpeg ffmpeg
     cm taglib
 
@@ -254,11 +267,11 @@ build_libraries() {
     module libndp autoreconf_ libndp
     module lm-sensors lm_sensors
     ac libpcap --disable-dbus --disable-usb --disable-bluetooth --disable-rdma
-    ms networkmanager -Dintrospection=false -Dsystemdsystemunitdir=no -Dsystemd_journal=false -Dsession_tracking=no \
+    ms networkmanager -Dintrospection=false -Dsystemdsystemunitdir=no -Dsystemdsystemgeneratordir=no -Dsystemd_journal=false -Dsession_tracking=no \
         -Dselinux=false -Dlibaudit=no -Dpolkit=false -Dmodem_manager=false -Dppp=false -Dovs=false -Dofono=false \
         -Dcrypto=null -Dtests=no -Dnmtui=false -Dnmcli=false -Dnm_cloud_setup=false -Dvapi=false -Ddocs=false \
-        -Dman=false -Dqt=false -Dwext=false -Dteamdctl=false -Dconcheck=false -Dlibpsl=false -Dconfig_dhcpcd=no \
-        -Dconfig_dhclient=no -Dreadline=none -Dsuspend_resume=consolekit -Debpf=false -Difcfg_rh=false -Dlibcurl=false
+        -Dman=false -Dqt=false -Dwext=false -Dteamdctl=false -Dconcheck=false -Dlibpsl=false -Dreadline=none \
+        -Dsuspend_resume=consolekit -Debpf=false -Dnbft=false -Dclat=false -Difupdown=false -Dudev_dir=no
     ms modemmanager -Dintrospection=false -Dvapi=false -Dsystemdsystemunitdir=no -Dsystemd_suspend_resume=false \
         -Dsystemd_journal=false -Dpolkit=no -Dmbim=false -Dqmi=false -Dqrtr=false -Dman=false -Dtests=false \
         -Dbash_completion=false -Dgtk_doc=false
@@ -307,7 +320,7 @@ build_frameworks() {
     kf pulseaudio-qt
     for n in karchive kcodecs kconfig kcoreaddons kdbusaddons kguiaddons ki18n kitemmodels kitemviews \
         kwidgetsaddons kwindowsystem solid sonnet threadweaver attica syntax-highlighting kidletime kholidays \
-        kplotting kglobalaccel; do
+        kglobalaccel; do
         [[ ! -d $S/$n ]] || kf $n
     done
     kf breeze-icons -DBINARY_ICONS_RESOURCE=OFF
@@ -324,22 +337,24 @@ build_frameworks() {
 }
 
 build_plasma() {
-    local n
+    local n rust=(-DRust_COMPILER=/usr/bin/rustc-1.97 -DRust_CARGO=/usr/bin/cargo-1.97)
     module cargo-config cargo_config
-    cm corrosion
-    kf cxx-rust-cssparser
+    cm corrosion "${rust[@]}"
+    kf cxx-rust-cssparser "${rust[@]}"
     for n in kdecoration libkscreen kwayland plasma-activities plasma-activities-stats layer-shell-qt libplasma \
         kpipewire kglobalacceld kscreenlocker knighttime aurorae breeze milou libksysguard ksystemstats \
         ocean-sound-theme union qqc2-breeze-style kactivitymanagerd plasma5support kwin kde-cli-tools \
         plasma-workspace plasma-integration systemsettings kmenuedit polkit-kde-agent-1 powerdevil plasma-desktop \
-        plasma-pa plasma-nm bluedevil kinfocenter kscreen xdg-desktop-portal-kde ksshaskpass kwrited kwallet-pam \
-        plasma-systemmonitor kdeplasma-addons plasma-keyboard oxygen kio-extras konsole dolphin; do
+        plasma-pa bluedevil kinfocenter kscreen xdg-desktop-portal-kde ksshaskpass kwrited kwallet-pam \
+        plasma-systemmonitor plasma-keyboard oxygen dolphin; do
         kf $n
     done
+    kf plasma-nm -DBUILD_OPENCONNECT=OFF
+    kf kio-extras -DWITH_LIBPROXY=OFF
+    kf konsole -DWITH_LIBSSH=OFF -DENABLE_PLUGIN_SSHMANAGER=OFF
 }
 
 build_kde() {
-    kde_environment
     build_tools
     build_libraries
     build_qt
@@ -351,4 +366,15 @@ check_kde() {
     kde_environment
     "$P/bin/kwin_wayland" --version
     "$P/bin/plasmashell" --version
+    # whose libraries do all the programs, libraries and plugins get?
+    local f=$B/ldd
+    find "$P" -type f \( -name '*.so*' -o -perm -u+x \) -print0 |
+        xargs -0 -P "$(nproc)" -n 20 bash -c 'for f; do
+            [[ $(head -c 4 "$f" | tr -d "\0") != $'"'\\x7fELF'"' ]] || ldd "$f" 2> /dev/null | sed "s|^|$f |"
+        done' - > "$f"
+    echo "$(cut -d' ' -f1 "$f" | sort -u | wc -l) programs, libraries and plugins; from outside of the tree they load"
+    awk -v w="$W/" '/not found/ { print $2, "not found, for", $1 }
+        $3 == "=>" && $4 != "not" && index($4, w) != 1 { n[$4]++ } END { for (l in n) print n[l], l }' "$f" | sort -rn
+    ! grep -q 'not found' "$f"
+    echo "kde: ok"
 }

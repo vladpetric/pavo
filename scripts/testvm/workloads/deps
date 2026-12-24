@@ -1,0 +1,17 @@
+# MODULE: the modules that must be there first
+gmp:
+mpfr: gmp
+mpc: mpfr
+isl: gmp
+zstd-gcc:
+binutils:
+gcc: mpc isl zstd-gcc binutils
+gcc-specs: gcc
+m4: gcc-specs
+make: gcc-specs
+nasm: gcc-specs
+pkgconf: gcc-specs
+ninja: gcc-specs
+cmake: gcc-specs
+meson:
+# From here on by deps.py, from a build one after the other.

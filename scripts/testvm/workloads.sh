@@ -14,7 +14,9 @@
 #   workloads.sh clean DIR        remove build, prefix and log
 # SET is gcc or kde. A build that failed goes on where it stopped; the modules
 # done are in DIR/build/.done, and how long each took in DIR/log/times.tsv. With
-# KEEP_GOING set, a module that fails isn't the end: the ones after it are tried.
+# KEEP_GOING set, a module that fails isn't the end: the ones that don't need it are
+# built. Modules build at once, as far as they don't need each other, and share JOBS
+# jobs; with SERIAL set, one after the other.
 #
 # With VCACHE_DIR set, compiles go through vcache, which must be in PATH, with
 # its results there. For them to be found again, a build looks the same wherever
@@ -94,7 +96,7 @@ inside() {
     as_root unshare -m bash -c 'mount --bind "$1" "$2" && cd "$2" && shift 2 && exec "$@"' - "$dir" "$W" \
         setpriv --reuid "$(id -u)" --regid "$(id -g)" --init-groups \
         env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$W/build/home" LC_ALL=C.UTF-8 TZ=UTC \
-        SOURCE_DATE_EPOCH=$EPOCH ${KEEP_GOING:+KEEP_GOING=1} ${VCACHE_DIR:+VCACHE_DIR="$VCACHE_DIR"} \
+        SOURCE_DATE_EPOCH=$EPOCH ${KEEP_GOING:+KEEP_GOING=1} ${SERIAL:+SERIAL=1} ${VCACHE_DIR:+VCACHE_DIR="$VCACHE_DIR"} \
         "$self" "$@"
 }
 
@@ -109,7 +111,7 @@ case ${1:-} in
         [[ -z ${VCACHE_DIR:-} ]] || { mkdir -p "$VCACHE_DIR"; VCACHE_DIR=$(realpath "$VCACHE_DIR"); }
         inside "$2" build "$1" "${3:-$(nproc)}" ;;
     check) inside "$2" check-inside ;;
-    build | check-inside | run) . "$data/build.sh"; "do_${1%-inside}" "${@:2}" ;;
+    build | one | check-inside | run) . "$data/build.sh"; "do_${1%-inside}" "${@:2}" ;;
     sh) d=$2; shift 2; inside "$d" run "$@" ;; # a command as the build runs them
     clean) rm -rf "${2:?}/build" "$2/prefix" "$2/log" ;;
     *) sed -n '2,/^set /p' "$0" | sed '/^set /d; s/^# \{0,1\}//' >&2; exit 2 ;;

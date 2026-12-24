@@ -5,15 +5,16 @@ S=$W/src B=$W/build L=$W/log
 T=$W/prefix/tools # the compiler, and other programs that build
 P=$W/prefix/usr   # what they build
 TRIPLE=x86_64-pc-linux-gnu
+. "$data/kde.sh"
 
 environment() {
-    export CFLAGS=-O2 CXXFLAGS=-O2
+    export CFLAGS=-O2 CXXFLAGS=-O2 TMPDIR=$B/tmp
     # no autotools or manuals again, whatever the order of the sources' mtimes
     export ACLOCAL=true AUTOCONF=true AUTOMAKE=true AUTOHEADER=true MAKEINFO=true HELP2MAN=true
     # a source without a repository must not take the work tree's for its own
     export GIT_CEILING_DIRECTORIES=$W/src:$W
     export PATH=$T/bin:$PATH
-    mkdir -p "$B/.done" "$L" "$HOME" "$T/bin" "$P"
+    mkdir -p "$B/.done" "$TMPDIR" "$L" "$HOME" "$T/bin" "$P"
     [[ -n ${VCACHE_DIR:-} ]] || return 0
     local c real
     real=$(command -v vcache) || die "no vcache"
@@ -26,45 +27,68 @@ environment() {
         VCACHE_INCOMING_PREFIX_MAPS=strip VCACHE_CACHE_SIZE=100G
 }
 
-# Module $1, built by the rest of the arguments in an empty $B/$1, unless done.
+# A module: NAME COMMAND.... Which there are is all that a build wants to know at
+# first; make then runs this script again for each, with $only set.
 module() {
-    local name=$1 t0 t1; shift
-    [[ ! -e $B/.done/$name ]] || return 0
+    modules+=("$1")
+    [[ ${only:-} != "$1" ]] || { run_module "$@"; exit; }
+}
+# Built by COMMAND in an empty $B/NAME.
+run_module() {
+    local name=$1 t0 t1 rc; shift
     rm -rf "${B:?}/$name"
     mkdir -p "$B/$name"
     t0=$(date +%s.%N)
     # not in a condition: there, errexit is off
     set +e
     (set -e; cd "$B/$name"; "$@") > "$L/$name.log" 2>&1 < /dev/null
-    local rc=$?
+    rc=$?
     set -e
     if ((rc)); then
-        failed+=" $name"
-        if [[ -n ${KEEP_GOING:-} ]]; then echo "$name FAILED"; return 0; fi
-        tail -n 40 "$L/$name.log" >&2
-        die "$name failed; see log/$name.log"
+        echo "$name FAILED"
+        [[ -n ${KEEP_GOING:-} ]] || tail -n 40 "$L/$name.log" >&2
+        exit 1
     fi
     t1=$(date +%s.%N)
     awk -v n="$name" -v a="$t0" -v b="$t1" 'BEGIN { printf "%s\t%.1f\n", n, b - a }' | tee -a "$L/times.tsv"
     touch "$B/.done/$name"
+}
+# The modules as make's targets. What each needs is in the file deps; one that
+# isn't there needs all before it. All need the tools, of which meson is the last.
+# With SERIAL, one after the other.
+makefile() {
+    local -A deps
+    local m d prev= tools=
+    while IFS=: read -r m d; do deps[$m]=$d; done < <(grep -v '^#' "$data/deps")
+    echo "all:$(printf ' .done/%s' "${modules[@]}")"
+    for m in "${modules[@]}"; do
+        d="$tools ${deps[$m]-$prev}"
+        [[ -z ${SERIAL:-} ]] || d=${prev##* }
+        # shellcheck disable=SC2086
+        echo ".done/$m:$([[ -z ${d// /} ]] || printf ' |'; [[ -z ${d// /} ]] || printf ' .done/%s' $d)"
+        # "+": it is a make, and shares this one's jobs
+        printf '\t+@%s one %s %s\n' "$self" "$1" "$m"
+        prev+=" $m"
+        [[ $m != meson ]] || tools=$prev
+    done
 }
 
 # The compiler: what GCC needs as static libraries that only it uses.
 gcc_lib() { # NAME CONFIGURE-ARGS...
     local n=$1; shift
     "$S/$n/configure" -q --build=$TRIPLE --prefix="$B/gcc-libs" --disable-shared --enable-static "$@"
-    make -j"$JOBS"
-    make install
+    make
+    make_install
 }
 gcc_zstd() {
     cp -a "$S/zstd/lib" .
-    make -C lib -j"$JOBS" PREFIX="$B/gcc-libs" install-static install-includes
+    make -C lib PREFIX="$B/gcc-libs" install-static install-includes
 }
 binutils() {
     "$S/binutils/configure" -q --build=$TRIPLE --prefix="$T" --disable-nls --disable-gdb --disable-gdbserver \
         --disable-gprofng --disable-werror --enable-plugins --enable-deterministic-archives --with-zstd=no
-    make -j"$JOBS"
-    make install
+    make
+    make_install
 }
 gcc_() {
     local g=$B/gcc-libs
@@ -72,8 +96,8 @@ gcc_() {
         --with-isl="$g" --with-zstd="$g" --enable-languages=c,c++ --disable-bootstrap --disable-multilib \
         --disable-nls --enable-checking=release --enable-default-pie
     # the target's libraries are built by the new compiler, by its path
-    make -j"$JOBS" ${VCACHE_DIR:+STAGE_CC_WRAPPER=vcache}
-    make install
+    make ${VCACHE_DIR:+STAGE_CC_WRAPPER=vcache}
+    make_install
     ln -sf gcc "$T/bin/cc"
 }
 build_gcc() {
@@ -86,18 +110,36 @@ build_gcc() {
     module gcc gcc_
 }
 
-do_build() { # SET JOBS
-    JOBS=$2
-    environment
-    failed=
+# make install, one thing at a time: many can't do it otherwise
+make_install() { env -u MAKEFLAGS -u MFLAGS make install "$@"; }
+
+each_module() { # SET
+    modules=()
     build_gcc
-    [[ $1 != kde ]] || { . "$data/kde.sh"; build_kde; }
-    [[ -z $failed ]] || die "failed:$failed"
+    [[ $1 != kde ]] || { kde_environment; build_kde; }
+}
+do_build() { # SET JOBS
+    environment
+    each_module "$1"
+    makefile "$1" > "$B/modules.mk"
+    local run=(-C "$B" -f modules.mk --no-print-directory ${KEEP_GOING:+-k})
+    if [[ $1 == kde ]]; then
+        # ninja takes part in make's jobs only with a make as new as this one
+        make "${run[@]}" -j"$2" .done/make
+        run=(-j"$2" "${run[@]}")
+        "$T/bin/make" "${run[@]}"
+    else
+        make "${run[@]}" -j"$2"
+    fi
+}
+do_one() { # SET NAME
+    unset MAKELEVEL
+    environment
+    only=$2
+    each_module "$1"
 }
 do_run() {
-    JOBS=$(nproc)
     environment
-    . "$data/kde.sh"
     kde_environment
     "$@"
 }
@@ -132,5 +174,5 @@ C
 }
 do_check() {
     check_gcc
-    [[ ! -e $P/bin/kwin_wayland ]] || { . "$data/kde.sh"; check_kde; }
+    [[ ! -e $P/bin/kwin_wayland ]] || check_kde
 }
