@@ -592,6 +592,8 @@ impl StackFileOps for DataFile {
             let file = (*iocb).ki_filp;
             let _writing = Writing::lock(file);
             let fs = fs_of((*file).f_inode);
+            // past the end leaves a hole
+            let hole = (*iocb).ki_pos > c::i_size_read((*file).f_inode);
             let mut done = 0;
             loop {
                 let in_ram = fs.in_ram(content(dentry_of(file)));
@@ -604,7 +606,12 @@ impl StackFileOps for DataFile {
                 match Errno::from_ret(ret as i64) {
                     // Part of it: why not the rest, the next one says
                     None if ret > 0 && c::rust_iov_iter_count(iter) > 0 => done += ret,
-                    None => return done + ret,
+                    None => {
+                        if hole {
+                            content::grown(fs, (*file).f_inode, lower_dentry(dentry_of(file)));
+                        }
+                        return done + ret;
+                    }
                     Some(e) if ram::is_full(e) && (*iocb).ki_flags & c::IOCB_NOWAIT as i32 != 0 =>
                         return if done > 0 { done } else { Errno::EAGAIN.to_errno() as isize },
                     Some(e) if overflowed(file, e) => {}

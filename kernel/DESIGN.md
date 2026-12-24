@@ -286,6 +286,10 @@ microseconds, VM 2:
 | read 1 MiB | 78 | 155 | 76 |
 | fault in each page of a map | 0.04 | 0.23 | 0.04 |
 
+So a write to a hole takes up to 2 MiB of zeros, and lseek(2) says that's data
+(xfstests generic/436, and 285 in part). It's never more than a file's size, but
+one with more than 64 MiB of holes, a disk image say, goes below at once.
+
 ### With little RAM
 
 `kmod-overflow.py`: threads that change files four times as big as the RAM layer

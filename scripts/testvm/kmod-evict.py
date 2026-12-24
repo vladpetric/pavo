@@ -32,6 +32,14 @@ try:
     open("/dev/kmsg", "w").write("kmod-evict: start\n"); r = random.Random(6)
     sh("mount", "-t", "pavofs", "-o", f"rules={top}/rules,size=256M", L, M); os.makedirs(M + "/out/deep"); base = info("Shmem")
 
+    # one that's mostly holes would take 2 MiB in RAM for each byte written
+    for how in ("truncate", "write"):
+        p = M + "/image.o"; fd = os.open(p, os.O_RDWR | os.O_CREAT)
+        if how == "truncate": os.ftruncate(fd, 4 << 30)
+        else: os.pwrite(fd, b"end", (4 << 30) - 3)
+        for i in range(500): os.pwrite(fd, b"%8d" % i, i * (8 << 20) + 5000)
+        for i in range(500): assert os.pread(fd, 9, i * (8 << 20) + 5000) == b"%8d\0" % i
+        s = os.fstat(fd); assert s.st_size == 4 << 30 and s.st_blocks < 8 << 11, s; assert info("Shmem") - base < 16; os.close(fd); os.unlink(p)
     # many, which have to be sorted
     for i in range(30000): put(f"{M}/s{i}.o", b"s" * 100 + b"%d" % i)
     big = r.randbytes(150 * MB)

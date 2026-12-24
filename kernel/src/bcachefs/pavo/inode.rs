@@ -430,6 +430,9 @@ unsafe fn setattr(idmap: RawIdmap, dentry: *mut c::dentry, attr: &mut c::iattr) 
             lower::change(&ram.mnt, d.dentry(), &mut attr)
         });
         refresh(inode);
+        if size && ret.is_ok() {
+            content::grown(fs, inode, lower_dentry(dentry));
+        }
         // a mode is part of an ACL
         acls_changed(inode);
         ret

@@ -420,6 +420,25 @@ unsafe fn copy_xattrs(from: *mut c::dentry, new: *mut c::dentry) -> Result<(), E
     }
 }
 
+/// More of a file than this that's holes isn't for RAM: a write to a hole there
+/// takes a folio as large as the file has room for, up to 2 MiB, of zeros.
+const HOLES: u64 = 64 << 20;
+
+/// @inode has grown, maybe by a hole: it goes below if it has too much of them,
+/// or stays if it can't.
+///
+/// # Safety
+/// @inode is ours, a regular file, held and locked, @lower what's below its
+/// name, and the caller isn't Reading.
+pub(super) unsafe fn grown(fs: &PavoFs, inode: *mut c::inode, lower: *mut c::dentry) {
+    unsafe {
+        let holes = (c::i_size_read(inode) as u64).saturating_sub((*inode).i_blocks as u64 * 512);
+        if holes > HOLES && fs.in_ram(lower) && content_slot(inode).load(Acquire).is_null() && share::object(inode).is_none() {
+            let _ = overflow(fs, inode, lower, false);
+        }
+    }
+}
+
 /// The room left in RAM, in bytes.
 pub(super) fn room(mnt: &LowerMnt) -> u64 {
     room_of(mnt).0
