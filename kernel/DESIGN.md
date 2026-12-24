@@ -344,6 +344,19 @@ both; it was 3.6. The build took 17.4 s before, 16.9 after, and 16.6 on ext4. Th
 checkouts hardly change (4.6 and 4.7 s, to ext4's 3.9 and 4.1): theirs is the
 creating and deleting, in two layers.
 
+### Checkout
+
+Between Linux 6.6 and 6.12 (`bench.sh checkout`), a checkout's extra time is in making
+files, 6 to 8 us each, and in removing them, 4 us. Half of the first was matching the
+name with the rules: 1453 here, and all those of each directory above it tried. Now
+the first and last byte of a rule say of most that it can't match. Seconds, VM 1, 4
+rounds of each, 8 of ext4:
+
+| | ext4 | before | now |
+|---|---|---|---|
+| there | 4.02 | 4.59 | 4.52 |
+| and back | 4.28 | 4.87 | 4.56 |
+
 ### Folios
 
 The tmpfs is mounted with huge=within_size: its folios are as large as the file

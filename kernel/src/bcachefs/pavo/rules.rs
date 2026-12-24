@@ -26,6 +26,10 @@ pub(super) struct Rule {
     dir_only: bool,
     /// It has a slash, and matches paths; else it matches last components
     path:     bool,
+    /// The first byte of what it matches in its directory, or of the name, and
+    /// the last: 0 if that can be any. Most rules are done with by these
+    first:    u8,
+    last:     u8,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -50,6 +54,7 @@ pub(super) fn parse_line(text: &[u8], pos: &mut usize) -> Option<Rule> {
 
     let rule = |start: usize, end: usize, kind| Rule {
         start: start as u32, len: (end - start) as u32, literal: 0, dir: 0, kind, negated: false, dir_only: false, path: true,
+        first: 0, last: 0,
     };
     if start < end && text[start] == b'=' {
         return (start + 1 < end).then(|| rule(start + 1, end, Kind::Tracked));
@@ -90,19 +95,22 @@ pub(super) fn parse_line(text: &[u8], pos: &mut usize) -> Option<Rule> {
     };
     let literal = literal.unwrap_or(pattern.len());
     let dir = pattern[..literal].iter().rposition(|c| *c == b'/').map_or(0, |slash| slash + 1);
-    Some(Rule { literal: literal as u32, dir: dir as u32, negated, dir_only, path, ..rule(start, end, kind) })
+    let first = if dir < literal { pattern[dir] } else { 0 };
+    // but for a "*" alone, which has nothing after it
+    let last = if kind == Kind::Glob || pattern == b"*" { 0 } else { pattern[pattern.len() - 1] };
+    Some(Rule { literal: literal as u32, dir: dir as u32, negated, dir_only, path, first, last, ..rule(start, end, kind) })
 }
 
 /// @order, as long as @rules, made the order that a table finds them in: by
 /// directory, and in one, the last first. A tree has a thousand rules, and a
-/// path few that could be its.
+/// path few that could be its. What's tracked is after all that.
 pub(super) fn sort(text: &[u8], rules: &[Rule], order: &mut [u32]) {
     for (i, o) in order.iter_mut().enumerate() {
         *o = i as u32;
     }
     heapsort(order, |a, b| {
-        let dir = |i: u32| rules[i as usize].dir(text);
-        dir(*a).cmp(dir(*b)).then(b.cmp(a)).is_lt()
+        let key = |i: u32| (rules[i as usize].kind == Kind::Tracked, rules[i as usize].dir(text));
+        key(*a).cmp(&key(*b)).then(b.cmp(a)).is_lt()
     });
 }
 
@@ -226,14 +234,21 @@ impl Rules<'_> {
     /// the last one that does says.
     fn excluded(&self, path: &[u8], name: &[u8], is_dir: bool) -> bool {
         let mut last: Option<u32> = None;
+        let order = &self.order[..self.order.partition_point(|i| self.rules[*i as usize].kind != Kind::Tracked)];
+        let end = path[path.len() - 1];
         // those of the root, then of each directory it's in
         let mut dir = 0;
         loop {
-            let first = self.order.partition_point(|i| self.rules[*i as usize].dir(self.text) < &path[..dir]);
-            for i in &self.order[first..] {
+            let first = order.partition_point(|i| self.rules[*i as usize].dir(self.text) < &path[..dir]);
+            let count = order[first..].partition_point(|i| self.rules[*i as usize].dir(self.text) == &path[..dir]);
+            for i in &order[first..first + count] {
                 let r = &self.rules[*i as usize];
-                if r.dir(self.text) != &path[..dir] || last.is_some_and(|last| last > *i) {
+                if last.is_some_and(|last| last > *i) {
                     break;
+                }
+                let start = if r.path { path[dir] } else { name[0] };
+                if r.first != 0 && r.first != start || r.last != 0 && r.last != end {
+                    continue;
                 }
                 if self.matches(r, path, name, is_dir) {
                     last = Some(*i);
