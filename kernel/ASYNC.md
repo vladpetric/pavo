@@ -80,6 +80,8 @@ By LOG.md's: cycles of git's process, 8 checkouts each (2026-12-25), in millions
 | PAVO | 8,486 | 10,807 | 19,293 | +10% |
 | PAVO, later | 8,472 | 6,366 | 14,838 | -15% |
 
+With all below in place, later the same day: ext4 17,893, PAVO 20,145, later 15,602 (-13%).
+
 It was to go on if that was under 15,500. Before a file kept its number and ctime, git read
 all of them again at the next checkout: 23,400.
 
