@@ -36,8 +36,8 @@ use crate::os::rwsem::RwSem;
 use crate::util::alloc::{kbox_new, kbox_pin_init, KBox, KVmalloc, Vec};
 use crate::util::errno::{errptr_to_result, ret_to_result_void, Errno};
 
-use super::inode::{class_of, content_slot, pin_of, ram_dir_slot};
-use super::rules::{parse_line, sort, Dir, Rule, Rules, TEXT_MAX};
+use super::inode::{class_of, content_slot, groups_of, pin_of, ram_dir_slot};
+use super::rules::{groups, parse_line, sort, Dir, Found, Group, Rule, Rules, TEXT_MAX};
 use super::{lower_dentry, PavoFs};
 
 /// In the inode number of what's in RAM: the two filesystems number theirs
@@ -55,6 +55,7 @@ pub(super) struct Table {
     text:  Vec<u8, KVmalloc>,
     rules: Vec<Rule, KVmalloc>,
     order: Vec<u32, KVmalloc>,
+    groups: Vec<Group, KVmalloc>,
 }
 
 impl Table {
@@ -80,7 +81,7 @@ impl Table {
         };
 
         let mut t = Table { number: 1, text: Vec::with_capacity_in(bytes.len(), KVmalloc)?, rules: Vec::new_in(KVmalloc),
-                            order: Vec::new_in(KVmalloc) };
+                            order: Vec::new_in(KVmalloc), groups: Vec::new_in(KVmalloc) };
         for b in bytes {
             t.text.push(*b)?;
         }
@@ -94,11 +95,14 @@ impl Table {
             t.order.push(0)?;
         }
         sort(&t.text, &t.rules, &mut t.order);
+        let mut all = Vec::new_in(KVmalloc);
+        groups(&t.text, &t.rules, &t.order, |g| all.push(g))?;
+        t.groups = all;
         Ok(t)
     }
 
     fn rules(&self) -> Rules<'_> {
-        Rules { text: &self.text, rules: &self.rules, order: &self.order }
+        Rules { text: &self.text, rules: &self.rules, order: &self.order, groups: &self.groups }
     }
 
     /// Whether it says what @other does.
@@ -122,21 +126,29 @@ impl Table {
     /// # Safety
     /// @dir is ours, live, and @path what it's at, while this table is held.
     unsafe fn ignored(&self, dir: *mut c::inode, path: &[u8], is_dir: bool) -> bool {
-        let known = unsafe { class_of(dir) };
-        let was = known.load(Relaxed);
-        let class = if was >> 2 == self.number {
-            match was & 3 {
+        let (known, groups) = unsafe { (class_of(dir), groups_of(dir)) };
+        let was = known.load(Acquire);
+        let (class, found) = if was >> 3 == self.number {
+            let class = match was & 3 {
                 0 => Dir::Mixed,
                 1 => Dir::Ignored,
                 _ => Dir::Never,
-            }
+            };
+            // they are of the same number: whoever makes another has the lock alone
+            let pair = |i: usize| { let v = groups[i].load(Relaxed); [v as u32, (v >> 32) as u32] };
+            let ([a, b], [c, d]) = (pair(0), pair(1));
+            (class, (was & 4 == 0).then_some([a, b, c, d]))
         } else {
             let slash = path.iter().rposition(|c| *c == b'/').unwrap_or(0);
             let class = self.rules().dir(&path[..slash]);
-            known.store(self.number << 2 | class as u64, Relaxed);
-            class
+            let found: Option<Found> = self.rules().found(&path[..slash]);
+            let [a, b, c, d] = found.unwrap_or_default();
+            groups[0].store(a as u64 | (b as u64) << 32, Relaxed);
+            groups[1].store(c as u64 | (d as u64) << 32, Relaxed);
+            known.store(self.number << 3 | (found.is_none() as u64) << 2 | class as u64, Release);
+            (class, found)
         };
-        self.rules().ignored_in(class, path, is_dir)
+        self.rules().ignored_in(class, found.as_ref(), path, is_dir)
     }
 }
 
@@ -427,12 +439,13 @@ impl Ram {
             }
             let dir = full.len();
             let class = table.rules().dir(&full[..dir - 1]);
+            let found = table.rules().found(&full[..dir - 1]);
             for name in unsafe { names(&self.mnt, ram.as_ptr())? }.iter() {
                 full.truncate(dir);
                 for c in name.name.iter() {
                     full.push(*c)?;
                 }
-                if !table.rules().ignored_in(class, &full, name.is_dir) {
+                if !table.rules().ignored_in(class, found.as_ref(), &full, name.is_dir) {
                     return Ok(true);
                 }
             }

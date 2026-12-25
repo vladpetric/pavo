@@ -367,6 +367,12 @@ rounds of each, 8 of ext4:
 | there | 4.02 | 4.59 | 4.52 |
 | and back | 4.28 | 4.87 | 4.56 |
 
+Then, by cycles (LOG.md): the rules were still a fifth of what PAVO adds. A pattern that
+is any name in a directory, "/DIR/**/NAME", is matched as a name is, and a directory's inode
+remembers which rules are for names in it. They went from 490 million cycles to 114, and
+all that PAVO adds from 2,628 to 2,328, of ext4's 17,300. The rest is in no one place: an
+inode and a dentry of ours for each below, made, looked up, locked and freed.
+
 ### Folios
 
 The tmpfs is mounted with huge=within_size: its folios are as large as the file

@@ -51,6 +51,8 @@ pub(crate) struct PavoInode<St = Live> {
     /// Of a directory, what the table of ignored names says of its path, and
     /// that table's number: ram.rs's
     class:   AtomicU64,
+    /// And the rules that names in it are matched with, by the same table
+    groups:  [AtomicU64; 2],
     /// Shared mappings to write to, being made or kept from it: content.rs's
     maps:    content::Maps,
     /// Its data, if other files have the same: share.rs's
@@ -78,6 +80,14 @@ pub(super) fn exit(q: &Quiesced<'_>) {
 /// @inode is one of ours: held, or read under RCU, which frees both.
 pub(super) unsafe fn lower_inode(inode: *mut c::inode) -> *mut c::inode {
     unsafe { (*inode.cast::<PavoInode>()).lower.load(Acquire) }
+}
+
+/// PavoInode's groups.
+///
+/// # Safety
+/// @inode is one of ours, live for 'a.
+pub(super) unsafe fn groups_of<'a>(inode: *mut c::inode) -> &'a [AtomicU64; 2] {
+    unsafe { &(*inode.cast::<PavoInode>()).groups }
 }
 
 /// PavoInode's class.
@@ -197,6 +207,7 @@ impl PavoInode {
             content: content::Slot::new(null_mut()),
             pin: AtomicUsize::new(ram::NOWHERE),
             class: AtomicU64::new(0),
+            groups: [AtomicU64::new(0), AtomicU64::new(0)],
             maps: content::Maps::new(),
             share: Share::new(),
         }? Errno)) else {

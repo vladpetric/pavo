@@ -15,7 +15,7 @@ use rules::{parse_line, Rules, TEXT_MAX};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-fn parse(text: &[u8]) -> (Vec<rules::Rule>, Vec<u32>) {
+fn parse(text: &[u8]) -> (Vec<rules::Rule>, Vec<u32>, Vec<rules::Group>) {
     assert!(text.len() <= TEXT_MAX);
     let (mut pos, mut rules) = (0, vec![]);
     while pos < text.len() {
@@ -23,12 +23,14 @@ fn parse(text: &[u8]) -> (Vec<rules::Rule>, Vec<u32>) {
     }
     let mut order = vec![0; rules.len()];
     rules::sort(text, &rules, &mut order);
-    (rules, order)
+    let mut groups = vec![];
+    rules::groups(text, &rules, &order, |g| Ok::<_, ()>(groups.push(g))).unwrap();
+    (rules, order, groups)
 }
 
 fn is_ignored(text: &[u8], path: &[u8], is_dir: bool) -> bool {
-    let (rules, order) = parse(text);
-    Rules { text, rules: &rules, order: &order }.ignored(path, is_dir)
+    let (rules, order, groups) = parse(text);
+    Rules { text, rules: &rules, order: &order, groups: &groups }.ignored(path, is_dir)
 }
 
 struct Rng(u64);
@@ -53,6 +55,13 @@ fn pattern(r: &mut Rng) -> String {
     ];
     let mut s = String::new();
     s += r.pick(&["", "", "", "!", "/", "!/", "\\!", "\\#"]);
+    // as a .gitignore in a directory is written for the root
+    if r.below(2) == 0 {
+        for _ in 0..1 + r.below(4) {
+            s += r.pick(&["a/", "a/", "b/", "ab/", "a-b/", "./", ".o/"]);
+        }
+        s += r.pick(&["**/", "**/", ""]);
+    }
     for _ in 0..1 + r.below(5) {
         s += r.pick(PIECES);
     }
@@ -63,7 +72,10 @@ fn path(r: &mut Rng) -> String {
     let name = |r: &mut Rng| (0..1 + r.below(3)).map(|_| r.pick(&["a", "b", ".", ".o", "ab", "*", "-", "!", " ", "["]))
         .collect::<String>();
     loop {
-        let p = (0..1 + r.below(4)).map(|_| name(r)).collect::<Vec<_>>().join("/");
+        let p = (0..1 + r.below(6)).map(|_| match r.below(2) {
+            0 => ["a", "a", "b", "ab", "a-b"][r.below(5)].to_string(),
+            _ => name(r),
+        }).collect::<Vec<_>>().join("/");
         if !p.split('/').any(|c| c == "." || c == "..") {
             return p;
         }
@@ -73,12 +85,12 @@ fn path(r: &mut Rng) -> String {
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--table") {
         let table = std::fs::read(std::env::args().nth(2).expect("a table")).unwrap();
-        let (rules, order) = parse(&table);
+        let (rules, order, groups) = parse(&table);
         let mut paths = vec![];
         std::io::Read::read_to_end(&mut std::io::stdin(), &mut paths).unwrap();
         for p in paths.split(|c| *c == 0).filter(|p| !p.is_empty()) {
             let is_dir = p.ends_with(b"/");
-            if (Rules { text: &table, rules: &rules, order: &order }).ignored(p.strip_suffix(b"/").unwrap_or(p), is_dir) {
+            if (Rules { text: &table, rules: &rules, order: &order, groups: &groups }).ignored(p.strip_suffix(b"/").unwrap_or(p), is_dir) {
                 std::io::stdout().write_all(&[p, b"\0"].concat()).unwrap();
             }
         }
@@ -100,7 +112,7 @@ fn main() {
     let (mut asked, mut ignored, mut wrong) = (0, 0, 0);
     let mut r = Rng(seed as u64 * 0x9e37_79b9 + 1);
     for _ in 0..rounds {
-        let text = (0..1 + r.below(5)).map(|_| pattern(&mut r) + "\n").collect::<String>();
+        let text = (0..1 + [5, 5, 40][r.below(3)] * r.below(5) / 5).map(|_| pattern(&mut r) + "\n").collect::<String>();
                 // git looks whether it's a directory; what doesn't exist is a file
         let work = dir.join("work");
         std::fs::create_dir(&work).unwrap();
@@ -137,8 +149,25 @@ fn main() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
     tracked();
+    deep();
     println!("{asked} paths, {ignored} ignored, {wrong} wrong");
     std::process::exit((wrong != 0 || ignored * 10 < asked) as i32);
+}
+
+/// More directories with rules on the way than an inode remembers.
+fn deep() {
+    let dirs = ["a", "b", "c", "d", "e", "f", "g"];
+    let mut table = String::from("t0\n");
+    for n in 1..=dirs.len() {
+        table += &format!("/{}/**/t{n}\n/{}/u{n}\n", dirs[..n].join("/"), dirs[..n].join("/"));
+    }
+    for depth in 0..=dirs.len() {
+        for n in 0..=dirs.len() {
+            let at = |name: String| [&dirs[..depth].iter().map(|d| d.to_string()).collect::<Vec<_>>()[..], &[name]].concat().join("/");
+            assert!(is_ignored(table.as_bytes(), at(format!("t{n}")).as_bytes(), false) == (n <= depth), "t{n} at {depth}");
+            assert!(is_ignored(table.as_bytes(), at(format!("u{n}")).as_bytes(), false) == (n == depth && n > 0), "u{n} at {depth}");
+        }
+    }
 }
 
 /// What git has no notion of: the table's "=" lines, and .git.

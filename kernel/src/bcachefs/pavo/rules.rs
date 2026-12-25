@@ -21,6 +21,9 @@ pub(super) struct Rule {
     literal:  u32,
     /// Of those, up to the last slash: the directory all that it matches is in
     dir:      u32,
+    /// Where what's matched with begins: at the name, if that is all there is
+    /// after "DIR/**/", which is any name in DIR
+    tail:     u32,
     kind:     Kind,
     negated:  bool,
     dir_only: bool,
@@ -53,7 +56,7 @@ pub(super) fn parse_line(text: &[u8], pos: &mut usize) -> Option<Rule> {
     *pos = end + 1;
 
     let rule = |start: usize, end: usize, kind| Rule {
-        start: start as u32, len: (end - start) as u32, literal: 0, dir: 0, kind, negated: false, dir_only: false, path: true,
+        start: start as u32, len: (end - start) as u32, literal: 0, dir: 0, tail: 0, kind, negated: false, dir_only: false, path: true,
         first: 0, last: 0,
     };
     if start < end && text[start] == b'=' {
@@ -83,7 +86,15 @@ pub(super) fn parse_line(text: &[u8], pos: &mut usize) -> Option<Rule> {
         return None;
     }
 
-    let pattern = &text[start..end];
+    let whole = &text[start..end];
+    let mut dir = whole.iter().position(|c| matches!(c, b'*' | b'?' | b'[' | b'\\')).unwrap_or(whole.len());
+    dir = whole[..dir].iter().rposition(|c| *c == b'/').map_or(0, |slash| slash + 1);
+    let tail = match whole[dir..].strip_prefix(b"**/") {
+        Some(name) if path && !name.is_empty() && !name.contains(&b'/') => dir + 3,
+        _ => 0,
+    };
+    let path = path && tail == 0;
+    let pattern = &whole[tail..];
     let literal = pattern.iter().position(|c| matches!(c, b'*' | b'?' | b'[' | b'\\'));
     let wild = |s: &[u8]| s.iter().any(|c| matches!(c, b'*' | b'?' | b'[' | b'\\'));
     let kind = if !wild(pattern) {
@@ -94,11 +105,11 @@ pub(super) fn parse_line(text: &[u8], pos: &mut usize) -> Option<Rule> {
         Kind::Glob
     };
     let literal = literal.unwrap_or(pattern.len());
-    let dir = pattern[..literal].iter().rposition(|c| *c == b'/').map_or(0, |slash| slash + 1);
-    let first = if dir < literal { pattern[dir] } else { 0 };
+    let at = if path { dir } else { 0 };
+    let first = if at < literal { pattern[at] } else { 0 };
     // but for a "*" alone, which has nothing after it
     let last = if kind == Kind::Glob || pattern == b"*" { 0 } else { pattern[pattern.len() - 1] };
-    Some(Rule { literal: literal as u32, dir: dir as u32, negated, dir_only, path, first, last, ..rule(start, end, kind) })
+    Some(Rule { literal: literal as u32, dir: dir as u32, tail: tail as u32, negated, dir_only, path, first, last, ..rule(start, end, kind) })
 }
 
 /// @order, as long as @rules, made the order that a table finds them in: by
@@ -163,6 +174,31 @@ fn without_trailing_spaces(line: &[u8]) -> usize {
     end
 }
 
+/// The rules of one directory: from @first in the order, @count.
+#[derive(Clone, Copy)]
+pub(super) struct Group {
+    first: u32,
+    count: u32,
+}
+
+/// @f called with each group of @order, which sort() has made, in that order.
+pub(super) fn groups<E>(text: &[u8], rules: &[Rule], order: &[u32], mut f: impl FnMut(Group) -> Result<(), E>) -> Result<(), E> {
+    let live = order.partition_point(|i| rules[*i as usize].kind != Kind::Tracked);
+    let dir = |at: usize| rules[order[at] as usize].dir(text);
+    let mut first = 0;
+    for at in 1..=live {
+        if at == live || dir(at) != dir(first) {
+            f(Group { first: first as u32, count: (at - first) as u32 })?;
+            first = at;
+        }
+    }
+    Ok(())
+}
+
+/// The groups that names in some directory are matched with, the outermost
+/// first, by number, one more: 0 is none. What a directory's inode remembers.
+pub(super) type Found = [u32; 4];
+
 /// What a directory's path says of all that's in it.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Dir {
@@ -186,11 +222,38 @@ pub(super) struct Rules<'a> {
     pub(super) rules: &'a [Rule],
     /// sort()'s
     pub(super) order: &'a [u32],
+    /// groups()'s
+    pub(super) groups: &'a [Group],
 }
 
 impl Rules<'_> {
     fn pattern(&self, r: &Rule) -> &[u8] {
-        &self.text[r.start as usize..][..r.len as usize]
+        &self.text[r.start as usize..][..r.len as usize][r.tail as usize..]
+    }
+
+    /// Those that names in the directory @dir are matched with. None if there are
+    /// more than fit.
+    pub(super) fn found(&self, dir: &[u8]) -> Option<Found> {
+        let mut found = Found::default();
+        let mut n = 0;
+        let mut add = |is: &dyn Fn(&[u8]) -> core::cmp::Ordering| -> Option<()> {
+            let dir_of = |g: &Group| self.rules[self.order[g.first as usize] as usize].dir(self.text);
+            if let Ok(g) = self.groups.binary_search_by(|g| is(dir_of(g))) {
+                *found.get_mut(n)? = g as u32 + 1;
+                n += 1;
+            }
+            Some(())
+        };
+        // the root's, and then of each directory on the way, with its slash: that
+        // of the last one isn't there
+        add(&|d| d.cmp(b""))?;
+        for end in (0..dir.len()).filter(|i| dir[*i] == b'/') {
+            add(&|d| d.cmp(&dir[..end + 1]))?;
+        }
+        if !dir.is_empty() {
+            add(&|d| d.iter().cmp(dir.iter().chain(b"/")))?;
+        }
+        Some(found)
     }
 
     /// Whether what's at @path is ignored: relative to the root, with no
@@ -199,17 +262,18 @@ impl Rules<'_> {
     #[allow(dead_code)] // the test's: the module remembers what dir() says
     pub(super) fn ignored(&self, path: &[u8], is_dir: bool) -> bool {
         let dir = path.iter().rposition(|c| *c == b'/').map_or(&path[..0], |slash| &path[..slash]);
-        self.ignored_in(self.dir(dir), path, is_dir)
+        self.ignored_in(self.dir(dir), self.found(dir).as_ref(), path, is_dir)
     }
 
-    /// ignored(), @path being in a directory of which dir() says @dir.
-    pub(super) fn ignored_in(&self, dir: Dir, path: &[u8], is_dir: bool) -> bool {
+    /// ignored(), @path being in a directory of which dir() says @dir, and
+    /// found() @found.
+    pub(super) fn ignored_in(&self, dir: Dir, found: Option<&Found>, path: &[u8], is_dir: bool) -> bool {
         let start = path.iter().rposition(|c| *c == b'/').map_or(0, |slash| slash + 1);
         let name = &path[start..];
         if dir == Dir::Never || name.is_empty() || never(name, start == 0) {
             return false;
         }
-        (dir == Dir::Ignored || self.excluded(path, name, is_dir)) && !self.tracked(path)
+        (dir == Dir::Ignored || self.excluded(found, path, name, is_dir)) && !self.tracked(path)
     }
 
     /// What the directory @path says of what's in it.
@@ -222,7 +286,7 @@ impl Rules<'_> {
             if never(name, start == 0) {
                 return Dir::Never;
             }
-            if all == Dir::Mixed && self.excluded(&path[..end], name, true) {
+            if all == Dir::Mixed && self.excluded(self.found(&path[..start.saturating_sub(1)]).as_ref(), &path[..end], name, true) {
                 all = Dir::Ignored;
             }
             start = end + 1;
@@ -231,33 +295,40 @@ impl Rules<'_> {
     }
 
     /// By a pattern that matches @path itself, whose last component is @name:
-    /// the last one that does says.
-    fn excluded(&self, path: &[u8], name: &[u8], is_dir: bool) -> bool {
+    /// the last one that does says. @found: its directory's, or all.
+    fn excluded(&self, found: Option<&Found>, path: &[u8], name: &[u8], is_dir: bool) -> bool {
         let mut last: Option<u32> = None;
-        let order = &self.order[..self.order.partition_point(|i| self.rules[*i as usize].kind != Kind::Tracked)];
-        let end = path[path.len() - 1];
-        // those of the root, then of each directory it's in
-        let mut dir = 0;
-        loop {
-            let first = order.partition_point(|i| self.rules[*i as usize].dir(self.text) < &path[..dir]);
-            let count = order[first..].partition_point(|i| self.rules[*i as usize].dir(self.text) == &path[..dir]);
-            for i in &order[first..first + count] {
-                let r = &self.rules[*i as usize];
-                if last.is_some_and(|last| last > *i) {
-                    break;
+        match found {
+            Some(found) => for g in found.iter().take_while(|g| **g != 0) {
+                self.last_in(&self.groups[*g as usize - 1], path, name, is_dir, &mut last);
+            },
+            None => for g in self.groups {
+                if path.starts_with(self.rules[self.order[g.first as usize] as usize].dir(self.text)) {
+                    self.last_in(g, path, name, is_dir, &mut last);
                 }
-                let start = if r.path { path[dir] } else { name[0] };
-                if r.first != 0 && r.first != start || r.last != 0 && r.last != end {
-                    continue;
-                }
-                if self.matches(r, path, name, is_dir) {
-                    last = Some(*i);
-                    break;
-                }
+            },
+        }
+        last.is_some_and(|i| !self.rules[i as usize].negated)
+    }
+
+    /// The last rule of @g that matches made @last, if it's later. @path is in its
+    /// directory.
+    fn last_in(&self, g: &Group, path: &[u8], name: &[u8], is_dir: bool, last: &mut Option<u32>) {
+        let order = &self.order[g.first as usize..][..g.count as usize];
+        let dir = self.rules[order[0] as usize].dir as usize;
+        let (start, first, end) = (path[dir], name[0], name[name.len() - 1]);
+        for i in order {
+            let r = &self.rules[*i as usize];
+            if last.is_some_and(|last| last > *i) {
+                return;
             }
-            match path[dir..].iter().position(|c| *c == b'/') {
-                Some(slash) => dir += slash + 1,
-                None => return last.is_some_and(|i| !self.rules[i as usize].negated),
+            let begins = if r.path { start } else { first };
+            if r.first != 0 && r.first != begins || r.last != 0 && r.last != end {
+                continue;
+            }
+            if self.matches(r, path, name, is_dir) {
+                *last = Some(*i);
+                return;
             }
         }
     }
