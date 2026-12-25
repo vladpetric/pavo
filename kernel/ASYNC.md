@@ -28,8 +28,13 @@ and then go below: what they promise is what they promised.
 - **A file removed** below is gone for everyone at once: a name in a table, by directory,
   that lookup and readdir ask. The queue removes it below. So for the first time a name can
   be in both: removed below, not yet, and made again in RAM. RAM is asked first.
-- **All else empties the queue first**, and goes below directly: directories removed or moved,
-  links. Few of a checkout's changes are any of these.
+- **All else** goes below directly: directories, links, renames. What such an op needs done
+  first it does by itself, under the locks it has: a removed name out of its way, a directory
+  that has to be empty, room on the disk.
+- **Nobody waits for the queue who has a lock**, or the table of rules. fsync(2), sync(2), a
+  listing that begins and an unmount do wait, and have none. The first design let an op wait
+  and lent its locks to the queue; but a third op may have a directory that the queue needs,
+  and wait for the one that was lent. xfstests' generic/011 hung so.
 - **Order.** The queue is applied in the order of the changes. A new directory isn't in
   it, and is there before what came earlier: a crash may show it.
 
@@ -53,6 +58,10 @@ Each found or shown by a test (scripts/testvm/kmod-queue.py, kmod-later.py):
   refused.
 - **Listings.** What moves while a directory is listed could be missed: a listing that begins
   has the queue emptied first, if anything in that directory waits.
+- **What a file is given.** ext4 has less room for xattrs than RAM: with the first one, or an
+  ACL, its contents go below at once. chattr(1) waits till it's there, and so for all that
+  waits in a directory. In a directory that's encrypted or synchronous nothing waits. It's
+  made below in its own directory, which gives it the quota and the policy a link needs.
 - **How far behind**: half a second, unless somebody waits.
 
 After a power cut (kmod-later.py: a disk with only what was flushed) what was synced is
