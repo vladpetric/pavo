@@ -36,11 +36,16 @@ impl SuperOps for PavoFs {
         }
         if let Some(q) = &self.queue {
             q.drain(&[]);
+            q.failed()?;
         }
         self.lower.sync()
     }
 
     fn statfs(&self, dentry: Dentry<'_, PavoInode>, buf: &mut c::kstatfs) -> Result<(), Errno> {
+        // what's gone takes no room
+        if let Some(q) = &self.queue {
+            q.make_room(&[]);
+        }
         let path = {
             let below = unsafe { lower_dentry(dentry.as_ptr()) };
             // one size for all of it, the disk's

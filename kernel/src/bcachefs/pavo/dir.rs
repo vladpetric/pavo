@@ -4,6 +4,7 @@
 
 use core::ffi::CStr;
 use core::ptr::{null_mut, NonNull};
+use core::sync::atomic::Ordering::*;
 
 use cstruct_macros::vtable;
 
@@ -20,7 +21,9 @@ use crate::posix::mode::umode_t;
 use crate::types::CStatic;
 use crate::util::errno::Errno;
 
-use super::inode::{refresh, PavoInode, StackInodeOps};
+use super::inode::{later_of, lower_inode, refresh, PavoInode, StackInodeOps};
+use super::content::content_inode;
+use super::queue::{TO_GO, TO_SETTLE};
 use super::ram::{self, ram_dir, Home, PathBuf, Table};
 use super::{content, file, fs_of, lower_dentry, PavoFs};
 
@@ -98,7 +101,7 @@ unsafe fn make(dir: *mut c::inode, dentry: *mut c::dentry, is_dir: bool, later: 
         let mut home = fs.place(table.as_deref(), dentry, is_dir)?;
         let mut queued = false;
         if let (Some(q), Some(ram)) = (&fs.queue, &fs.ram) && !fs.in_ram(home.dir) {
-            if later && let Ok(dir) = ram.dir_for(dir, home.dir) {
+            if later && q.has_room(fs) && let Ok(dir) = ram.dir_for(dir, home.dir) {
                 home = Home { mnt: &ram.mnt, dir };
                 queued = true;
             } else if q.is_gone(dir, ram::name_bytes(dentry)) {
@@ -110,11 +113,16 @@ unsafe fn make(dir: *mut c::inode, dentry: *mut c::dentry, is_dir: bool, later: 
         let below = fs.below((*dentry).d_parent);
         let lower = match make_in(home) {
             // the disk is behind the RAM
-            Err(e) if ram::is_full(e) && home.dir != below.dir => make_in(below)?,
+            Err(e) if ram::is_full(e) && home.dir != below.dir => make_in(below),
+            r => r,
+        };
+        let lower = match lower {
+            Err(e) if ram::is_full(e) && fs.queue.as_ref().is_some_and(|q| q.make_room(&[dir])) => make_in(below)?,
             r => r?,
         };
         finish(dir, dentry, lower)?;
         if queued && fs.in_ram(lower_dentry(dentry)) {
+            later_of((*dentry).d_inode).store(TO_SETTLE, Release);
             fs.queue.as_ref().expect("a queue").made(dentry)?;
         }
         touched(fs, dentry);
@@ -154,6 +162,20 @@ fn vfs_ptr(inode: &PavoInode) -> *mut c::inode {
     core::ptr::from_ref(inode).cast_mut().cast()
 }
 
+/// @inode, whose one name in @dir the queue removes below, is what it will be.
+///
+/// # Safety
+/// remove()'s.
+unsafe fn gone(dir: *mut c::inode, inode: *mut c::inode) {
+    unsafe {
+        later_of(inode).store(TO_GO, Release);
+        c::rust_pavo_changed(content_inode(inode), false);
+        c::rust_pavo_changed(lower_inode(dir), true);
+        refresh(inode);
+        refresh(dir);
+    }
+}
+
 /// # Safety
 /// An op's: both ours, @dir and @dentry's inode locked.
 unsafe fn remove(dir: *mut c::inode, dentry: *mut c::dentry, is_dir: bool) -> Result<(), Errno> {
@@ -167,15 +189,16 @@ unsafe fn remove(dir: *mut c::inode, dentry: *mut c::dentry, is_dir: bool) -> Re
                         return Err(Errno::ENOTEMPTY);
                     }
                     ram::remove_dir(fs, inode)?;
-                    q.remove(dentry, true)?;
-                    c::clear_nlink(inode);
-                    refresh(dir);
-                    return Ok(());
+                    if q.remove(dentry, true).is_ok() {
+                        gone(dir, inode);
+                        return Ok(());
+                    }
+                    q.drain(&[dir, inode]);
                 }
             } else if !fs.in_ram(victim) && (*inode).i_mode as u32 & c::S_IFMT == c::S_IFREG && (*inode).__bindgen_anon_1.i_nlink == 1 &&
                 q.remove(dentry, false).is_ok()
             {
-                c::clear_nlink(inode);
+                gone(dir, inode);
                 ram::name_gone(fs, inode);
                 touched(fs, dentry);
                 return Ok(());

@@ -44,6 +44,7 @@ try:
         at = "a" if os.path.exists(M + "/a") else "b"
         # and one more, made when nothing moves
         os.close(os.open("last.t", os.O_CREAT | os.O_WRONLY, dir_fd=d))
+        os.fsync(d) # below after this, with -o later
         names = os.listdir(f"{M}/{at}/sub")
         seen[at] += 1
         below = set(os.listdir(f"{L}/{at}/sub"))

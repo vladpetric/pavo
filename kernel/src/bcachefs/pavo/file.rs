@@ -31,7 +31,8 @@ use crate::util::errno::{Errno, errptr_to_result, loff_to_result, ret_to_result_
 use crate::util::ffi::{c_char, c_long, c_void};
 
 use super::content::{self, content, content_inode, Reading};
-use super::inode::{maps_of, refresh};
+use super::inode::{later_of, maps_of, refresh};
+use super::queue::TO_SETTLE;
 use super::ram::{self, ram_dir};
 use super::{fs_of, lower_dentry, share};
 
@@ -248,6 +249,11 @@ unsafe fn dentry_of(file: *mut c::file) -> *mut c::dentry {
 unsafe fn overflowed(file: *mut c::file, e: Errno) -> bool {
     if ram::is_full(e) {
         share::full();
+        // it may be what's gone, and still below, that takes the room there
+        let inode = unsafe { (*file).f_inode };
+        if let Some(q) = &unsafe { fs_of(inode) }.queue && q.make_room(&[inode]) {
+            return true;
+        }
     }
     ram::is_full(e) && unsafe { content::overflow(fs_of((*file).f_inode), (*file).f_inode, lower_dentry(dentry_of(file)), false) }.is_ok()
 }
@@ -360,6 +366,15 @@ crate::vfs_ops! {
             if (*file).f_mode & c::FMODE_WRITE != 0 && is_reg(file) {
                 share::own((*file).f_inode, dentry_of(file), false)?;
             }
+            // Only one that's open so can have a mapping that's written to: that
+            // keeps it where it is, and msync(2) is told to the file below alone,
+            // of which it promises that it's there. So one that's to settle does
+            // first
+            let both = c::FMODE_READ | c::FMODE_WRITE;
+            let inode = (*file).f_inode;
+            if (*file).f_mode & both == both && is_reg(file) && later_of(inode).load(Acquire) == TO_SETTLE {
+                fs_of(inode).queue.as_ref().expect("a queue").settle_now(dentry_of(file))?;
+            }
             if can_wait(file) { Ok(()) } else { give(file, open_below(file)?) }
         }
     };
@@ -380,8 +395,15 @@ crate::vfs_ops! {
     fn fsync(file: *mut c::file, start: i64, end: i64, datasync: i32) -> Result<(), Errno>
     {
         unsafe {
-            if let Some(q) = &fs_of((*file).f_inode).queue {
-                q.drain(&[]);
+            let inode = (*file).f_inode;
+            let fs = fs_of(inode);
+            if let Some(q) = &fs.queue {
+                // one that's ignored, and in RAM, needs nothing else to be below
+                let in_ram = is_reg(file) && fs.in_ram(lower_dentry(dentry_of(file)));
+                if !in_ram || later_of(inode).load(Acquire) == TO_SETTLE {
+                    q.drain(&[]);
+                    q.failed()?;
+                }
             }
             let real = real(file)?;
             let _mounter = as_mounter(file);
@@ -442,6 +464,9 @@ impl StackFileOps for DirFile {
         unsafe {
             let real = real(file)?;
             let fs = fs_of((*file).f_inode);
+            if (*ctx).pos == 0 && fs.queue.as_ref().is_some_and(|q| !q.before_listing((*file).f_inode)) {
+                return Err(Errno::ENOENT);
+            }
             let _mounter = as_mounter(file);
             let below = lower_dentry(crate::os::file::File::from_raw(file).dentry());
             let (in_ram, part) = (fs.in_ram(below), ram_dir((*file).f_inode));
@@ -605,6 +630,10 @@ impl StackFileOps for DataFile {
             let file = (*iocb).ki_filp;
             let _writing = Writing::lock(file);
             let fs = fs_of((*file).f_inode);
+            let end = (*iocb).ki_pos.saturating_add(c::rust_iov_iter_count(iter) as i64);
+            if let Err(e) = content::cap(fs, (*file).f_inode, lower_dentry(dentry_of(file)), end) {
+                return e.to_errno() as isize;
+            }
             // past the end leaves a hole
             let hole = (*iocb).ki_pos > c::i_size_read((*file).f_inode);
             let mut done = 0;
@@ -614,6 +643,9 @@ impl StackFileOps for DataFile {
                     c::backing_file_write_iter(real, iter, iocb, (*iocb).ki_flags, &mut ctx(file))
                 }));
                 if !in_ram {
+                    if let (Some(e), Some(q)) = (Errno::from_ret(ret as i64), &fs.queue) && ram::is_full(e) && q.make_room(&[(*file).f_inode]) {
+                        continue;
+                    }
                     return if ret < 0 && done > 0 { done } else { done + ret };
                 }
                 match Errno::from_ret(ret as i64) {
@@ -661,6 +693,10 @@ impl StackFileOps for DataFile {
     {
         unsafe {
             let _writing = Writing::lock(file);
+            let end = (*pos).saturating_add(len as i64);
+            if let Err(e) = content::cap(fs_of((*file).f_inode), (*file).f_inode, lower_dentry(dentry_of(file)), end) {
+                return e.to_errno() as isize;
+            }
             loop {
                 let ret = ret_len(real(file).map(|real| {
                     let mut iocb = sync_kiocb(file, *pos);
@@ -739,6 +775,7 @@ impl StackFileOps for DataFile {
         unsafe {
             let _writing = Writing::lock(file);
             ret_to_result_void(c::file_remove_privs(file))?;
+            content::cap(fs_of((*file).f_inode), (*file).f_inode, lower_dentry(dentry_of(file)), offset.saturating_add(len))?;
             loop {
                 let ret = {
                     let real = real(file)?;
@@ -812,6 +849,8 @@ unsafe fn write_range<R>(file_in: *mut c::file, file_out: *mut c::file, modifies
         if modifies {
             ret_to_result_void(c::file_remove_privs(file_out))?;
         }
+        // it's not said how much, here
+        content::cap(fs_of((*file_out).f_inode), (*file_out).f_inode, lower_dentry(dentry_of(file_out)), i64::MAX)?;
         loop {
             let ret = {
                 let _reading = Reading::start();

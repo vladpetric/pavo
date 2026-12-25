@@ -1042,12 +1042,17 @@ u32 rust_pavo_random(void)
 
 /*
  * A file that was made in RAM keeps the number it had there when it's below: git
- * would read one again that has another. 0 if @inode has none but its own.
+ * would read one again that has another. 0 if @inode has none but its own: nor
+ * if it's a copy of one that has, xattrs and all.
  */
+struct pavo_ino {
+	__le64 kept, below;
+};
+
 u64 rust_pavo_ino(struct inode *inode)
 {
 	struct dentry *dentry;
-	__le64 ino;
+	struct pavo_ino v;
 	int len;
 
 	if (!S_ISREG(inode->i_mode) || !(inode->i_opflags & IOP_XATTR))
@@ -1055,25 +1060,45 @@ u64 rust_pavo_ino(struct inode *inode)
 	dentry = d_find_any_alias(inode);
 	if (!dentry)
 		return 0;
-	len = __vfs_getxattr(dentry, inode, "trusted.pavo.ino", &ino, sizeof(ino));
+	len = __vfs_getxattr(dentry, inode, "trusted.pavo.ino", &v, sizeof(v));
 	dput(dentry);
-	return len == sizeof(ino) ? le64_to_cpu(ino) : 0;
+	return len == sizeof(v) && le64_to_cpu(v.below) == inode->i_ino ? le64_to_cpu(v.kept) : 0;
 }
 
 int rust_pavo_keep_ino(struct dentry *dentry, u64 ino)
 {
-	__le64 v = cpu_to_le64(ino);
+	struct pavo_ino v = { cpu_to_le64(ino), cpu_to_le64(d_inode(dentry)->i_ino) };
 
 	return vfs_setxattr(&nop_mnt_idmap, dentry, "trusted.pavo.ino", &v, sizeof(v), 0);
 }
 
-/* As when it was in RAM: moving it below isn't a change that anybody made */
-void rust_pavo_set_ctime(struct inode *inode, struct timespec64 ctime)
+/* What a queue does below isn't a change that anybody made: it was made before */
+void rust_pavo_set_times(struct inode *inode, struct timespec64 mtime, struct timespec64 ctime)
 {
+	struct timespec64 m = inode_get_mtime(inode), c = inode_get_ctime(inode);
+
+	if (timespec64_equal(&m, &mtime) && timespec64_equal(&c, &ctime))
+		return;
 	inode_lock_nested(inode, I_MUTEX_NONDIR2);
+	inode_set_mtime_to_ts(inode, mtime);
 	inode_set_ctime_to_ts(inode, ctime);
 	inode_unlock(inode);
 	mark_inode_dirty(inode);
+}
+
+/*
+ * @inode, below, as if a name in it (@dir), or its own, was removed now: which it
+ * is later, and that writes it
+ */
+void rust_pavo_changed(struct inode *inode, bool dir)
+{
+	struct timespec64 now = current_time(inode);
+
+	inode_lock_nested(inode, I_MUTEX_NONDIR2);
+	inode_set_ctime_to_ts(inode, now);
+	if (dir)
+		inode_set_mtime_to_ts(inode, now);
+	inode_unlock(inode);
 }
 
 /*
@@ -1098,6 +1123,23 @@ bool rust_pavo_queue_empty(struct pavo_queue *q)
 bool rust_pavo_queue_hurried(struct pavo_queue *q)
 {
 	return atomic_read(&q->waiting) || READ_ONCE(q->stop);
+}
+
+bool rust_pavo_queue_stops(struct pavo_queue *q)
+{
+	return READ_ONCE(q->stop);
+}
+
+/*
+ * @f, with @dir, that's locked shared for a listing, unlocked meanwhile: whether
+ * it's still there
+ */
+bool rust_pavo_unlisted(struct inode *dir, void (*f)(void *arg), void *arg)
+{
+	inode_unlock_shared(dir);
+	f(arg);
+	inode_lock_shared(dir);
+	return !IS_DEADDIR(dir);
 }
 
 /* For @ms, or till somebody waits: by the queue's thread */
@@ -1149,6 +1191,9 @@ void rust_pavo_queue_stop(struct pavo_queue *q)
 {
 	WRITE_ONCE(q->stop, true);
 	wake_up_all(&q->work);
+	/* what a kthread that is to stop does may be cut short */
+	atomic_inc(&q->waiting);
+	wait_event(q->done, rust_pavo_queue_empty(q));
 	kthread_stop(q->thread);
 	kfree(q);
 }

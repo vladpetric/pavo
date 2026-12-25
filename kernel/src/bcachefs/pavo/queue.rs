@@ -11,7 +11,7 @@
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicUsize, Ordering::*};
 
 use crate::c;
 use crate::locking::{Locked, Mutex};
@@ -22,15 +22,44 @@ use crate::util::errno::Errno;
 
 use pin_init::{pin_data, pin_init};
 
-use super::inode::refresh;
 use super::ram::{self, warn};
-use super::{content, fs_of, lower_dentry};
+use super::inode::{lower_inode, pending_of, refresh};
+use super::ram::ram_dir;
+use super::{content, fs_of, lower_dentry, PavoFs};
+
+/// An inode's later: it's in RAM, and is to be below; or below, and is to go.
+pub(super) const TO_SETTLE: u8 = 1;
+pub(super) const TO_GO: u8 = 2;
 
 enum Op {
     /// A dentry of ours, held, made in RAM
-    Made(LowerRef),
+    Made(LowerRef, InDir),
+    /// One that couldn't settle
+    Again(LowerRef, InDir),
     /// What's below, in its directory there
-    Gone { dir: *mut c::inode, parent: LowerRef, victim: LowerRef, is_dir: bool, bucket: usize, id: u64 },
+    Gone { dir: InDir, parent: LowerRef, victim: LowerRef, is_dir: bool, bucket: usize, id: u64 },
+}
+
+/// One of a directory's pending, till it drops.
+struct InDir(*mut c::inode);
+
+impl InDir {
+    unsafe fn new(dir: *mut c::inode) -> Self {
+        unsafe {
+            c::ihold(dir);
+            pending_of(dir).fetch_add(1, AcqRel);
+        }
+        InDir(dir)
+    }
+}
+
+impl Drop for InDir {
+    fn drop(&mut self) {
+        unsafe {
+            pending_of(self.0).fetch_sub(1, AcqRel);
+            c::iput(self.0)
+        }
+    }
 }
 
 /// A name removed and still below, in the directory that's an inode of ours: which
@@ -48,6 +77,12 @@ const BUCKETS: usize = 4096;
 const LAG: u64 = 500;
 /// But not with more than this in it.
 const MOST: usize = 50_000;
+/// And with this much, what's new goes below at once.
+const FULL: usize = 200_000;
+/// Room below that's left to others, and how often it's looked at: once in so
+/// many files.
+const SPARE: u64 = 64 << 20;
+const LOOK: usize = 64;
 
 struct State {
     /// With when they were pushed
@@ -71,6 +106,44 @@ pub(super) struct Queue {
     state: Locked<Mutex, State>,
     /// How many names are gone and still below
     gone:  AtomicUsize,
+    /// How many files are to settle
+    made:  AtomicUsize,
+    /// How many of them couldn't, and are to be tried again; and why
+    stuck: AtomicUsize,
+    why:   AtomicI32,
+    /// Files made since the room was looked at, and what it was
+    asked: AtomicUsize,
+    room:  AtomicBool,
+}
+
+/// The times of a directory of ours, below and in RAM, to be what they are now
+/// when this drops, its lock had: what the queue does there was done before.
+struct Times([(*mut c::inode, c::timespec64, c::timespec64); 2]);
+
+impl Times {
+    unsafe fn of(dir: *mut c::inode) -> Self {
+        unsafe {
+            let below = lower_inode(dir);
+            let with = ram_dir(dir).map_or(core::ptr::null_mut(), |d| (*d.dentry()).d_inode);
+            let (mut m, mut ct) = (c::inode_get_mtime(below), c::inode_get_ctime(below));
+            if !with.is_null() {
+                // the later of them is what's seen, and is to be on disk
+                m = lower::later(m, c::inode_get_mtime(with));
+                ct = lower::later(ct, c::inode_get_ctime(with));
+            }
+            Times([(below, m, ct), (with, m, ct)])
+        }
+    }
+}
+
+impl Drop for Times {
+    fn drop(&mut self) {
+        for (inode, m, ct) in self.0 {
+            if !inode.is_null() {
+                unsafe { c::rust_pavo_set_times(inode, m, ct) }
+            }
+        }
+    }
 }
 
 fn bucket(dir: *mut c::inode, name: &[u8]) -> usize {
@@ -103,6 +176,7 @@ impl Queue {
         let state = State { ops: Vec::new(), next: 0, gone, last: 0, lent: Vec::new(), taken: [core::ptr::null_mut(); 2] };
         let q = kbox_pin_init(pin_init!(Queue {
             raw: AtomicPtr::new(core::ptr::null_mut()), state <- new_lock!(state, "pavofs queue"), gone: AtomicUsize::new(0),
+            made: AtomicUsize::new(0), stuck: AtomicUsize::new(0), why: AtomicI32::new(0), asked: AtomicUsize::new(0), room: AtomicBool::new(false),
         }? Errno))?;
         let arg = core::ptr::from_ref(&*q).cast_mut().cast();
         let raw = NonNull::new(unsafe { c::rust_pavo_queue_start(Some(apply), arg) }).ok_or(Errno::ENOMEM)?;
@@ -145,8 +219,44 @@ impl Queue {
     /// # Safety
     /// It's ours, held.
     pub(super) unsafe fn made(&self, dentry: *mut c::dentry) -> Result<(), Errno> {
-        let held = unsafe { LowerRef::get(dentry) };
-        self.push(&mut self.state.lock(), Op::Made(held))
+        let (held, dir) = unsafe { (LowerRef::get(dentry), InDir::new((*(*dentry).d_parent).d_inode)) };
+        self.push(&mut self.state.lock(), Op::Made(held, dir))?;
+        self.made.fetch_add(1, Relaxed);
+        Ok(())
+    }
+
+    /// Whether one more file can wait in RAM: there's room below for all that do,
+    /// were each as large as it can be, and none has failed to get there.
+    pub(super) fn has_room(&self, fs: &PavoFs) -> bool {
+        if self.stuck.load(Acquire) != 0 || self.made.load(Relaxed) + self.gone.load(Relaxed) > FULL {
+            return false;
+        }
+        if self.asked.fetch_add(1, Relaxed) % LOOK == 0 {
+            let mut st: c::kstatfs = unsafe { core::mem::zeroed() };
+            let ret = unsafe { c::vfs_statfs(&fs.lower.path(fs.lower.root()), (&raw mut st).cast()) };
+            let files = (self.made.load(Relaxed) + LOOK) as u64;
+            let room = ret == 0 && st.f_bavail as u64 * st.f_bsize as u64 >= files * content::TO_SETTLE_MAX as u64 + SPARE &&
+                // some count none
+                (st.f_files == 0 || st.f_ffree as u64 >= files + 1024) &&
+                fs.ram.as_ref().is_some_and(|ram| !content::little_room(&ram.mnt));
+            self.room.store(room, Relaxed);
+        }
+        self.room.load(Relaxed)
+    }
+
+    /// There's none below: true if there may be some now, as what's gone takes
+    /// none any more. drain()'s @locked.
+    pub(super) fn make_room(&self, locked: &[*mut c::inode]) -> bool {
+        let some = self.gone.load(Acquire) != 0;
+        if some {
+            self.drain(locked);
+        }
+        some
+    }
+
+    /// Why a file isn't below that was to be, if there's one: after drain().
+    pub(super) fn failed(&self) -> Result<(), Errno> {
+        if self.stuck.load(Acquire) == 0 { Ok(()) } else { Err(Errno::from_ret(self.why.load(Relaxed) as i64).unwrap_or(Errno::EIO)) }
     }
 
     /// The name @dentry gone, though it's below for a while.
@@ -154,6 +264,9 @@ impl Queue {
     /// # Safety
     /// It's ours, over a file below, its directory locked.
     pub(super) unsafe fn remove(&self, dentry: *mut c::dentry, is_dir: bool) -> Result<(), Errno> {
+        if self.gone.load(Relaxed) > FULL {
+            return Err(Errno::EAGAIN);
+        }
         unsafe {
             let parent = (*dentry).d_parent;
             let dir = (*parent).d_inode;
@@ -166,13 +279,10 @@ impl Queue {
             state.last += 1;
             let id = state.last;
             state.gone[bucket].push(Name { dir, name, id })?;
-            let op = Op::Gone { dir, parent: LowerRef::get(lower_dentry(parent)), victim: LowerRef::get(lower_dentry(dentry)), is_dir, bucket, id };
-            // our inode for the directory stays while it's in the table
-            c::ihold(dir);
+            let op = Op::Gone { dir: InDir::new(dir), parent: LowerRef::get(lower_dentry(parent)), victim: LowerRef::get(lower_dentry(dentry)), is_dir, bucket, id };
+            // which has our inode for the directory, that's in the table
             if let Err(e) = self.push(&mut state, op) {
                 state.gone[bucket].retain(|n| n.id != id);
-                drop(state);
-                c::iput(dir);
                 return Err(e);
             }
             self.gone.fetch_add(1, Release);
@@ -194,6 +304,21 @@ impl Queue {
         unsafe {
             let inode = (*dentry).d_inode;
             ram::names(&fs_of(inode).lower, lower_dentry(dentry)).is_ok_and(|names| names.iter().all(|e| self.is_gone(inode, &e.name)))
+        }
+    }
+
+    /// Nothing in @dir is waiting, for a listing that begins: what moves below
+    /// while it goes on could be missed, or what's gone from there still said.
+    /// False if @dir is gone meanwhile.
+    ///
+    /// # Safety
+    /// It's ours, held, locked shared, and nothing else of ours.
+    pub(super) unsafe fn before_listing(&self, dir: *mut c::inode) -> bool {
+        unsafe extern "C" fn drain(q: *mut c_void) {
+            unsafe { &*q.cast::<Queue>() }.drain(&[])
+        }
+        unsafe {
+            pending_of(dir).load(Acquire) == 0 || c::rust_pavo_unlisted(dir, Some(drain), core::ptr::from_ref(self).cast_mut().cast())
         }
     }
 
@@ -247,8 +372,29 @@ impl Queue {
         }
     }
 
+    /// @dentry, that's to settle, before its turn.
+    ///
+    /// # Safety
+    /// It's ours, held, and the caller has nothing of ours locked.
+    pub(super) unsafe fn settle_now(&self, dentry: *mut c::dentry) -> Result<(), Errno> {
+        unsafe {
+            let held = LowerRef::get(dentry);
+            loop {
+                // what had its name goes first
+                let parent = LowerRef::get((*dentry).d_parent);
+                if self.is_gone(parent.inode(), ram::name_bytes(dentry)) {
+                    self.drain(&[]);
+                }
+                match self.settle(&held, false) {
+                    Err(e) if ram::is_full(e) && self.make_room(&[]) => {}
+                    r => return r,
+                }
+            }
+        }
+    }
+
     /// @dentry moved below, if it's still there, and in RAM.
-    unsafe fn settle(&self, dentry: &LowerRef) -> Result<(), Errno> {
+    unsafe fn settle(&self, dentry: &LowerRef, wait: bool) -> Result<(), Errno> {
         unsafe {
             let d = dentry.as_ptr();
             let inode = dentry.inode();
@@ -257,7 +403,7 @@ impl Queue {
             }
             // its writer is done soon, mostly: what it writes after goes below at once
             for _ in 0..200 {
-                if !c::rust_open_for_write(inode) || c::rust_pavo_queue_hurried(self.raw()) {
+                if !wait || !c::rust_open_for_write(inode) || c::rust_pavo_queue_hurried(self.raw()) {
                     break;
                 }
                 c::rust_pavo_nap();
@@ -272,6 +418,7 @@ impl Queue {
                 if (*d).d_hash.pprev.is_null() || (*d).d_inode != inode || !fs.in_ram(lower_dentry(d)) || fs.in_ram(lower_dentry(parent.as_ptr())) {
                     return Ok(());
                 }
+                let _times = Times::of(parent.inode());
                 let _file = self.lock(inode, 1);
                 content::settle(fs, d, d, fs.below(parent.as_ptr()), false)?;
                 refresh(inode);
@@ -303,14 +450,41 @@ unsafe extern "C" fn apply(arg: *mut c_void) {
         state.ops[at].take()
     };
     match op {
-        Some((Op::Made(dentry), _)) => {
-            if let Err(e) = unsafe { q.settle(&dentry) } {
-                warn(format_args!("a new file is only in RAM: {}", e.to_errno()));
+        Some((op @ (Op::Made(..) | Op::Again(..)), _)) => {
+            let (dentry, dir, first) = match op {
+                Op::Made(d, dir)  => (d, dir, true),
+                Op::Again(d, dir) => (d, dir, false),
+                _            => return,
+            };
+            let done = match unsafe { q.settle(&dentry, true) } {
+                Ok(()) => true,
+                Err(e) => {
+                    if first {
+                        if q.stuck.fetch_add(1, Release) == 0 {
+                            warn(format_args!("new files are only in RAM, for now: {}", e.to_errno()));
+                        }
+                    }
+                    q.why.store(e.to_errno(), Relaxed);
+                    // the unmount doesn't wait for it, and says what's lost
+                    let stops = unsafe { c::rust_pavo_queue_stops(q.raw()) };
+                    if stops || q.push(&mut q.state.lock(), Op::Again(dentry, dir)).is_err() {
+                        warn(format_args!("a new file isn't below: {}", e.to_errno()));
+                    }
+                    return;
+                }
+            };
+            if done {
+                q.made.fetch_sub(1, Relaxed);
+                if !first && q.stuck.fetch_sub(1, Release) == 1 {
+                    warn(format_args!("new files are below again"));
+                }
             }
         }
         Some((Op::Gone { dir, parent, victim, is_dir, bucket, id }, _)) => {
             let removed = unsafe {
-                let lower = &fs_of(dir).lower;
+                let lower = &fs_of(dir.0).lower;
+                let _dir = q.lock(dir.0, 0);
+                let _times = Times::of(dir.0);
                 let _mounter = lower.as_mounter();
                 lower::remove(lower, parent.as_ptr(), victim.as_ptr(), is_dir)
             };
@@ -322,7 +496,7 @@ unsafe extern "C" fn apply(arg: *mut c_void) {
             state.gone[bucket].swap_remove(at);
             drop(state);
             q.gone.fetch_sub(1, Release);
-            unsafe { c::iput(dir) };
+            drop(dir);
         }
         None => {}
     }

@@ -36,6 +36,12 @@ pub(super) const MAGIC: u32 = 0x5041_564f;
 
 pub(super) struct Pavo;
 
+crate::module_param! {
+    /// So that each test there is can be one of the queue
+    static pavo_later: bool = false;
+    perm = 0o644, desc = "Every mount has names below later, as with -o later";
+}
+
 /// A mount's parameters.
 pub(super) struct Params {
     lowerdir: Option<CString>,
@@ -143,7 +149,7 @@ impl FsType for Pavo {
                 fc.errorfc(format_args!("size: PAVO's mounts share one limit, and it's another"));
             }
         })?;
-        let queue = if fc.ctx().later && ram.is_some() { Some(super::queue::Queue::new()?) } else { None };
+        let queue = if (fc.ctx().later || pavo_later.get()) && ram.is_some() { Some(super::queue::Queue::new()?) } else { None };
         let fs = KBox::new(PavoFs { queue, reflinks: super::reflink::How::new(&lower, share), lower, ram, lowerdir, vfs_sb: MountedOn::new() }, GFP_KERNEL)?;
 
         // SAFETY: the LowerMnt's kern_unmount() waits for one, before the
@@ -213,6 +219,7 @@ impl FsType for Pavo {
     fn reconfigure(fc: &mut FsContext<Self>, sb: ReconfSuper<'_, PavoFs>) -> Result<(), Errno> {
         if let Some(q) = &sb.sb().data().queue {
             q.drain(&[]);
+            q.failed()?;
         }
         let rules = fc.ctx().rules.take();
         if let Some(file) = &rules {

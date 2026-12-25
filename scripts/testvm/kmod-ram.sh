@@ -15,8 +15,11 @@ printf '%s\n' '*.o' 'out/' '/top/build/' '!keep.o' '=out/kept/tracked' > "$D/rul
 mkdir -p "$L/src/sub" "$L/out/kept" "$L/top"; echo old > "$L/src/below.o"
 mount -t pavofs -o "rules=$D/rules" "$L" "$M"
 cd "$M"
-ram() { [[ -e $M/$1 && ! -e $L/$1 ]]; }
-below() { [[ -e $M/$1 && -e $L/$1 ]]; }
+# with -o later (or pavo_later=1), what's below is what it is after a sync
+export later; later=$(cat /sys/module/bcachefs/parameters/pavo_later 2> /dev/null || true)
+settled() { [[ $later != Y ]] || sync -f "$M"; }
+ram() { settled; [[ -e $M/$1 && ! -e $L/$1 ]]; }
+below() { settled; [[ -e $M/$1 && -e $L/$1 ]]; }
 xdev() { # rename(2) itself: mv would copy
     python3 -c 'import errno, os, sys
 try: os.rename(*sys.argv[1:])
@@ -29,11 +32,11 @@ echo c > src/a.c; below src/a.c
 echo o > src/a.o; ram src/a.o
 echo k > src/keep.o; below src/keep.o
 echo x > src/below.o; below src/below.o; [[ $(< "$L/src/below.o") == x ]]
-rm src/below.o; echo y > src/below.o; ram src/below.o; [[ ! -e $L/src/below.o ]]
+rm src/below.o; echo y > src/below.o; ram src/below.o; settled; [[ ! -e $L/src/below.o ]]
 mkdir top/build; ram top/build; echo b > top/build/x.c; ram top/build/x.c
 echo t > out/kept/tracked; below out/kept/tracked
 echo t > out/kept/other; ram out/kept/other
-ln -s a.c src/l.o; ram_link() { [[ -L $M/src/l.o && ! -L $L/src/l.o ]]; }; ram_link
+ln -s a.c src/l.o; ram_link() { settled; [[ -L $M/src/l.o && ! -L $L/src/l.o ]]; }; ram_link
 mkdir src/dir.o; ram src/dir.o; mkfifo src/p.o; ram src/p.o
 
 # a whiteout can't be left by a file that leaves RAM: it has to say so
@@ -53,7 +56,8 @@ python3 - src/dir.o src <<'PY'
 import os, sys
 # readdir's inode numbers are stat's, ".." too; and a listing can go on from
 # any place it was at
-import ctypes
+import ctypes, stat
+later = os.environ["later"] == "Y"
 libc = ctypes.CDLL(None, use_errno=True)
 libc.syscall.restype = ctypes.c_long
 def entries(fd, size):
@@ -75,7 +79,10 @@ for d in sys.argv[1:]:
     whole = []
     while got := entries(fd, 64): whole += got # one or two at a time
     for name, ino, off in whole:
-        assert ino == os.lstat(f"{d}/{name}").st_ino, (d, name, ino)
+        st = os.lstat(f"{d}/{name}")
+        # with -o later, a file has the number it had in RAM, and its name ext4's
+        if later and stat.S_ISREG(st.st_mode) and ino < 1 << 62 <= st.st_ino: continue
+        assert ino == st.st_ino, (d, name, ino)
     for i, (name, ino, off) in enumerate(whole):
         assert libc.lseek(fd, off, 0) == off, (d, name, off)
         rest = []
@@ -90,7 +97,7 @@ if rmdir top/build 2> /dev/null; then false; fi
 rm top/build/x.c; rmdir top/build; [[ ! -e top/build ]]
 mkdir d; echo 1 > d/x.o
 if rmdir d 2> /dev/null; then false; fi # its only file is in RAM
-[[ -d d && -e d/x.o ]]; rm d/x.o; rmdir d; [[ ! -e $L/d ]]
+[[ -d d && -e d/x.o ]]; rm d/x.o; rmdir d; settled; [[ ! -e $L/d ]]
 mkdir d; echo 1 > d/x.o; rm -r d
 
 # rename
@@ -142,7 +149,7 @@ except OSError as e: check("EXDEV", e.errno == 18)
 os.unlink("a.o"); os.rename("b.o", "stay.c")
 PY
 below moved/stay.c; [[ $(< "$L/moved/stay.c") == 1 ]]
-echo 3 > 'moved/z.o'; mv moved/z.o moved/stay.c; [[ $(< "$L/moved/stay.c") == 3 ]]; ! ls -A "$L/moved" | grep pavo
+echo 3 > 'moved/z.o'; mv moved/z.o moved/stay.c; settled; [[ $(< "$L/moved/stay.c") == 3 ]]; ! ls -A "$L/moved" | grep pavo
 
 # links, owners
 ln moved/new.o moved/new2.o; ram moved/new2.o; [[ $(stat -c %h moved/new.o) == 2 ]]

@@ -685,7 +685,8 @@ pub unsafe fn copy_attrs(to: *mut c::inode, from: *mut c::inode, named: *mut c::
         (*to).i_gid  = (*from).i_gid;
         c::inode_set_atime_to_ts(to, c::inode_get_atime(from));
         let (mut mtime, mut ctime) = (c::inode_get_mtime(from), c::inode_get_ctime(from));
-        let mut nlink = (*named).__bindgen_anon_1.i_nlink;
+        // NULL: it has no name any more, whatever is below
+        let mut nlink = if named.is_null() { 0 } else { (*named).__bindgen_anon_1.i_nlink };
         if !with.is_null() {
             mtime = later(mtime, c::inode_get_mtime(with));
             ctime = later(ctime, c::inode_get_ctime(with));

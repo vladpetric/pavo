@@ -159,13 +159,16 @@ bool bch2_static_branch_unlikely(struct static_key_false *key);
 u32 rust_pavo_random(void);
 u64 rust_pavo_ino(struct inode *inode);
 int rust_pavo_keep_ino(struct dentry *dentry, u64 ino);
-void rust_pavo_set_ctime(struct inode *inode, struct timespec64 ctime);
+void rust_pavo_set_times(struct inode *inode, struct timespec64 mtime, struct timespec64 ctime);
+void rust_pavo_changed(struct inode *inode, bool dir);
 struct pavo_queue;
 struct pavo_queue *rust_pavo_queue_start(void (*apply)(void *arg), void *arg);
 void rust_pavo_queue_stop(struct pavo_queue *q);
 void rust_pavo_queue_pushed(struct pavo_queue *q);
 void rust_pavo_queue_drain(struct pavo_queue *q);
 void rust_pavo_queue_lag(struct pavo_queue *q, unsigned int ms);
+bool rust_pavo_unlisted(struct inode *dir, void (*f)(void *arg), void *arg);
+bool rust_pavo_queue_stops(struct pavo_queue *q);
 bool rust_pavo_queue_hurried(struct pavo_queue *q);
 bool rust_pavo_queue_empty(struct pavo_queue *q);
 

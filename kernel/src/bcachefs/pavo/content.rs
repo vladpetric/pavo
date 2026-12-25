@@ -21,7 +21,7 @@ use crate::os::posix_acl::{AclType, PosixAcl};
 use crate::util::alloc::{kbox_new, KBox, Vec};
 use crate::util::errno::{errptr_to_result, loff_to_result, ret_to_result_void, Errno};
 
-use super::inode::{content_slot, lower_inode, maps_of, refresh};
+use super::inode::{content_slot, later_of, lower_inode, maps_of, refresh};
 use super::ram::{self, Home};
 use super::{lower_dentry, share, PavoFs};
 
@@ -251,7 +251,8 @@ pub(super) unsafe fn settle(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentr
         if durable {
             ret_to_result_void(c::vfs_fsync(moved.file.as_ptr(), 0))?;
         } else {
-            ret_to_result_void(c::rust_pavo_keep_ino(moved.dentry(), (*inode).i_ino as u64))?;
+            // one that has no xattrs gives it another number, some day
+            let _ = c::rust_pavo_keep_ino(moved.dentry(), (*inode).i_ino as u64);
         }
         let name = (*new).__bindgen_anon_1.d_name;
         let onto = NonNull::new((*new).d_inode).map(|_| lower_dentry(new)).filter(|d| !fs.in_ram(*d));
@@ -278,8 +279,10 @@ pub(super) unsafe fn settle(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentr
             ram::warn(format_args!("a moved file's old name stays in RAM: {}", e.to_errno()));
         }
         if !durable {
-            c::rust_pavo_set_ctime((*moved.dentry()).d_inode, ctime);
+            let below = (*moved.dentry()).d_inode;
+            c::rust_pavo_set_times(below, c::inode_get_mtime(below), ctime);
         }
+        later_of(inode).store(0, Release);
         super::inode::rebase(inode, (*moved.dentry()).d_inode, !durable);
         moved.was.store(super::dir::replace(old, named).into_raw(), Release);
         // found below, now
@@ -436,6 +439,27 @@ unsafe fn copy_xattrs(from: *mut c::dentry, new: *mut c::dentry) -> Result<(), E
             ret_to_result_void(c::vfs_setxattr(no_idmap(), new, name, value.as_ptr().cast(), len as usize, 0))?;
         }
         Ok(())
+    }
+}
+
+/// As much of a file that's to settle is in RAM: it goes on below, which says
+/// then if it has no room.
+pub(super) const TO_SETTLE_MAX: i64 = 256 << 10;
+
+/// @inode, with @end for its size or more, if it's to settle and that's too much:
+/// its contents moved below.
+///
+/// # Safety
+/// As overflow()'s, @lower what's below its name.
+pub(super) unsafe fn cap(fs: &PavoFs, inode: *mut c::inode, lower: *mut c::dentry, end: i64) -> Result<(), Errno> {
+    unsafe {
+        if end <= TO_SETTLE_MAX || later_of(inode).load(Acquire) != super::queue::TO_SETTLE || !content_slot(inode).load(Acquire).is_null() {
+            return Ok(());
+        }
+        match overflow(fs, inode, lower, false) {
+            Err(e) if ram::is_full(e) && fs.queue.as_ref().is_some_and(|q| q.make_room(&[inode])) => overflow(fs, inode, lower, false),
+            r => r,
+        }
     }
 }
 

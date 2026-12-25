@@ -8,6 +8,7 @@ set -euo pipefail
 D=$(mktemp -d /var/tmp/kmod-spill.XXXX)
 L=$D/lower M=$D/m
 trap 'cd /; umount -q "$M" 2> /dev/null || true; umount -q "$L" 2> /dev/null || true; rm -rf --one-file-system "$D"' EXIT
+later=$(cat /sys/module/bcachefs/parameters/pavo_later 2> /dev/null || true)
 trap 'echo "FAILED at line $LINENO: $BASH_COMMAND" >&2' ERR
 mkdir "$L" "$M"; truncate -s 4G "$D/img"
 printf '%s\n' '*.o' 'out/' > "$D/rules"
@@ -55,7 +56,7 @@ PY
     [[ $(state "$M") == "$want" ]]
     sleep 0.1
     # and once more, with some of each replaced, over what's below now
-    rm "$M/lib/5.o" "$M/out/x/y/6"; echo new > "$M/lib/5.o"; echo new > "$M/out/x/y/6"; [[ ! -e $L/lib/5.o ]]
+    rm "$M/lib/5.o" "$M/out/x/y/6"; echo new > "$M/lib/5.o"; echo new > "$M/out/x/y/6"; [[ $later != Y ]] || sync -f "$M"; [[ ! -e $L/lib/5.o ]]
     want=$(state "$M"); umount "$M"; got=$(state "$L")
     [[ $got == "$want" ]] || { echo "size=$size: not the same the second time" >&2; diff <(echo "$want") <(echo "$got") | head -20; exit 1; }
     # one that a crash cut short, and an unmount that spills nothing

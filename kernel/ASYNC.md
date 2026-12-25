@@ -1,6 +1,6 @@
 # Names below, later
 
-Status: a prototype, for a measurement (below), which says to go on. Off unless a mount asks for it, with
+Status: done, and being tested. Off unless a mount asks for it, with
 `-o later` (mount(8) takes "async" for itself). It comes before the log (LOG.md), and may be instead of it.
 
 What a log would make faster is what the filesystem below does for each file made or
@@ -29,22 +29,37 @@ and then go below: what they promise is what they promised.
   that lookup and readdir ask. The queue removes it below. So for the first time a name can
   be in both: removed below, not yet, and made again in RAM. RAM is asked first.
 - **All else empties the queue first**, and goes below directly: directories removed or moved,
-  links, a rename that replaces a file. Few of a checkout's changes are any of these.
+  links. Few of a checkout's changes are any of these.
 - **Order.** The queue is applied in the order of the changes. A new directory isn't in
   it, and is there before what came earlier: a crash may show it.
 
-## Before it can be more than a prototype
+## What had to be right
 
-- **Inode numbers.** git remembers a file's, and looks at the file again if it's another. One
-  made in RAM has a number that ext4 doesn't. It keeps it, in an xattr (done); but readdir
-  says ext4's.
-- **ctime**, for the same reason: set below as it was (done).
-- **Links and times** of what's removed and still open, and of the directory it was in.
-- **Room.** What's been written has to have room below: counted, and with too little left
-  each change goes below at once.
-- **Errors below** otherwise: the mount is read-only then, and what's in RAM stays readable.
-- **How far behind**: a second at most, and no more than a part of RAM.
-- The crash tests: after a cut, a prefix of the changes, with all that was fsynced.
+Each found or shown by a test (scripts/testvm/kmod-queue.py, kmod-later.py):
+
+- **Inode numbers and ctime.** git remembers a file's, and reads the file again if they're
+  others. One made in RAM keeps its number, in an xattr below (`trusted.pavo.ino`, which PAVO
+  doesn't show, with the number it has there, so that a copy of the file isn't taken for it);
+  and its ctime. readdir says ext4's number, as overlayfs does.
+- **Times and links** of a directory and of a removed file are what they'll be at once, and
+  aren't changed by the queue.
+- **A mapping that's written to** keeps a file where it is, and msync(2) goes to the file below
+  alone. So a file opened to read and write is moved below, name and all, at that open.
+- **Room.** A file that waits has 256 KiB in RAM at most, and goes on below. None waits if
+  there isn't room there for as many of that size; and what finds none has the queue emptied,
+  as what's removed gives some. So ENOSPC is said to who writes.
+- **Errors below** otherwise: the file stays in RAM, readable, and is tried again; till it's
+  there no other waits, and fsync(2) and syncfs(2) say why. An unmount by umount.pavofs is
+  refused.
+- **Listings.** What moves while a directory is listed could be missed: a listing that begins
+  has the queue emptied first, if anything in that directory waits.
+- **How far behind**: half a second, unless somebody waits.
+
+After a power cut (kmod-later.py: a disk with only what was flushed) what was synced is
+there, and the rest is as on ext4 alone, which passes the same test: files that weren't
+synced may be cut short, or have zeros. Changes that nobody synced may be there in another
+order than they were made: a renamed file goes below at once, and what came before it may not
+have yet.
 
 ## The measurement
 
@@ -58,3 +73,11 @@ By LOG.md's: cycles of git's process, 8 checkouts each (2026-12-25), in millions
 
 It was to go on if that was under 15,500. Before a file kept its number and ctime, git read
 all of them again at the next checkout: 23,400.
+
+By the clock, on another machine (6 checkouts each; writing to the same disk):
+
+| | to the new tree | and back |
+|---|---|---|
+| ext4 | 4.20 s | 4.01 s |
+| PAVO | 4.61 s | 4.49 s |
+| PAVO, later | 3.96 s | 3.89 s |

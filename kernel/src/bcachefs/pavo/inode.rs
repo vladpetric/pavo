@@ -6,7 +6,7 @@
 
 use core::ffi::{c_int, c_void};
 use core::ptr::{null_mut, NonNull};
-use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering::*};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
 
 use cstruct_macros::vtable;
 use pin_init::{pin_data, pin_init};
@@ -29,6 +29,7 @@ use crate::util::ffi::c_char;
 use crate::util::refcount::RefGuard;
 
 use super::content::{self, content, content_inode};
+use super::queue;
 use super::ram::{self, ram_dir};
 use super::share::{self, Share};
 use super::{dir, file, fs_of, lower_dentry, PavoFs};
@@ -55,6 +56,10 @@ pub(crate) struct PavoInode<St = Live> {
     groups:  [AtomicU64; 2],
     /// Shared mappings to write to, being made or kept from it: content.rs's
     maps:    content::Maps,
+    /// Whether it's to be below, or gone from there, later: queue.rs's
+    later:   AtomicU8,
+    /// Of a directory, how many names the queue is to make or remove in it
+    pending: AtomicU32,
     /// Its data, if other files have the same: share.rs's
     share:   Share,
 }
@@ -104,6 +109,22 @@ pub(super) unsafe fn class_of<'a>(inode: *mut c::inode) -> &'a AtomicU64 {
 /// @inode is one of ours, live for 'a.
 pub(super) unsafe fn maps_of<'a>(inode: *mut c::inode) -> &'a content::Maps {
     unsafe { &(*inode.cast::<PavoInode>()).maps }
+}
+
+/// PavoInode's later: 0, TO_SETTLE, or TO_GO.
+///
+/// # Safety
+/// @inode is one of ours, live for 'a.
+pub(super) unsafe fn later_of<'a>(inode: *mut c::inode) -> &'a AtomicU8 {
+    unsafe { &(*inode.cast::<PavoInode>()).later }
+}
+
+/// PavoInode's pending.
+///
+/// # Safety
+/// @inode is one of ours, live for 'a.
+pub(super) unsafe fn pending_of<'a>(inode: *mut c::inode) -> &'a AtomicU32 {
+    unsafe { &(*inode.cast::<PavoInode>()).pending }
 }
 
 /// PavoInode's share.
@@ -167,7 +188,10 @@ pub(super) unsafe fn content_slot<'a>(inode: *mut c::inode) -> &'a content::Slot
 pub(super) unsafe fn refresh(inode: *mut c::inode) {
     unsafe {
         let with = ram_dir(inode).map_or(null_mut(), |d| (*d.dentry()).d_inode);
-        share_of(inode).steady(|| lower::copy_attrs(inode, content_inode(inode), lower_inode(inode), with))
+        share_of(inode).steady(|| {
+            let named = if later_of(inode).load(Acquire) == queue::TO_GO { null_mut() } else { lower_inode(inode) };
+            lower::copy_attrs(inode, content_inode(inode), named, with)
+        })
     }
 }
 
@@ -211,6 +235,8 @@ impl PavoInode {
             class: AtomicU64::new(0),
             groups: [AtomicU64::new(0), AtomicU64::new(0)],
             maps: content::Maps::new(),
+            later: AtomicU8::new(0),
+            pending: AtomicU32::new(0),
             share: Share::new(),
         }? Errno)) else {
             unsafe { c::iput(lower) };
@@ -309,7 +335,7 @@ crate::vfs_ops! {
     fn listxattr(dentry: *mut c::dentry, buf: *mut c_char, size: usize) -> isize
     {
         // as the caller, who may not be shown all there are
-        unsafe { c::vfs_listxattr(content(dentry), buf, size) }
+        unsafe { super::xattr::list(content(dentry), buf, size) }
     };
     fn get_inode_acl(inode: *mut c::inode, ty: i32, rcu: bool) -> *mut c::posix_acl
     {
@@ -387,7 +413,7 @@ unsafe fn getattr(dentry: *mut c::dentry, stat: &mut c::kstat, request_mask: u32
         stat.dev = (*(*inode).i_sb).s_dev;
         // the name's, which stays when the contents move
         stat.ino = (*inode).i_ino as u64;
-        if fs.in_ram(lower_dentry(dentry)) {
+        if fs.in_ram(lower_dentry(dentry)) || later_of(inode).load(Acquire) == queue::TO_GO {
             stat.nlink = (*inode).__bindgen_anon_1.i_nlink;
         } else if let Some(d) = ram_dir(inode) {
             let with = (*d.dentry()).d_inode;

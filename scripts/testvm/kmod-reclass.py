@@ -18,7 +18,10 @@ def put(p, d, mode="wb"):
     with open(p, mode) as f: f.write(d)
 def get(p):
     with open(p, "rb") as f: return f.read()
-def below(p): return os.path.lexists(L + "/" + p)
+later = open("/sys/module/bcachefs/parameters/pavo_later").read() == "Y\n" if os.path.exists("/sys/module/bcachefs/parameters/pavo_later") else False
+def below(p):
+    if later and os.path.ismount(M): sh("sync", "-f", M)
+    return os.path.lexists(L + "/" + p)
 def fresh(fs="ext4"):
     sh("truncate", "-s", "2G", top + "/img"); sh("mkfs." + fs, "-q", top + "/img"); sh("mount", "-o", "loop", top + "/img", L)
 def pavo(*o): sh("mount", "-t", "pavofs", "-o", ",".join([f"rules={top}/rules", *o]), L, M)
