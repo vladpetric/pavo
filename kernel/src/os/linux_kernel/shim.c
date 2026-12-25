@@ -1303,12 +1303,13 @@ int pavo_logtest(const char *args)
 	void *log;
 	int ret;
 
+	/* anything else is for only this */
+	WRITE_ONCE(pavo_logtest_acked, 0);
 	if (sscanf(args, "%255s %u %u %u", path, &seed, &threads, &count) != 4 || !threads || threads > 64)
 		return -EINVAL;
 	file = filp_open(path, O_RDWR | O_LARGEFILE | O_DIRECT, 0);
 	if (IS_ERR(file))
 		return PTR_ERR(file);
-	pavo_logtest_acked = 0;
 	t = kcalloc(threads, sizeof(*t), GFP_KERNEL);
 	log = t ? pavo_logtest_open(file) : ERR_PTR(-ENOMEM);
 	fput(file);
