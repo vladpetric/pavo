@@ -155,6 +155,19 @@ bool bch2_static_branch_unlikely(struct static_key_false *key);
 
 #endif /* _BCACHEFS_OS_LINUX_KERNEL_SHIM_H */
 
+/* pavo/queue.rs's */
+u32 rust_pavo_random(void);
+u64 rust_pavo_ino(struct inode *inode);
+int rust_pavo_keep_ino(struct dentry *dentry, u64 ino);
+void rust_pavo_set_ctime(struct inode *inode, struct timespec64 ctime);
+struct pavo_queue;
+struct pavo_queue *rust_pavo_queue_start(void (*apply)(void *arg), void *arg);
+void rust_pavo_queue_stop(struct pavo_queue *q);
+void rust_pavo_queue_pushed(struct pavo_queue *q);
+void rust_pavo_queue_drain(struct pavo_queue *q);
+bool rust_pavo_queue_hurried(struct pavo_queue *q);
+bool rust_pavo_queue_empty(struct pavo_queue *q);
+
 /* The log: pavo/log.rs's */
 struct pavo_log;
 typedef void (*pavo_pad_fn)(void *buf, u32 len, u64 lsn, u64 stamp);

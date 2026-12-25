@@ -1035,6 +1035,139 @@ void rust_pavo_store_unlock(void)
 	mutex_unlock(&pavo_store_lock);
 }
 
+u32 rust_pavo_random(void)
+{
+	return get_random_u32();
+}
+
+/*
+ * A file that was made in RAM keeps the number it had there when it's below: git
+ * would read one again that has another. 0 if @inode has none but its own.
+ */
+u64 rust_pavo_ino(struct inode *inode)
+{
+	struct dentry *dentry;
+	__le64 ino;
+	int len;
+
+	if (!S_ISREG(inode->i_mode) || !(inode->i_opflags & IOP_XATTR))
+		return 0;
+	dentry = d_find_any_alias(inode);
+	if (!dentry)
+		return 0;
+	len = __vfs_getxattr(dentry, inode, "trusted.pavo.ino", &ino, sizeof(ino));
+	dput(dentry);
+	return len == sizeof(ino) ? le64_to_cpu(ino) : 0;
+}
+
+int rust_pavo_keep_ino(struct dentry *dentry, u64 ino)
+{
+	__le64 v = cpu_to_le64(ino);
+
+	return vfs_setxattr(&nop_mnt_idmap, dentry, "trusted.pavo.ino", &v, sizeof(v), 0);
+}
+
+/* As when it was in RAM: moving it below isn't a change that anybody made */
+void rust_pavo_set_ctime(struct inode *inode, struct timespec64 ctime)
+{
+	inode_lock_nested(inode, I_MUTEX_NONDIR2);
+	inode_set_ctime_to_ts(inode, ctime);
+	inode_unlock(inode);
+	mark_inode_dirty(inode);
+}
+
+/*
+ * The thread of a queue (pavo/queue.rs): @apply is called for each thing pushed,
+ * in order, a moment after, for a file to be written first; at once if somebody
+ * waits.
+ */
+struct pavo_queue {
+	void (*apply)(void *arg);
+	void *arg;
+	atomic64_t pushed, applied;
+	atomic_t waiting;
+	bool stop;
+	wait_queue_head_t work, done;
+	struct task_struct *thread;
+};
+
+bool rust_pavo_queue_empty(struct pavo_queue *q)
+{
+	return atomic64_read_acquire(&q->applied) == atomic64_read(&q->pushed);
+}
+
+bool rust_pavo_queue_hurried(struct pavo_queue *q)
+{
+	return atomic_read(&q->waiting) || READ_ONCE(q->stop);
+}
+
+static int pavo_queue_thread(void *arg)
+{
+	struct pavo_queue *q = arg;
+
+	for (;;) {
+		wait_event_idle(q->work, !rust_pavo_queue_empty(q) || READ_ONCE(q->stop));
+		if (rust_pavo_queue_empty(q))
+			break;
+		wait_event_idle_timeout(q->work, rust_pavo_queue_hurried(q), HZ / 50);
+		while (!rust_pavo_queue_empty(q)) {
+			q->apply(q->arg);
+			atomic64_inc_return_release(&q->applied);
+			if (atomic_read(&q->waiting))
+				wake_up_all(&q->done);
+			cond_resched();
+		}
+	}
+	wait_event_idle(q->work, kthread_should_stop());
+	return 0;
+}
+
+struct pavo_queue *rust_pavo_queue_start(void (*apply)(void *arg), void *arg)
+{
+	struct pavo_queue *q = kzalloc(sizeof(*q), GFP_KERNEL);
+
+	if (!q)
+		return NULL;
+	q->apply = apply;
+	q->arg = arg;
+	init_waitqueue_head(&q->work);
+	init_waitqueue_head(&q->done);
+	q->thread = kthread_run(pavo_queue_thread, q, "pavo-queue");
+	if (IS_ERR(q->thread)) {
+		kfree(q);
+		return NULL;
+	}
+	return q;
+}
+
+/* All that's in it is applied first */
+void rust_pavo_queue_stop(struct pavo_queue *q)
+{
+	WRITE_ONCE(q->stop, true);
+	wake_up_all(&q->work);
+	kthread_stop(q->thread);
+	kfree(q);
+}
+
+void rust_pavo_queue_pushed(struct pavo_queue *q)
+{
+	atomic64_inc_return(&q->pushed);
+	if (waitqueue_active(&q->work))
+		wake_up(&q->work);
+}
+
+/* All that has been pushed is applied after */
+void rust_pavo_queue_drain(struct pavo_queue *q)
+{
+	s64 till = atomic64_read(&q->pushed);
+
+	atomic_inc(&q->waiting);
+	smp_mb__after_atomic();
+	wake_up_all(&q->work);
+	wait_event(q->done, atomic64_read_acquire(&q->applied) >= till);
+	atomic_dec(&q->waiting);
+}
+
 /*
  * The log's writer (pavo/log.rs). Records are encoded into a buffer, in the order
  * of their LSNs, by who makes the change; one thread writes what there is and

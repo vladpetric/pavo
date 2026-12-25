@@ -227,7 +227,9 @@ pub(super) unsafe fn overflow(fs: &PavoFs, inode: *mut c::inode, from: *mut c::d
 /// # Safety
 /// rename()'s: ours, both directories and @old's inode locked; @home is where
 /// a file goes that is @new.
-pub(super) unsafe fn settle(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentry, home: Home<'_>)
+/// Not @durable, it's on disk when others are that are made there, and looks as
+/// it did: its number and ctime stay.
+pub(super) unsafe fn settle(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentry, home: Home<'_>, durable: bool)
     -> Result<(), Errno>
 {
     unsafe {
@@ -236,6 +238,7 @@ pub(super) unsafe fn settle(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentr
         if (*inode).i_mode as u32 & c::S_IFMT != c::S_IFREG || (*inode).__bindgen_anon_1.i_nlink != 1 {
             return Err(Errno::EXDEV);
         }
+        let ctime = c::inode_get_ctime(inode);
         if fs.in_ram(content(old)) {
             overflow(fs, inode, lower_dentry(old), false)?;
         } else {
@@ -245,7 +248,11 @@ pub(super) unsafe fn settle(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentr
 
         // The file is the caller's or not, but the VFS has let it be moved
         let _mounter = home.mnt.as_mounter();
-        ret_to_result_void(c::vfs_fsync(moved.file.as_ptr(), 0))?;
+        if durable {
+            ret_to_result_void(c::vfs_fsync(moved.file.as_ptr(), 0))?;
+        } else {
+            ret_to_result_void(c::rust_pavo_keep_ino(moved.dentry(), (*inode).i_ino as u64))?;
+        }
         let name = (*new).__bindgen_anon_1.d_name;
         let onto = NonNull::new((*new).d_inode).map(|_| lower_dentry(new)).filter(|d| !fs.in_ram(*d));
         let link = |name: &c::qstr| Creating::start(home.mnt, home.dir, name)?.link(moved.dentry());
@@ -270,7 +277,10 @@ pub(super) unsafe fn settle(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentr
         if let Err(e) = lower::remove(from.mnt, from.dir, lower_dentry(old), false) {
             ram::warn(format_args!("a moved file's old name stays in RAM: {}", e.to_errno()));
         }
-        super::inode::rebase(inode, (*moved.dentry()).d_inode);
+        if !durable {
+            c::rust_pavo_set_ctime((*moved.dentry()).d_inode, ctime);
+        }
+        super::inode::rebase(inode, (*moved.dentry()).d_inode, !durable);
         moved.was.store(super::dir::replace(old, named).into_raw(), Release);
         // found below, now
         if let Some(ram) = &fs.ram {

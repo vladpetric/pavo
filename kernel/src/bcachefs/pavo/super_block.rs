@@ -31,7 +31,13 @@ impl SuperOps for PavoFs {
 
     /// syncfs(2)'s: sync(2) goes to the filesystem below by itself.
     fn sync_fs(&self, _sb: &SuperBlock<Self>, wait: i32) -> Result<(), Errno> {
-        if wait == 0 { Ok(()) } else { self.lower.sync() }
+        if wait == 0 {
+            return Ok(());
+        }
+        if let Some(q) = &self.queue {
+            q.drain(&[]);
+        }
+        self.lower.sync()
     }
 
     fn statfs(&self, dentry: Dentry<'_, PavoInode>, buf: &mut c::kstatfs) -> Result<(), Errno> {
@@ -49,6 +55,9 @@ impl SuperOps for PavoFs {
         if let Some(dir) = &self.lowerdir {
             m.write(b",lowerdir=");
             m.write_escaped(dir.to_bytes(), b", \t\n\\");
+        }
+        if self.queue.is_some() {
+            m.write(b",later");
         }
         // not "rules": mount(8) gives a remount what it reads here, and any
         // remount would then read the file again

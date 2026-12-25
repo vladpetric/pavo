@@ -88,13 +88,23 @@ unsafe fn sb_of<'a>(inode: *mut c::inode) -> &'a SuperBlock<PavoFs> {
 ///
 /// # Safety
 /// An op's: both ours, @dir locked, @dentry without an inode.
-unsafe fn make(dir: *mut c::inode, dentry: *mut c::dentry, is_dir: bool,
+/// With a queue, it can be @later that it's below.
+unsafe fn make(dir: *mut c::inode, dentry: *mut c::dentry, is_dir: bool, later: bool,
                make: impl Fn(&mut Creating<'_>) -> Result<LowerRef, Errno>) -> Result<(), Errno>
 {
     unsafe {
         let fs = fs_of(dir);
         let table = fs.ram.as_ref().map(|ram| ram.table.read());
-        let home = fs.place(table.as_deref(), dentry, is_dir)?;
+        let mut home = fs.place(table.as_deref(), dentry, is_dir)?;
+        let mut queued = false;
+        if let (Some(q), Some(ram)) = (&fs.queue, &fs.ram) && !fs.in_ram(home.dir) {
+            if later && let Ok(dir) = ram.dir_for(dir, home.dir) {
+                home = Home { mnt: &ram.mnt, dir };
+                queued = true;
+            } else if q.is_gone(dir, ram::name_bytes(dentry)) {
+                q.drain(&[dir]);
+            }
+        }
         let make_in = |home: Home<'_>| make(&mut Creating::start(home.mnt, home.dir, name_of(dentry))?);
 
         let below = fs.below((*dentry).d_parent);
@@ -104,6 +114,9 @@ unsafe fn make(dir: *mut c::inode, dentry: *mut c::dentry, is_dir: bool,
             r => r?,
         };
         finish(dir, dentry, lower)?;
+        if queued && fs.in_ram(lower_dentry(dentry)) {
+            fs.queue.as_ref().expect("a queue").made(dentry)?;
+        }
         touched(fs, dentry);
         Ok(())
     }
@@ -146,6 +159,20 @@ fn vfs_ptr(inode: &PavoInode) -> *mut c::inode {
 unsafe fn remove(dir: *mut c::inode, dentry: *mut c::dentry, is_dir: bool) -> Result<(), Errno> {
     unsafe {
         let (fs, victim) = (fs_of(dir), lower_dentry(dentry));
+        if let Some(q) = &fs.queue {
+            let inode = (*dentry).d_inode;
+            if is_dir {
+                q.drain(&[dir, inode]);
+            } else if !fs.in_ram(victim) && (*inode).i_mode as u32 & c::S_IFMT == c::S_IFREG && (*inode).__bindgen_anon_1.i_nlink == 1 &&
+                q.remove(dentry).is_ok()
+            {
+                c::clear_nlink(inode);
+                ram::name_gone(fs, inode);
+                touched(fs, dentry);
+                return Ok(());
+            }
+        }
+        let victim = lower_dentry(dentry);
         if is_dir {
             ram::remove_dir(fs, (*dentry).d_inode)?;
         }
@@ -228,7 +255,7 @@ unsafe fn move_name(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentry, flags
                 return Err(Errno::EXDEV);
             }
             // out of RAM: it replaces one below, and then one in RAM is left
-            content::settle(fs, old, new, to)?;
+            content::settle(fs, old, new, to, true)?;
             if !onto.is_null() && fs.in_ram(lower_dentry(new)) {
                 let home = fs.home_of((*new).d_parent, lower_dentry(new))?;
                 lower::remove(home.mnt, home.dir, lower_dentry(new), false)?;
@@ -279,6 +306,10 @@ impl StackInodeOps for DirOps {
     fn lookup(dir: *mut c::inode, dentry: *mut c::dentry, _flags: u32) -> *mut c::dentry {
         unsafe {
             let in_ram = ram_dir(dir).map_or(Ok(None), |d| LowerRef::cached(d.dentry(), name_of(dentry)));
+            let fs = fs_of(dir);
+            if matches!(in_ram, Ok(None)) && let Some(q) = &fs.queue && q.is_gone(dir, ram::name_bytes(dentry)) {
+                return c::d_splice_alias(null_mut(), dentry);
+            }
             let lower = in_ram.and_then(|found| match found {
                 Some(lower) => Ok(lower),
                 None        => LowerRef::lookup(lower_dentry((*dentry).d_parent), name_of(dentry)),
@@ -308,7 +339,7 @@ impl StackInodeOps for DirOps {
 
     fn create(_idmap: RawIdmap, dir: *mut c::inode, dentry: *mut c::dentry, mode: umode_t) -> Result<(), Errno> {
         unsafe {
-            make(dir, dentry, false, |new| new.create(mode))?;
+            make(dir, dentry, false, true, |new| new.create(mode))?;
             // nobody has given it any yet, so its first write needn't ask
             c::rust_inode_has_no_xattr(lower_dentry(dentry).as_ref().expect("made").d_inode);
             c::rust_inode_has_no_xattr((*dentry).d_inode);
@@ -317,22 +348,25 @@ impl StackInodeOps for DirOps {
     }
 
     fn mkdir(_idmap: RawIdmap, dir: *mut c::inode, dentry: *mut c::dentry, mode: umode_t) -> Result<(), Errno> {
-        unsafe { make(dir, dentry, true, |new| new.mkdir(mode)) }
+        unsafe { make(dir, dentry, true, false, |new| new.mkdir(mode)) }
     }
 
     fn mknod(_idmap: RawIdmap, dir: *mut c::inode, dentry: *mut c::dentry, mode: umode_t, dev: dev_t)
         -> Result<(), Errno>
     {
-        unsafe { make(dir, dentry, false, |new| new.mknod(mode, crate::os::kernel::dev_to_kernel(dev))) }
+        unsafe { make(dir, dentry, false, false, |new| new.mknod(mode, crate::os::kernel::dev_to_kernel(dev))) }
     }
 
     fn symlink(_idmap: RawIdmap, dir: *mut c::inode, dentry: *mut c::dentry, target: &CStr) -> Result<(), Errno> {
-        unsafe { make(dir, dentry, false, |new| new.symlink(target)) }
+        unsafe { make(dir, dentry, false, false, |new| new.symlink(target)) }
     }
 
     fn link(old: *mut c::dentry, dir: *mut c::inode, dentry: *mut c::dentry) -> Result<(), Errno> {
         unsafe {
             let fs = fs_of(dir);
+            if let Some(q) = &fs.queue {
+                q.drain(&[dir, (*old).d_inode]);
+            }
             let table = fs.ram.as_ref().map(|ram| ram.table.read());
             // a link is where its file is: one below may have an ignored
             // name, but one in RAM no other, nor one below a name in a
@@ -360,6 +394,9 @@ impl StackInodeOps for DirOps {
     {
         unsafe {
             let fs = fs_of(old_dir);
+            if let Some(q) = &fs.queue {
+                q.drain(&[old_dir, new_dir, (*old).d_inode, if (*new).d_inode.is_null() { old_dir } else { (*new).d_inode }]);
+            }
             // by both names it has had
             touched(fs, old);
             let ret = move_name(fs, old, new, flags);

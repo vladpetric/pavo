@@ -34,6 +34,7 @@ mod log;
 mod log_made_up;
 #[cfg(CONFIG_BCACHEFS_TESTS)]
 mod log_test;
+mod queue;
 mod ram;
 mod reclass;
 #[allow(dead_code)]
@@ -62,6 +63,8 @@ pub(crate) struct PavoFs {
     lower:    LowerMnt,
     /// Where ignored files are, if a table says which those are
     ram:      Option<Pin<KBox<Ram>>>,
+    /// Names that are below later: with "later"
+    queue:    Option<Pin<KBox<queue::Queue>>>,
     /// Whether files below with the same contents get the same blocks, and how
     reflinks: reflink::How,
     /// "lowerdir", if it was given: for show_options().

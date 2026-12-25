@@ -46,6 +46,8 @@ pub(super) struct Params {
     /// What's in RAM isn't written below at unmount
     nospill:  bool,
     noshare:  bool,
+    /// Names are made and removed below later
+    later:    bool,
 }
 
 /// A directory mounted twice is one filesystem, as a disk is: two would each
@@ -91,7 +93,7 @@ impl FsType for Pavo {
     }
 
     fn new_context() -> impl Init<Params, Errno> {
-        init!(Params { lowerdir: None, rules: None, size: None, nospill: false, noshare: false }? Errno)
+        init!(Params { lowerdir: None, rules: None, size: None, nospill: false, noshare: false, later: false }? Errno)
     }
 
     /// What isn't ours is the VFS's: it takes "source", and refuses the rest.
@@ -99,6 +101,10 @@ impl FsType for Pavo {
         let (key, val) = param.key_value();
         if key == c"noshare" {
             fc.ctx().noshare = true;
+            return Ok(0);
+        }
+        if key == c"later" {
+            fc.ctx().later = true;
             return Ok(0);
         }
         if key == c"nospill" {
@@ -137,7 +143,8 @@ impl FsType for Pavo {
                 fc.errorfc(format_args!("size: PAVO's mounts share one limit, and it's another"));
             }
         })?;
-        let fs = KBox::new(PavoFs { reflinks: super::reflink::How::new(&lower, share), lower, ram, lowerdir, vfs_sb: MountedOn::new() }, GFP_KERNEL)?;
+        let queue = if fc.ctx().later && ram.is_some() { Some(super::queue::Queue::new()?) } else { None };
+        let fs = KBox::new(PavoFs { queue, reflinks: super::reflink::How::new(&lower, share), lower, ram, lowerdir, vfs_sb: MountedOn::new() }, GFP_KERNEL)?;
 
         // SAFETY: the LowerMnt's kern_unmount() waits for one, before the
         // mount and then the box are freed
@@ -188,6 +195,9 @@ impl FsType for Pavo {
     }
 
     fn unmounting(sb: &SuperBlock<PavoFs>) {
+        if let Some(q) = &sb.data().queue {
+            q.stop();
+        }
         super::share::unmounting(sb.as_ptr(), sb.data().lower.sb());
         if let Some(ram) = &sb.data().ram {
             ram.quiet();
@@ -201,6 +211,9 @@ impl FsType for Pavo {
     }
 
     fn reconfigure(fc: &mut FsContext<Self>, sb: ReconfSuper<'_, PavoFs>) -> Result<(), Errno> {
+        if let Some(q) = &sb.sb().data().queue {
+            q.drain(&[]);
+        }
         let rules = fc.ctx().rules.take();
         if let Some(file) = &rules {
             let Some(ram) = &sb.sb().data().ram else {

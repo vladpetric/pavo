@@ -156,7 +156,7 @@ unsafe fn one(sb: &SuperBlock<PavoFs>, fs: &PavoFs, ram: &Ram, dir: *mut c::inod
 
         let made = match (*inode).i_mode as u32 & c::S_IFMT {
             c::S_IFREG => {
-                settle(fs, c, c, fs.below(parent.as_ptr()))?;
+                settle(fs, c, c, fs.below(parent.as_ptr()), true)?;
                 None
             }
             c::S_IFDIR => {
@@ -195,7 +195,7 @@ unsafe fn directory(fs: &PavoFs, ram: &Ram, parent: *mut c::dentry, d: *mut c::d
         }
         // the RamDir holds what was below, for who reads it without a lock
         let old = super::inode::lower_inode(inode);
-        rebase(inode, new.inode());
+        rebase(inode, new.inode(), false);
         c::iput(old);
         drop(super::dir::replace(d, new));
         ram.inherited(inode);

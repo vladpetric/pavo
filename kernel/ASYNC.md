@@ -1,7 +1,7 @@
 # Names below, later
 
-Status: a prototype is being made, for a measurement. Off unless a mount asks for it, with
-`-o async`. It comes before the log (LOG.md), and may be instead of it.
+Status: a prototype, for a measurement (below), which says to go on. Off unless a mount asks for it, with
+`-o later` (mount(8) takes "async" for itself). It comes before the log (LOG.md), and may be instead of it.
 
 What a log would make faster is what the filesystem below does for each file made or
 removed: that it's done later, by another CPU. That takes no log. It takes a queue in
@@ -36,8 +36,10 @@ and then go below: what they promise is what they promised.
 ## Before it can be more than a prototype
 
 - **Inode numbers.** git remembers a file's, and looks at the file again if it's another. One
-  made in RAM has a number that ext4 doesn't. It has to keep it: in an xattr.
-- **ctime**, for the same reason: set below as it was.
+  made in RAM has a number that ext4 doesn't. It keeps it, in an xattr (done); but readdir
+  says ext4's.
+- **ctime**, for the same reason: set below as it was (done).
+- **Links and times** of what's removed and still open, and of the directory it was in.
 - **Room.** What's been written has to have room below: counted, and with too little left
   each change goes below at once.
 - **Errors below** otherwise: the mount is read-only then, and what's in RAM stays readable.
@@ -46,5 +48,13 @@ and then go below: what they promise is what they promised.
 
 ## The measurement
 
-By LOG.md's: cycles of git's process, 6 checkouts. ext4 17,263 million, PAVO 19,300. It
-goes on if that's under 15,500: 10% less than ext4.
+By LOG.md's: cycles of git's process, 8 checkouts each (2026-12-25), in millions:
+
+| | git's own | the kernel's | all | |
+|---|---|---|---|---|
+| ext4 | 8,633 | 8,891 | 17,524 | |
+| PAVO | 8,486 | 10,807 | 19,293 | +10% |
+| PAVO, later | 8,472 | 6,366 | 14,838 | -15% |
+
+It was to go on if that was under 15,500. Before a file kept its number and ctime, git read
+all of them again at the next checkout: 23,400.

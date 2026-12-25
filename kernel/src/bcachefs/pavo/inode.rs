@@ -128,14 +128,16 @@ pub(super) unsafe fn pin_of<'a>(inode: *mut c::inode) -> &'a AtomicUsize {
 ///
 /// # Safety
 /// @inode is ours, and it and the directory of its one name are locked.
-pub(super) unsafe fn rebase(inode: *mut c::inode, lower: *mut c::inode) {
+pub(super) unsafe fn rebase(inode: *mut c::inode, lower: *mut c::inode, same_ino: bool) {
     unsafe {
         c::ihold(lower);
         // found by the new one's address from here on: another name for it can
         // be made only once the locks are dropped
         c::rust_remove_inode_hash(inode);
         (*inode.cast::<PavoInode>()).lower.store(lower, Release);
-        (*inode).i_ino = (*lower).i_ino;
+        if !same_ino {
+            (*inode).i_ino = (*lower).i_ino;
+        }
         c::rust_insert_inode_hash(inode, lower as usize as _);
         refresh(inode);
         acls_changed(inode);
@@ -215,7 +217,13 @@ impl PavoInode {
             return Err(Errno::ENOMEM);
         };
         let in_ram = sb.data().ram.as_ref().is_some_and(|ram| unsafe { (*lower).i_sb } == ram.mnt.sb());
-        new.fill(lower, if in_ram { ram::INO } else { 0 });
+        new.fill(lower, if in_ram { sb.data().ram.as_ref().map_or(ram::INO, |ram| ram.ino) } else { 0 });
+        if !in_ram && sb.data().queue.is_some() {
+            let kept = unsafe { c::rust_pavo_ino(lower) };
+            if kept != 0 {
+                new.v.set_ino(kept);
+            }
+        }
         let inode = new.insert(hash, is_over, lower.cast())?;
         // What fill() copied may have been changed through the one before, till
         // that was gone, as it has to be for this one to be found
@@ -377,9 +385,9 @@ unsafe fn getattr(dentry: *mut c::dentry, stat: &mut c::kstat, request_mask: u32
             ret_to_result_void(c::vfs_getattr_nosec(&fs.mnt_of(below).path(below), stat, request_mask, flags))
         })?;
         stat.dev = (*(*inode).i_sb).s_dev;
+        // the name's, which stays when the contents move
+        stat.ino = (*inode).i_ino as u64;
         if fs.in_ram(lower_dentry(dentry)) {
-            // the name's, which stay when the contents move
-            stat.ino = (*inode).i_ino as u64;
             stat.nlink = (*inode).__bindgen_anon_1.i_nlink;
         } else if let Some(d) = ram_dir(inode) {
             let with = (*d.dentry()).d_inode;

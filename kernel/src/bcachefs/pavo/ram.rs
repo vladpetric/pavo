@@ -190,6 +190,9 @@ pub(super) struct Ram {
     pinned:           Locked<Mutex, Vec<Pinned>>,
     /// What's in RAM is left to go with it at unmount
     pub(super) spill: bool,
+    /// Set in its files' numbers: INO, and some that another mount's haven't, as
+    /// a file may keep its number when it's below
+    pub(super) ino:   u64,
     /// Files with the same contents have them once: share.rs
     pub(super) share: bool,
     /// All that's in RAM as it's below already, of a mount made read-only
@@ -220,6 +223,7 @@ impl Ram {
             table <- new_lock!(table, "pavofs table"),
             pinned <- new_lock!(Vec::new(), "pavofs pinned"),
             spill,
+            ino: INO | (unsafe { c::rust_pavo_random() } as u64 & 0x3fff_ffff) << 32,
             share,
             staged <- new_lock!(None, "pavofs staged"),
             touched: AtomicPtr::new(null_mut()),
@@ -259,7 +263,7 @@ impl Ram {
     /// # Safety
     /// @dir is a directory of ours over @below, which isn't in RAM, locked for
     /// writing.
-    unsafe fn dir_for(&self, dir: *mut c::inode, below: *mut c::dentry) -> Result<*mut c::dentry, Errno> {
+    pub(super) unsafe fn dir_for(&self, dir: *mut c::inode, below: *mut c::dentry) -> Result<*mut c::dentry, Errno> {
         if let Some(d) = unsafe { ram_dir(dir) } {
             return Ok(d.dentry());
         }
@@ -621,6 +625,15 @@ impl PavoFs {
             }
         }
     }
+}
+
+/// @dentry's name.
+///
+/// # Safety
+/// It's held, and its directory locked for as long.
+pub(super) unsafe fn name_bytes<'a>(dentry: *mut c::dentry) -> &'a [u8] {
+    use crate::util::os_str::OsStrExt;
+    unsafe { crate::os::dentry::qstr_name(&(*dentry).__bindgen_anon_1.d_name) }.as_bytes()
 }
 
 /// Whether @dentry is a directory's.

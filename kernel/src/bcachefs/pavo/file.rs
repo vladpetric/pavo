@@ -380,6 +380,9 @@ crate::vfs_ops! {
     fn fsync(file: *mut c::file, start: i64, end: i64, datasync: i32) -> Result<(), Errno>
     {
         unsafe {
+            if let Some(q) = &fs_of((*file).f_inode).queue {
+                q.drain(&[]);
+            }
             let real = real(file)?;
             let _mounter = as_mounter(file);
             ret_to_result_void(c::vfs_fsync_range(real, start, end, datasync))
@@ -442,7 +445,7 @@ impl StackFileOps for DirFile {
             let _mounter = as_mounter(file);
             let below = lower_dentry(crate::os::file::File::from_raw(file).dentry());
             let (in_ram, part) = (fs.in_ram(below), ram_dir((*file).f_inode));
-            if !in_ram && part.is_none() && (*ctx).pos >= 0 {
+            if !in_ram && part.is_none() && (*ctx).pos >= 0 && fs.queue.as_ref().is_none_or(|q| q.empty()) {
                 // iterate_dir() starts from its file's position, and leaves
                 // where it got to in both
                 (*real).f_pos = (*ctx).pos;
@@ -489,6 +492,7 @@ const FIRST_POS: i64 = 2;
 struct Listing {
     ctx:    c::dir_context,
     to:     *mut c::dir_context,
+    dir:    *mut c::inode,
     /// The number of our directory's parent
     parent: u64,
     /// Set in what's passed on: the inodes' numbers, and the positions
@@ -511,9 +515,9 @@ impl Listing {
         unsafe {
             let dentry = crate::os::file::File::from_raw(file).dentry();
             let mut l = Listing {
-                ctx: core::mem::zeroed(), to,
+                ctx: core::mem::zeroed(), to, dir: (*file).f_inode,
                 parent: (*(*(*dentry).d_parent).d_inode).i_ino as u64,
-                ino: if in_ram { ram::INO } else { 0 },
+                ino: if in_ram { fs_of((*file).f_inode).ram.as_ref().map_or(ram::INO, |ram| ram.ino) } else { 0 },
                 pos, full: false, some: false,
             };
             l.ctx.actor = Some(Self::add);
@@ -533,6 +537,11 @@ impl Listing {
         // SAFETY: the head of run()'s
         unsafe {
             let l = &mut *ctx.cast::<Listing>();
+            // removed, and below for a while yet
+            if l.pos == 0 && let Some(q) = &fs_of(l.dir).queue && q.is_gone(l.dir, core::slice::from_raw_parts(name.cast::<u8>(), len as usize)) {
+                l.some = true;
+                return true;
+            }
             let up = len == 2 && core::slice::from_raw_parts(name.cast::<u8>(), 2) == b"..";
             let ino = if up { l.parent } else { ino | l.ino };
             let to = (*l.to).actor.expect("a dir_context's actor");
