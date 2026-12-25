@@ -17,6 +17,22 @@ and no journal commit: 5,000 one after another take ext4 2.1 s.
 So there's a decision to take after step 2 below: if a checkout isn't 10% faster
 than ext4's by then, this stops there. It isn't worth its risk for less.
 
+**Measured since, before step 2** (2026-12-25; VM 2, CPU cycles of git's process, which
+differ by a few percent between runs where times differ by half; 6 checkouts each, of
+32,857 files written, 719 MB, and 2,230 removed):
+
+| | millions of cycles | |
+|---|---|---|
+| ext4 | 17,263 | |
+| PAVO now | 19,596 | +14% |
+| all in the RAM layer, nothing logged | 14,640 to 14,981 | -13 to -15% |
+| ... and what's written copied and checksummed, 370 | 15,000 to 15,350 | -11 to -13% |
+| tmpfs | 14,373 | -17% |
+
+That's the most a log can bring, with nothing for names removed, order or waiting, and
+with all of ext4's work, and more, on another CPU. It's no more than was asked for above, so
+step 2 waits for a decision; what PAVO costs over ext4 is as much, and is the first to go.
+
 ## Decisions
 
 1. **Off by default.** `-o log`: without it all is as now, and that stays tested. A
