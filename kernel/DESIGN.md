@@ -209,7 +209,11 @@ file's mtime. And what is written below at unmount has new ctimes.
 
 xfstests quick, of 652: with every name in RAM, two fail, for these two reasons
 (generic/080, generic/003); with half of them, so do moves of symlinks and
-directories between the layers (023, 024).
+directories between the layers, swaps, and those that leave a whiteout (023, 024, 025,
+078): each only if the directory it makes, named by its process's number, isn't in RAM
+itself. 436
+is under Folios. generic/615 fails now and then on any filesystem: it kills its own
+loop while stat(1) writes to it, and with plain ext4 stat(1) complains as often.
 
 Tests: `kernel/tests/rules` (the table against `git check-ignore`),
 `kmod-ram.sh`, `kmod-spill.sh`, `kmod-pjd.sh none|ram|mixed`, `kmod-race.py`, and

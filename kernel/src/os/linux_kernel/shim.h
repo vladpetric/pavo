@@ -163,6 +163,7 @@ bool bch2_static_branch_unlikely(struct static_key_false *key);
 /* pavo/queue.rs's */
 u32 rust_pavo_random(void);
 u64 rust_pavo_ino(struct inode *inode, struct timespec64 *btime);
+u64 rust_pavo_cached_ino(struct dentry *dir, const char *name, unsigned int len);
 int rust_pavo_keep_ino(struct dentry *dentry, u64 ino, struct timespec64 btime);
 bool rust_pavo_at_once(struct inode *dir);
 void rust_pavo_set_times(struct inode *inode, struct timespec64 mtime, struct timespec64 ctime);

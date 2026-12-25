@@ -30,6 +30,11 @@ def seen(root=M):
             if "lost+found" in name: continue
             s[name] = (st.st_ino, st.st_mode, st.st_nlink, st.st_uid, st.st_mtime_ns, st.st_ctime_ns, st.st_size if n in fs else 0, get(q) if n in fs else None)
     return s
+def numbers():
+    """readdir(3)'s are stat(2)'s, whichever is asked first."""
+    for p, _, _ in os.walk(M):
+        listed = {e.name: e.inode() for e in os.scandir(p)}; stats = {n: os.lstat(f"{p}/{n}").st_ino for n in listed}
+        assert listed == stats == {e.name: e.inode() for e in os.scandir(p)}, (p, [(n, listed[n], stats[n]) for n in listed if listed[n] != stats[n]][:4])
 def same(a, b, why): assert a == b, (why, [(k, (a.get(k) or [])[:7], (b.get(k) or [])[:7]) for k in {*a, *b} if a.get(k) != b.get(k)][:4])
 def refused(f, *e):
     try: f()
@@ -48,10 +53,10 @@ try:
             if r.random() < .3 and f != "x.o": os.unlink(f"{p}/{f}")
             elif r.random() < .3 and f != "x.o": put(f"{p}/{f}.new", b"new"); os.rename(f"{p}/{f}.new", f"{p}/{f}")
             elif r.random() < .1: os.chmod(f"{p}/{f}", 0o600)
-    was = seen(); assert syncfs() == 0; same(was, seen(), "after a sync"); open("/proc/sys/vm/drop_caches", "w").write("3"); same(was, seen(), "with nothing in memory")
+    was = seen(); numbers(); assert syncfs() == 0; numbers(); same(was, seen(), "after a sync"); open("/proc/sys/vm/drop_caches", "w").write("3"); numbers(); same(was, seen(), "with nothing in memory")
     below = {k: v[7] for k, v in seen(L).items()}; assert below == {k: v[7] for k, v in was.items() if k != "a/x.o"}, "not the same below"
     # directories' links and x.o's own numbers are those of a place in RAM
-    down(); sh("mount", "-o", "loop", top + "/img", L); mount(); now = seen(); files = {k: v for k, v in was.items() if v[7] is not None and k != "a/x.o"}; same(files, {k: now.get(k) for k in files}, "mounted again")
+    down(); sh("mount", "-o", "loop", top + "/img", L); mount(); numbers(); now = seen(); files = {k: v for k, v in was.items() if v[7] is not None and k != "a/x.o"}; same(files, {k: now.get(k) for k in files}, "mounted again")
     print("the same after ok", flush=True)
 
     # the number it keeps is its own business, and not a copy's

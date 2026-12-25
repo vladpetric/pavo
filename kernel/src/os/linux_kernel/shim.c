@@ -1236,6 +1236,21 @@ u64 rust_pavo_ino(struct inode *inode, struct timespec64 *btime)
 	return le64_to_cpu(v.kept);
 }
 
+/* The number of @name in @dir, one of ours, if its inode is in memory, or 0 */
+u64 rust_pavo_cached_ino(struct dentry *dir, const char *name, unsigned int len)
+{
+	struct qstr n = QSTR_INIT(name, len);
+	struct dentry *d;
+	u64 ino = 0;
+
+	n.hash = full_name_hash(dir, name, len);
+	d = d_lookup(dir, &n);
+	if (d && d_really_is_positive(d))
+		ino = d_inode(d)->i_ino;
+	dput(d);
+	return ino;
+}
+
 int rust_pavo_keep_ino(struct dentry *dentry, u64 ino, struct timespec64 btime)
 {
 	struct pavo_ino v = {

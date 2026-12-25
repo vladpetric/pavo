@@ -24,11 +24,12 @@ use cstruct_macros::vtable;
 
 use crate::c;
 use crate::os::lower::{self, AsMounter, LowerFile, LowerMnt};
-use crate::util::alloc::{kbox_new, KBox};
+use crate::util::alloc::{kbox_new, KBox, Vec};
 use crate::posix::mode::umode_t;
 use crate::types::CStatic;
 use crate::util::errno::{Errno, errptr_to_result, loff_to_result, ret_to_result_void};
 use crate::util::ffi::{c_char, c_long, c_void};
+use crate::util::os_str::{OsStr, OsStrExt};
 
 use super::content::{self, content, content_inode, Reading};
 use super::inode::{later_of, maps_of, refresh};
@@ -472,7 +473,7 @@ impl StackFileOps for DirFile {
             let _mounter = as_mounter(file);
             let below = lower_dentry(crate::os::file::File::from_raw(file).dentry());
             let (in_ram, part) = (fs.in_ram(below), ram_dir((*file).f_inode));
-            if !in_ram && part.is_none() && (*ctx).pos >= 0 && fs.queue.as_ref().is_none_or(|q| q.empty()) {
+            if !in_ram && part.is_none() && (*ctx).pos >= 0 && fs.queue.is_none() {
                 // iterate_dir() starts from its file's position, and leaves
                 // where it got to in both
                 (*real).f_pos = (*ctx).pos;
@@ -482,11 +483,16 @@ impl StackFileOps for DirFile {
             if (*ctx).pos >= 0 {
                 // its end is when it has no more to say
                 loop {
-                    let l = Listing::run(file, ctx, real, in_ram, 0)?;
-                    if l.full || in_ram {
+                    let (full, some) = if fs.queue.is_some() && !in_ram {
+                        Batch::run(file, ctx, real)?
+                    } else {
+                        let l = Listing::run(file, ctx, real, in_ram, 0)?;
+                        (l.full, l.some)
+                    };
+                    if full || in_ram {
                         return Ok(());
                     }
-                    if !l.some {
+                    if !some {
                         break;
                     }
                 }
@@ -519,7 +525,6 @@ const FIRST_POS: i64 = 2;
 struct Listing {
     ctx:    c::dir_context,
     to:     *mut c::dir_context,
-    dir:    *mut c::inode,
     /// The number of our directory's parent
     parent: u64,
     /// Set in what's passed on: the inodes' numbers, and the positions
@@ -542,7 +547,7 @@ impl Listing {
         unsafe {
             let dentry = crate::os::file::File::from_raw(file).dentry();
             let mut l = Listing {
-                ctx: core::mem::zeroed(), to, dir: (*file).f_inode,
+                ctx: core::mem::zeroed(), to,
                 parent: (*(*(*dentry).d_parent).d_inode).i_ino as u64,
                 ino: if in_ram { fs_of((*file).f_inode).ram.as_ref().map_or(ram::INO, |ram| ram.ino) } else { 0 },
                 pos, full: false, some: false,
@@ -564,11 +569,6 @@ impl Listing {
         // SAFETY: the head of run()'s
         unsafe {
             let l = &mut *ctx.cast::<Listing>();
-            // removed, and below for a while yet
-            if l.pos == 0 && let Some(q) = &fs_of(l.dir).queue && q.is_gone(l.dir, core::slice::from_raw_parts(name.cast::<u8>(), len as usize)) {
-                l.some = true;
-                return true;
-            }
             let up = len == 2 && core::slice::from_raw_parts(name.cast::<u8>(), 2) == b"..";
             let ino = if up { l.parent } else { ino | l.ino };
             let to = (*l.to).actor.expect("a dir_context's actor");
@@ -577,6 +577,121 @@ impl Listing {
             l.some = true;
             l.full |= !more;
             more
+        }
+    }
+}
+
+/// Some names of a directory below, with a queue: a file that was in it has the
+/// number that it had in RAM, and to know it takes a lookup, which can't be had
+/// while the directory below is being listed.
+#[repr(C)]
+struct Batch {
+    ctx:   c::dir_context,
+    dir:   *mut c::inode,
+    /// One after the other
+    names: Vec<u8>,
+    each:  Vec<Listed>,
+    err:   Option<Errno>,
+    /// There was something
+    some:  bool,
+}
+
+struct Listed {
+    len: usize,
+    pos: i64,
+    ino: u64,
+    ty:  u32,
+}
+
+/// So many at a time.
+const BATCH: usize = 64;
+
+impl Batch {
+    /// Listing::run() of a directory that isn't in RAM: whether the reader had no
+    /// room for more, and whether there was something.
+    ///
+    /// # Safety
+    /// As that one's.
+    unsafe fn run(file: *mut c::file, to: *mut c::dir_context, real: *mut c::file) -> Result<(bool, bool), Errno> {
+        unsafe {
+            let dentry = crate::os::file::File::from_raw(file).dentry();
+            let mut b = Batch { ctx: core::mem::zeroed(), dir: (*file).f_inode, names: Vec::new(), each: Vec::new(), err: None, some: false };
+            b.ctx.actor = Some(Self::add);
+            b.ctx.count = (*to).count;
+            b.ctx.dt_flags_mask = (*to).dt_flags_mask;
+            (*real).f_pos = (*to).pos;
+            ret_to_result_void(c::iterate_dir(real, (&raw mut b).cast()))?;
+            if let (Some(e), true) = (b.err, b.each.is_empty()) {
+                return Err(e);
+            }
+
+            let actor = (*to).actor.expect("a dir_context's actor");
+            let mut at = 0;
+            for l in b.each.iter() {
+                let name = &b.names[at..at + l.len];
+                at += l.len;
+                let ino = match name {
+                    b"." => l.ino,
+                    b".." => (*(*(*dentry).d_parent).d_inode).i_ino as u64,
+                    _ => number(dentry, name, l),
+                };
+                (*to).pos = l.pos;
+                if !actor(to, name.as_ptr().cast(), l.len as i32, l.pos, ino, l.ty) {
+                    return Ok((true, true));
+                }
+            }
+            (*to).pos = b.ctx.pos;
+            Ok((false, b.some))
+        }
+    }
+
+    unsafe extern "C" fn add(ctx: *mut c::dir_context, name: *const c_char, len: i32, pos: i64, ino: u64, ty: u32)
+        -> bool
+    {
+        // SAFETY: the head of run()'s
+        unsafe {
+            let b = &mut *ctx.cast::<Batch>();
+            let name = core::slice::from_raw_parts(name.cast::<u8>(), len as usize);
+            // removed, and below for a while yet
+            if fs_of(b.dir).queue.as_ref().is_some_and(|q| q.is_gone(b.dir, name)) {
+                b.some = true;
+                return true;
+            }
+            if b.each.len() == BATCH {
+                return false;
+            }
+            let was = b.names.len();
+            let added = name.iter().try_for_each(|c| b.names.push(*c)).and_then(|()| b.each.push(Listed { len: name.len(), pos, ino, ty }));
+            if let Err(e) = added {
+                b.names.truncate(was);
+                b.err = Some(e.into());
+                return false;
+            }
+            b.some = true;
+            true
+        }
+    }
+}
+
+/// What stat(2) says is the number of @name, in our directory @dir, that's @l below.
+///
+/// # Safety
+/// @dir is held, and locked shared; the caller is the mounter.
+unsafe fn number(dir: *mut c::dentry, name: &[u8], l: &Listed) -> u64 {
+    unsafe {
+        if l.ty != c::DT_REG && l.ty != c::DT_UNKNOWN {
+            return l.ino;
+        }
+        let known = c::rust_pavo_cached_ino(dir, name.as_ptr().cast(), name.len() as u32);
+        if known != 0 {
+            return known;
+        }
+        // one that fails is said to be what it's below: stat(2) says why
+        let below = lower::LowerRef::lookup(lower_dentry(dir), &crate::os::dentry::qstr(OsStr::from_bytes(name)));
+        let Some(inode) = below.as_ref().ok().map(|b| b.inode()).filter(|i| !i.is_null()) else { return l.ino };
+        match c::rust_pavo_ino(inode, core::ptr::null_mut()) {
+            0    => l.ino,
+            kept => kept,
         }
     }
 }

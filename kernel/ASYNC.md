@@ -46,7 +46,11 @@ Each found or shown by a test (scripts/testvm/kmod-queue.py, kmod-later.py):
 - **Inode numbers and ctime.** git remembers a file's, and reads the file again if they're
   others. One made in RAM keeps its number, in an xattr below (`trusted.pavo.ino`, which PAVO
   doesn't show, with the number it has there, so that a copy of the file isn't taken for it);
-  and its ctime. readdir says ext4's number, as overlayfs does.
+  and its ctime. readdir says that number too: from the inode in memory, or else it looks
+  the file up below. At first it said ext4's, and xfstests' generic/637 fails with that,
+  though only if the files it lists are below by then. A listing takes longer: of 60,000
+  files whose inodes of ours aren't in memory, 92 ms and not 23, and 0.65 s and not 0.08
+  with nothing in memory. stat(2) of each, which mostly follows, finds the same work done.
 - **Times and links** of a directory and of a removed file are what they'll be at once, and
   aren't changed by the queue.
 - **A mapping that's written to** keeps a file where it is, and msync(2) goes to the file below

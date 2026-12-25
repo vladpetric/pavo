@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Runs inside the VM as root: configures xfstests to test PAVO; with
 # PAVO_KMOD=1, its kernel module, and then with PAVO_RULES=FILE, a table of
-# names it keeps in RAM.
+# names it keeps in RAM. The images grow to 20 GiB and more: PAVO_XFS_IMAGES is
+# the directory they're in, if /var/lib hasn't the room.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 install -m 755 "$here/mount.fuse.pavo" /sbin/mount.fuse.pavo
 # The lowers and logs live on their own ext4, apart from the crash test's disks.
-img=/var/lib/pavo-xfs.img
+images=${PAVO_XFS_IMAGES:-/var/lib}
+img=$images/pavo-xfs.img
 if ! mountpoint -q /mnt/xfsbase; then
     # ea_inode: xattr values up to 64 KiB, which xfstests expects of FUSE;
     # PAVO takes its limits from the lower filesystem.
@@ -16,7 +18,7 @@ if ! mountpoint -q /mnt/xfsbase; then
 fi
 # SCRATCH's lower is a filesystem of its own, as a scratch device would be:
 # tests that fill it (generic/103) must not leave TEST full.
-simg=/var/lib/pavo-xfs-scratch.img
+simg=$images/pavo-xfs-scratch.img
 if ! mountpoint -q /mnt/xfsbase/pavo-scratch; then
     [[ -f $simg ]] || { truncate -s 20G "$simg"; mkfs.ext4 -q -F -O ea_inode "$simg"; }
     rm -rf /mnt/xfsbase/pavo-scratch /mnt/xfsbase/pavo-scratch.log
