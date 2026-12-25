@@ -1078,8 +1078,7 @@ void rust_pavo_set_ctime(struct inode *inode, struct timespec64 ctime)
 
 /*
  * The thread of a queue (pavo/queue.rs): @apply is called for each thing pushed,
- * in order, a moment after, for a file to be written first; at once if somebody
- * waits.
+ * in order.
  */
 struct pavo_queue {
 	void (*apply)(void *arg);
@@ -1101,6 +1100,12 @@ bool rust_pavo_queue_hurried(struct pavo_queue *q)
 	return atomic_read(&q->waiting) || READ_ONCE(q->stop);
 }
 
+/* For @ms, or till somebody waits: by the queue's thread */
+void rust_pavo_queue_lag(struct pavo_queue *q, unsigned int ms)
+{
+	wait_event_idle_timeout(q->work, rust_pavo_queue_hurried(q), msecs_to_jiffies(ms));
+}
+
 static int pavo_queue_thread(void *arg)
 {
 	struct pavo_queue *q = arg;
@@ -1109,7 +1114,6 @@ static int pavo_queue_thread(void *arg)
 		wait_event_idle(q->work, !rust_pavo_queue_empty(q) || READ_ONCE(q->stop));
 		if (rust_pavo_queue_empty(q))
 			break;
-		wait_event_idle_timeout(q->work, rust_pavo_queue_hurried(q), HZ / 50);
 		while (!rust_pavo_queue_empty(q)) {
 			q->apply(q->arg);
 			atomic64_inc_return_release(&q->applied);

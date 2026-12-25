@@ -30,7 +30,7 @@ enum Op {
     /// A dentry of ours, held, made in RAM
     Made(LowerRef),
     /// What's below, in its directory there
-    Gone { dir: *mut c::inode, parent: LowerRef, victim: LowerRef, bucket: usize, id: u64 },
+    Gone { dir: *mut c::inode, parent: LowerRef, victim: LowerRef, is_dir: bool, bucket: usize, id: u64 },
 }
 
 /// A name removed and still below, in the directory that's an inode of ours: which
@@ -42,9 +42,16 @@ struct Name {
 }
 
 const BUCKETS: usize = 4096;
+/// How far behind the queue is, in ms, unless somebody waits: who makes many
+/// files is in another directory by then, mostly, and neither waits for the
+/// other's lock.
+const LAG: u64 = 500;
+/// But not with more than this in it.
+const MOST: usize = 50_000;
 
 struct State {
-    ops:   Vec<Option<Op>>,
+    /// With when they were pushed
+    ops:   Vec<Option<(Op, u64)>>,
     next:  usize,
     gone:  Vec<Vec<Name>>,
     last:  u64,
@@ -109,9 +116,11 @@ impl Queue {
 
     /// All applied, and no more is: for the unmount.
     pub(super) fn stop(&self) {
-        let raw = self.raw.swap(core::ptr::null_mut(), AcqRel);
+        let raw = self.raw();
         if !raw.is_null() {
+            // its thread asks it till it's done
             unsafe { c::rust_pavo_queue_stop(raw) }
+            self.raw.store(core::ptr::null_mut(), Release);
         }
     }
 
@@ -126,7 +135,7 @@ impl Queue {
             state.ops.truncate(left);
             state.next = 0;
         }
-        state.ops.push(Some(op))?;
+        state.ops.push(Some((op, unsafe { c::rust_ms() })))?;
         unsafe { c::rust_pavo_queue_pushed(self.raw()) };
         Ok(())
     }
@@ -144,7 +153,7 @@ impl Queue {
     ///
     /// # Safety
     /// It's ours, over a file below, its directory locked.
-    pub(super) unsafe fn remove(&self, dentry: *mut c::dentry) -> Result<(), Errno> {
+    pub(super) unsafe fn remove(&self, dentry: *mut c::dentry, is_dir: bool) -> Result<(), Errno> {
         unsafe {
             let parent = (*dentry).d_parent;
             let dir = (*parent).d_inode;
@@ -157,7 +166,7 @@ impl Queue {
             state.last += 1;
             let id = state.last;
             state.gone[bucket].push(Name { dir, name, id })?;
-            let op = Op::Gone { dir, parent: LowerRef::get(lower_dentry(parent)), victim: LowerRef::get(lower_dentry(dentry)), bucket, id };
+            let op = Op::Gone { dir, parent: LowerRef::get(lower_dentry(parent)), victim: LowerRef::get(lower_dentry(dentry)), is_dir, bucket, id };
             // our inode for the directory stays while it's in the table
             c::ihold(dir);
             if let Err(e) = self.push(&mut state, op) {
@@ -175,6 +184,17 @@ impl Queue {
     pub(super) fn is_gone(&self, dir: *mut c::inode, name: &[u8]) -> bool {
         self.gone.load(Acquire) != 0 &&
             self.state.lock().gone[bucket(dir, name)].iter().any(|n| n.dir == dir && &n.name[..] == name)
+    }
+
+    /// Whether nothing is in the directory @dentry but what's removed: below.
+    ///
+    /// # Safety
+    /// It's ours, below, locked.
+    pub(super) unsafe fn is_empty_dir(&self, dentry: *mut c::dentry) -> bool {
+        unsafe {
+            let inode = (*dentry).d_inode;
+            ram::names(&fs_of(inode).lower, lower_dentry(dentry)).is_ok_and(|names| names.iter().all(|e| self.is_gone(inode, &e.name)))
+        }
     }
 
     pub(super) fn empty(&self) -> bool {
@@ -265,6 +285,17 @@ impl Queue {
 /// The next op done.
 unsafe extern "C" fn apply(arg: *mut c_void) {
     let q = unsafe { &*arg.cast::<Queue>() };
+    loop {
+        let state = q.state.lock();
+        let since = state.ops[state.next].as_ref().map_or(0, |(_, at)| *at);
+        let many = state.ops.len() - state.next > MOST;
+        drop(state);
+        let age = unsafe { c::rust_ms() }.saturating_sub(since);
+        if age >= LAG || many || unsafe { c::rust_pavo_queue_hurried(q.raw()) } {
+            break;
+        }
+        unsafe { c::rust_pavo_queue_lag(q.raw(), (LAG - age) as u32 + 1) };
+    }
     let op = {
         let mut state = q.state.lock();
         let at = state.next;
@@ -272,16 +303,16 @@ unsafe extern "C" fn apply(arg: *mut c_void) {
         state.ops[at].take()
     };
     match op {
-        Some(Op::Made(dentry)) => {
+        Some((Op::Made(dentry), _)) => {
             if let Err(e) = unsafe { q.settle(&dentry) } {
                 warn(format_args!("a new file is only in RAM: {}", e.to_errno()));
             }
         }
-        Some(Op::Gone { dir, parent, victim, bucket, id }) => {
+        Some((Op::Gone { dir, parent, victim, is_dir, bucket, id }, _)) => {
             let removed = unsafe {
                 let lower = &fs_of(dir).lower;
                 let _mounter = lower.as_mounter();
-                lower::remove(lower, parent.as_ptr(), victim.as_ptr(), false)
+                lower::remove(lower, parent.as_ptr(), victim.as_ptr(), is_dir)
             };
             if let Err(e) = removed {
                 warn(format_args!("a removed file is still below: {}", e.to_errno()));

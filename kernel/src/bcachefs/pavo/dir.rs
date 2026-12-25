@@ -162,9 +162,18 @@ unsafe fn remove(dir: *mut c::inode, dentry: *mut c::dentry, is_dir: bool) -> Re
         if let Some(q) = &fs.queue {
             let inode = (*dentry).d_inode;
             if is_dir {
-                q.drain(&[dir, inode]);
+                if !fs.in_ram(victim) && !q.empty() {
+                    if !q.is_empty_dir(dentry) {
+                        return Err(Errno::ENOTEMPTY);
+                    }
+                    ram::remove_dir(fs, inode)?;
+                    q.remove(dentry, true)?;
+                    c::clear_nlink(inode);
+                    refresh(dir);
+                    return Ok(());
+                }
             } else if !fs.in_ram(victim) && (*inode).i_mode as u32 & c::S_IFMT == c::S_IFREG && (*inode).__bindgen_anon_1.i_nlink == 1 &&
-                q.remove(dentry).is_ok()
+                q.remove(dentry, false).is_ok()
             {
                 c::clear_nlink(inode);
                 ram::name_gone(fs, inode);
@@ -255,7 +264,7 @@ unsafe fn move_name(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentry, flags
                 return Err(Errno::EXDEV);
             }
             // out of RAM: it replaces one below, and then one in RAM is left
-            content::settle(fs, old, new, to, true)?;
+            content::settle(fs, old, new, to, fs.queue.is_none())?;
             if !onto.is_null() && fs.in_ram(lower_dentry(new)) {
                 let home = fs.home_of((*new).d_parent, lower_dentry(new))?;
                 lower::remove(home.mnt, home.dir, lower_dentry(new), false)?;
@@ -394,7 +403,9 @@ impl StackInodeOps for DirOps {
     {
         unsafe {
             let fs = fs_of(old_dir);
-            if let Some(q) = &fs.queue {
+            // a file's name that isn't one that's still to go: at once, though what
+            // came before isn't below yet
+            if let Some(q) = &fs.queue && (flags != 0 || ram::is_dir(old) || q.is_gone(new_dir, ram::name_bytes(new)) || q.is_gone(old_dir, ram::name_bytes(old))) {
                 q.drain(&[old_dir, new_dir, (*old).d_inode, if (*new).d_inode.is_null() { old_dir } else { (*new).d_inode }]);
             }
             // by both names it has had
