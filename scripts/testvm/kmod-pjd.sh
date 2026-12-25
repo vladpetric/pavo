@@ -4,9 +4,9 @@
 # their first random digit, so that most tests have files in both places.
 #   kmod-pjd.sh ram|mixed|none [TEST...]
 # In "mixed", a link from one to the other, or a move of what isn't a file with
-# one name, is EXDEV, and what a test does after that fails too. So there a test
-# (and what is moved has a new inode number). So there a test
-# file fails only if the first thing in it to go wrong is something else.
+# one name, is EXDEV, and what a test does after that fails too
+# (and what is moved has a new inode number: in RAM they're from 2^62 on).
+# So there a test file fails only if the first thing in it to go wrong is something else.
 set -euo pipefail
 D=$(mktemp -d /var/tmp/kmod-pjd.XXXX)
 trap 'cd /; umount -q "$D/m" 2> /dev/null || true; umount -q "$D/l" 2> /dev/null || true; rm -rf --one-file-system "$D"' EXIT
@@ -37,7 +37,9 @@ for f in sorted(os.listdir(sys.argv[1])):
     first = next((l for l in lines if l.startswith("not ok") and "# TODO" not in l), None)
     if not any(re.match("(not )?ok|1\\.\\.0", l) for l in lines): bad.append((f, "it said nothing"))
     elif first is None: clean += 1
-    elif re.search(r"tried '(-\S+ \S+ )*(link|rename) .*got EXDEV|tried 'lstat .*expected (\S*,)?46\d{17}\b.*got", first): crossed += 1
+    elif re.search(r"tried '(-\S+ \S+ )*(link|rename) .*got EXDEV|tried 'lstat .*expected (\S*,)?[4-9]\d{18}\b.*got", first):
+        crossed += 1
+        if os.environ.get("SHOW"): print(f"  {f}: {first}")
     else: bad.append((f, first))
 print(f"{clean} test files clean, {crossed} up to a link or a move between RAM and below, {len(bad)} wrong")
 for f, why in bad: print(f"  {f}: {why}")
