@@ -268,7 +268,7 @@ impl<'a> Spill<'a> {
                             start()?.link(moved.dentry())?
                         }
                         None => {
-                            let (_, file) = content::copy(self.ram, from.as_ptr(), raw, self.lower)?;
+                            let (_, file) = content::copy(self.ram, from.as_ptr(), raw, self.lower, None)?;
                             let file = crate::os::file::File::from_raw(file.as_ptr());
                             start()?.link(file.dentry())?
                         }

@@ -176,7 +176,9 @@ pub(super) unsafe fn overflow(fs: &PavoFs, inode: *mut c::inode, from: *mut c::d
         if c::rust_mapping_deny_writable(mapping) != 0 {
             return Err(Errno::EXDEV);
         }
-        let moved = copy(&ram.mnt, from, inode, &fs.lower).and_then(|(old, new)| {
+        // one that's to settle is made where it will be
+        let near = if later_of(inode).load(Acquire) == super::queue::TO_SETTLE { directory_of(inode) } else { None };
+        let moved = copy(&ram.mnt, from, inode, &fs.lower, near.as_ref().map(|d| lower_dentry(d.as_ptr())).filter(|d| !fs.in_ram(*d))).and_then(|(old, new)| {
             Ok((old, kbox_new(Content { file: new, was: AtomicPtr::new(null_mut()) })?))
         });
         let (old, new) = match moved {
@@ -252,7 +254,7 @@ pub(super) unsafe fn settle(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentr
             ret_to_result_void(c::vfs_fsync(moved.file.as_ptr(), 0))?;
         } else {
             // one that has no xattrs gives it another number, some day
-            let _ = c::rust_pavo_keep_ino(moved.dentry(), (*inode).i_ino as u64);
+            let _ = c::rust_pavo_keep_ino(moved.dentry(), (*inode).i_ino as u64, btime(fs, lower_dentry(old))?);
         }
         let name = (*new).__bindgen_anon_1.d_name;
         let onto = NonNull::new((*new).d_inode).map(|_| lower_dentry(new)).filter(|d| !fs.in_ram(*d));
@@ -293,20 +295,34 @@ pub(super) unsafe fn settle(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentr
     }
 }
 
-/// A copy of the file @from, on @mnt, with no name, on @to: both, open. Its
+/// The directory of ours that @inode has a name in.
+///
+/// # Safety
+/// @inode is ours, held.
+unsafe fn directory_of(inode: *mut c::inode) -> Option<LowerRef> {
+    unsafe {
+        let name = LowerRef::adopt(NonNull::new(c::d_find_any_alias(inode))?);
+        Some(LowerRef::adopt(NonNull::new(c::dget_parent(name.as_ptr()))?))
+    }
+}
+
+/// A copy of the file @from, on @mnt, with no name, on @to, in the directory @near
+/// there: both, open. Its
 /// contents are those of @ours, the inode of ours over it, which may share them,
 /// if that isn't NULL.
 ///
 /// # Safety
 /// @from is a regular file's, held, that nobody writes to, and @ours too.
-pub(super) unsafe fn copy(mnt: &LowerMnt, from: *mut c::dentry, ours: *mut c::inode, to: &LowerMnt) -> Result<(LowerFile, LowerFile), Errno> {
+pub(super) unsafe fn copy(mnt: &LowerMnt, from: *mut c::dentry, ours: *mut c::inode, to: &LowerMnt, near: Option<*mut c::dentry>)
+    -> Result<(LowerFile, LowerFile), Errno>
+{
     unsafe {
         let _mounter = to.as_mounter();
         // an object's data may be moved meanwhile, by another of its files
         let _reading = Reading::start();
         let data = if ours.is_null() { None } else { share::object(ours) }.map_or(from, |o| o.dentry());
         let old = lower::open(mnt, data, c::O_RDWR | c::O_LARGEFILE | c::O_NOATIME)?;
-        let new = lower::tmpfile(to)?;
+        let new = lower::tmpfile_in(to, near.unwrap_or(to.root()))?;
 
         let size = c::i_size_read((*from).d_inode);
         copy_data(old.as_ptr(), new.as_ptr(), size)?;
@@ -391,6 +407,10 @@ pub(super) unsafe fn copy_meta(from: *mut c::dentry, to: &LowerMnt, new: *mut c:
             if let Some(Ok(acl)) = NonNull::new(c::get_inode_acl(inode, ty as i32)).map(errptr_to_result) {
                 let acl = PosixAcl::from_raw(acl.cast());
                 ret_to_result_void(c::vfs_set_acl(no_idmap(), new, name.as_ptr().cast(), acl.as_raw().cast()))?;
+            } else if ty == AclType::Access && let Some(Ok(acl)) = NonNull::new(c::get_inode_acl(made, ty as i32)).map(errptr_to_result) {
+                // its directory's, that @from had no more
+                drop(PosixAcl::from_raw(acl.cast()));
+                ret_to_result_void(c::vfs_remove_acl(no_idmap(), new, name.as_ptr().cast()))?;
             }
         }
         drop(write);
@@ -442,6 +462,18 @@ unsafe fn copy_xattrs(from: *mut c::dentry, new: *mut c::dentry) -> Result<(), E
     }
 }
 
+/// When @dentry, below or in RAM, was made: 0 if it doesn't say.
+///
+/// # Safety
+/// It's held.
+pub(super) unsafe fn btime(fs: &PavoFs, dentry: *mut c::dentry) -> Result<c::timespec64, Errno> {
+    unsafe {
+        let mut st: c::kstat = core::mem::zeroed();
+        ret_to_result_void(c::vfs_getattr_nosec(&fs.mnt_of(dentry).path(dentry), &mut st, c::STATX_BTIME, 0))?;
+        Ok(st.btime)
+    }
+}
+
 /// As much of a file that's to settle is in RAM: it goes on below, which says
 /// then if it has no room.
 pub(super) const TO_SETTLE_MAX: i64 = 256 << 10;
@@ -456,9 +488,12 @@ pub(super) unsafe fn cap(fs: &PavoFs, inode: *mut c::inode, lower: *mut c::dentr
         if end <= TO_SETTLE_MAX || later_of(inode).load(Acquire) != super::queue::TO_SETTLE || !content_slot(inode).load(Acquire).is_null() {
             return Ok(());
         }
-        match overflow(fs, inode, lower, false) {
-            Err(e) if ram::is_full(e) && fs.queue.as_ref().is_some_and(|q| q.make_room(&[inode])) => overflow(fs, inode, lower, false),
-            r => r,
+        let mut seen = super::queue::went(fs);
+        loop {
+            match overflow(fs, inode, lower, false) {
+                Err(e) if ram::is_full(e) && fs.queue.as_ref().is_some_and(|q| q.make_room(null_mut(), &mut seen)) => {}
+                r => return r,
+            }
         }
     }
 }

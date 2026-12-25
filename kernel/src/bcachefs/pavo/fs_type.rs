@@ -218,7 +218,7 @@ impl FsType for Pavo {
 
     fn reconfigure(fc: &mut FsContext<Self>, sb: ReconfSuper<'_, PavoFs>) -> Result<(), Errno> {
         if let Some(q) = &sb.sb().data().queue {
-            q.drain(&[]);
+            q.drain();
             q.failed()?;
         }
         let rules = fc.ctx().rules.take();

@@ -401,10 +401,20 @@ impl Drop for LowerFile {
 /// A new file with no name on @mnt, in its root, open to be read and written:
 /// it can be given a name.
 pub fn tmpfile(mnt: &LowerMnt) -> Result<LowerFile, Errno> {
+    // SAFETY: the mount's
+    unsafe { tmpfile_in(mnt, mnt.root()) }
+}
+
+/// The same, in the directory @dir: which it's near to, and has from what a file
+/// made there does.
+///
+/// # Safety
+/// @dir is on @mnt, held.
+pub unsafe fn tmpfile_in(mnt: &LowerMnt, dir: *mut c::dentry) -> Result<LowerFile, Errno> {
     let _write = mnt.want_write()?;
     let flags = c::O_RDWR | c::O_LARGEFILE | c::O_NOATIME;
     or_err(unsafe {
-        c::kernel_tmpfile_open(no_idmap(), &mnt.path(mnt.root()), (c::S_IFREG | 0o600) as u16, flags as i32, mnt.cred())
+        c::kernel_tmpfile_open(no_idmap(), &mnt.path(dir), (c::S_IFREG | 0o600) as u16, flags as i32, mnt.cred())
     }).map(LowerFile)
 }
 

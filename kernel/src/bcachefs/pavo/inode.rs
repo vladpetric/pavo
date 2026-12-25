@@ -245,7 +245,7 @@ impl PavoInode {
         let in_ram = sb.data().ram.as_ref().is_some_and(|ram| unsafe { (*lower).i_sb } == ram.mnt.sb());
         new.fill(lower, if in_ram { sb.data().ram.as_ref().map_or(ram::INO, |ram| ram.ino) } else { 0 });
         if !in_ram && sb.data().queue.is_some() {
-            let kept = unsafe { c::rust_pavo_ino(lower) };
+            let kept = unsafe { c::rust_pavo_ino(lower, null_mut()) };
             if kept != 0 {
                 new.v.set_ino(kept);
             }
@@ -357,6 +357,13 @@ crate::vfs_ops! {
     {
         unsafe {
             let inode = (*dentry).d_inode;
+            // with some flags, nothing can be named or made there after
+            if let Some(q) = &fs_of(inode).queue {
+                q.settle_locked(dentry, null_mut()).map_err(|e| if e == Errno::ESTALE { Errno::EBUSY } else { e })?;
+                if (*inode).i_mode as u32 & c::S_IFMT == c::S_IFDIR {
+                    q.finish_in(inode)?;
+                }
+            }
             let _write = fs_of(inode).mnt_of(content(dentry)).want_write()?;
             let ret = c::vfs_fileattr_set(no_idmap(), content(dentry), fa);
             refresh(inode);
@@ -411,6 +418,16 @@ unsafe fn getattr(dentry: *mut c::dentry, stat: &mut c::kstat, request_mask: u32
             ret_to_result_void(c::vfs_getattr_nosec(&fs.mnt_of(below).path(below), stat, request_mask, flags))
         })?;
         stat.dev = (*(*inode).i_sb).s_dev;
+        if request_mask & c::STATX_BTIME != 0 && (*inode).i_mode as u32 & c::S_IFMT == c::S_IFREG {
+            // when it was made, wherever it has been since
+            if fs.in_ram(lower_dentry(dentry)) {
+                if below != lower_dentry(dentry) {
+                    stat.btime = content::btime(fs, lower_dentry(dentry))?;
+                }
+            } else if fs.queue.is_some() {
+                c::rust_pavo_ino((*below).d_inode, &mut stat.btime);
+            }
+        }
         // the name's, which stays when the contents move
         stat.ino = (*inode).i_ino as u64;
         if fs.in_ram(lower_dentry(dentry)) || later_of(inode).load(Acquire) == queue::TO_GO {
@@ -495,8 +512,9 @@ unsafe fn set_acl(dentry: *mut c::dentry, acl: *mut c::posix_acl, ty: i32) -> Re
 
     unsafe {
         let inode = (*dentry).d_inode;
-        let lower = content(dentry);
         let fs = fs_of(inode);
+        content::cap(fs, inode, lower_dentry(dentry), i64::MAX)?;
+        let lower = content(dentry);
         let _write = fs.mnt_of(lower).want_write()?;
         let ret = if acl.is_null() {
             c::vfs_remove_acl(no_idmap(), lower, name)

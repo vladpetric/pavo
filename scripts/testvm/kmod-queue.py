@@ -10,7 +10,7 @@ seed = int(sys.argv[1]) if len(sys.argv) > 1 else int(time.time()) % 100000; r =
 top = tempfile.mkdtemp(prefix="kmod-queue.", dir=os.environ.get("KMOD_TMP", "/var/tmp")); L, M = top + "/l", top + "/m"; libc = ctypes.CDLL(None, use_errno=True)
 def sh(*a, **k): return subprocess.run(a, check=True, **k)
 def fresh(size):
-    sh("truncate", "-s", "0", top + "/img"); sh("truncate", "-s", size, top + "/img"); sh("mkfs.ext4", "-qF", "-E", "lazy_itable_init=0,lazy_journal_init=0", top + "/img"); sh("mount", "-o", "loop", top + "/img", L); mount()
+    sh("truncate", "-s", "0", top + "/img"); sh("truncate", "-s", size, top + "/img"); sh("mkfs.ext4", "-qF", "-E", "lazy_itable_init=0,lazy_journal_init=0", top + "/img"); sh("mount", "-o", "loop,dioread_lock", top + "/img", L); mount() # without which ext4 itself loses data on a full disk: ext4-full-repro.py
 def mount(): sh("mount", "-i", "-t", "pavofs", "-o", f"later,rules={top}/rules", L, M)
 def down(): sh("umount", "-i", M); sh("umount", L)
 def syncfs():
@@ -77,6 +77,37 @@ try:
     ts = [threading.Thread(target=some, args=(k,)) for k in range(4)]; [t.start() for t in ts]; [t.join() for t in ts]; want = sorted(f"{k}.{i}" for k in range(4) for i in range(0, 8000, 8))
     assert sorted(os.listdir(M + "/many")) == want; assert syncfs() == 0; assert sorted(os.listdir(L + "/many")) == want == sorted(os.listdir(M + "/many")); sh("rm", "-r", M + "/many"); assert syncfs() == 0 and not os.path.lexists(L + "/many"); down(); print("many ok", flush=True)
 
+    # what a file that waits is given is what it can have below, and what its directory asks for holds for it
+    fresh("1G"); n = 0; put(M + "/x", b"x")
+    try:
+        while n < 5000: os.setxattr(M + "/x", f"user.{n}", b"v" * 100); n += 1
+    except OSError as e: assert e.errno == errno.ENOSPC, e
+    assert n < 100, f"{n} attributes, more than ext4 has room for"; assert syncfs() == 0 and len(os.listxattr(L + "/x")) >= n
+    lsattr = lambda p: out("lsattr", "-d", p).split()[0]; out = lambda *a: subprocess.run(a, check=True, stdout=subprocess.PIPE, text=True).stdout; birth = lambda p: out("stat", "-c", "%W %w", p)
+    put(M + "/i", b"i"); sh("chattr", "+i", M + "/i"); assert refused(lambda: os.unlink(M + "/i"), errno.EPERM); assert syncfs() == 0 and get(L + "/i") == b"i" and "i" in lsattr(L + "/i"); sh("chattr", "-i", M + "/i"); os.unlink(M + "/i")
+    os.mkdir(M + "/di"); put(M + "/di/a", b"a"); put(M + "/di/b", b"b"); os.unlink(M + "/di/b"); sh("chattr", "+i", M + "/di"); assert syncfs() == 0 and os.listdir(L + "/di") == ["a"]; sh("chattr", "-i", M + "/di")
+    os.mkdir(M + "/ds"); sh("chattr", "+S", M + "/ds"); put(M + "/ds/a", b"a"); assert os.path.lexists(L + "/ds/a") # at once
+    put(M + "/born", b""); was = birth(M + "/born"); time.sleep(.1); os.chmod(M + "/born", 0o600); assert syncfs() == 0 and birth(M + "/born") == was; open("/proc/sys/vm/drop_caches", "w").write("3"); assert birth(M + "/born") == was
+    os.mkdir(M + "/acl"); sh("setfacl", "-d", "-m", "u:4000:rwx", M + "/acl"); os.chown(M + "/acl", 0, 77); os.chmod(M + "/acl", 0o2775); put(M + "/acl/has", b""); put(M + "/acl/not", b""); sh("setfacl", "-b", M + "/acl/not"); acl = lambda r: [out("getfacl", "-cpn", f"{r}/acl/{f}") for f in ("has", "not")]; was = acl(M)
+    assert syncfs() == 0 and acl(M) == was == acl(L) and "4000" in was[0] and "4000" not in was[1] and os.stat(L + "/acl/has").st_gid == 77
+    put(M + "/k.c", b"k"); os.rename(M + "/k.c", M + "/k.o"); time.sleep(1); assert syncfs() == 0 and not os.path.lexists(L + "/k.o") and get(M + "/k.o") == b"k"; os.link(M + "/x", M + "/y"); put(M + "/z", b"z"); os.link(M + "/z", M + "/acl/z"); assert get(L + "/acl/z") == b"z" and os.stat(M + "/z").st_nlink == 2
+    down(); print("attributes, flags and times ok", flush=True)
+
+    # directories made and moved while files are made and removed in them: nobody waits for ever
+    fresh("1G"); end = time.time() + 20; count = [0] * 6
+    def tree(k):
+        x = random.Random(seed + k); n = 0
+        while time.time() < end:
+            d = f"{M}/{x.randrange(4)}"; f = f"{d}/{x.randrange(6)}"
+            try: x.choice((lambda: os.mkdir(d), lambda: os.mkdir(f), lambda: put(f, b"x"), lambda: put(f, b"x"), lambda: put(f + ".o", b"x"), lambda: os.unlink(f), lambda: os.unlink(f + ".o"), lambda: os.rmdir(f), lambda: os.rmdir(d),
+                          lambda: os.rename(d, f"{M}/{x.randrange(4)}"), lambda: os.rename(f, f"{M}/{x.randrange(4)}/{x.randrange(6)}"), lambda: os.listdir(d)))()
+            except OSError as e: assert e.errno in (errno.EEXIST, errno.ENOENT, errno.ENOTEMPTY, errno.EISDIR, errno.ENOTDIR, errno.EXDEV, errno.EINVAL), e
+            else: count[k] += 1
+    failed = []; threading.excepthook = lambda a: failed.append(a.exc_value)
+    ts = [threading.Thread(target=tree, args=(k,), daemon=True) for k in range(6)]; [t.start() for t in ts]; [t.join(60) for t in ts]; threading.excepthook = threading.__excepthook__
+    assert not any(t.is_alive() for t in ts), "stuck"; assert not failed, failed; assert syncfs() == 0
+    names = lambda root: sorted(os.path.relpath(os.path.join(p, n), root) for p, ds, fs in os.walk(root) for n in ds + fs if not n.endswith(".o") and n != "lost+found"); assert names(M) == names(L); down(); print(f"directories ok, {sum(count)} changes", flush=True)
+
     # a listing that goes on while they go below has each once, and none that's gone
     fresh("1G"); os.mkdir(M + "/d"); want = set()
     for n in range(40):
@@ -103,7 +134,9 @@ try:
             put(p, d); had[p] = d
             if full == 6: break
     assert full == 6 and all(get(p) == d for p, d in had.items()); assert syncfs() == 0; down(); sh("e2fsck", "-fn", top + "/img", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    sh("mount", "-o", "loop", top + "/img", L); assert {f"{M}/{n}": get(f"{L}/{n}") for n in os.listdir(L) if n != "lost+found"} == had; sh("umount", L); print("a full disk ok", flush=True)
+    sh("mount", "-o", "loop", top + "/img", L); there = {f"{M}/{n}": get(f"{L}/{n}") for n in os.listdir(L) if n != "lost+found"}
+    assert there == had, [(p[len(M):], *((len(x[p]), sum(b != 0 for b in x[p])) if p in x else None for x in (had, there))) for p in {*had, *there} if had.get(p) != there.get(p)][:8]
+    sh("umount", L); print("a full disk ok", flush=True)
 
     # and one that somebody else fills, when it's told that there's room
     fresh("300M"); put(M + "/first", b"1"); assert syncfs() == 0; had = {f"{M}/{n}": r.randbytes(200_000) for n in range(60)}; [put(p, d) for p, d in had.items()]

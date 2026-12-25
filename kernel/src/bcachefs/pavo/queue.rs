@@ -5,13 +5,18 @@
 //! ASYNC.md lists is missing.
 //!
 //! A file is made in RAM, and settles below. One that's removed below is in a
-//! table till it is: lookup and readdir ask it. Who needs it to be done waits for
-//! the queue to be empty; and as it may have directories or files locked that the
-//! queue needs, it says which, and lends them.
+//! table till it is: lookup and readdir ask it.
+//!
+//! Its thread takes locks as an op of the VFS's does, a directory's and then that
+//! of a file in it, and has none when it waits for one. Nobody waits for it who has
+//! any, or the table of rules: who has one may be waited for by who has another
+//! that the queue needs. So fsync(2) and the like wait, drain(); and an op in a
+//! directory that needs something done does it by itself, under the lock it has:
+//! made_way() and the like.
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicUsize, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicPtr, AtomicUsize, Ordering::*};
 
 use crate::c;
 use crate::locking::{Locked, Mutex};
@@ -23,7 +28,7 @@ use crate::util::errno::Errno;
 use pin_init::{pin_data, pin_init};
 
 use super::ram::{self, warn};
-use super::inode::{lower_inode, pending_of, refresh};
+use super::inode::{later_of, lower_inode, pending_of, refresh};
 use super::ram::ram_dir;
 use super::{content, fs_of, lower_dentry, PavoFs};
 
@@ -31,13 +36,18 @@ use super::{content, fs_of, lower_dentry, PavoFs};
 pub(super) const TO_SETTLE: u8 = 1;
 pub(super) const TO_GO: u8 = 2;
 
+/// The Queue's went(), if there's one.
+pub(super) fn went(fs: &PavoFs) -> u64 {
+    fs.queue.as_ref().map_or(0, |q| q.went())
+}
+
 enum Op {
     /// A dentry of ours, held, made in RAM
     Made(LowerRef, InDir),
     /// One that couldn't settle
     Again(LowerRef, InDir),
-    /// What's below, in its directory there
-    Gone { dir: InDir, parent: LowerRef, victim: LowerRef, is_dir: bool, bucket: usize, id: u64 },
+    /// The Name with this id, in this bucket
+    Gone { bucket: usize, id: u64 },
 }
 
 /// One of a directory's pending, till it drops.
@@ -62,12 +72,25 @@ impl Drop for InDir {
     }
 }
 
-/// A name removed and still below, in the directory that's an inode of ours: which
-/// the op's dentries keep.
+/// Our inode for a directory that's removed, held.
+struct Inode(*mut c::inode);
+
+impl Drop for Inode {
+    fn drop(&mut self) {
+        unsafe { c::iput(self.0) }
+    }
+}
+
+/// A name removed and still below, in the directory @dir. Who takes it from the
+/// table has that locked, and removes it there before it lets go.
 struct Name {
-    dir:  *mut c::inode,
-    name: Vec<u8>,
-    id:   u64,
+    dir:    InDir,
+    name:   Vec<u8>,
+    id:     u64,
+    parent: LowerRef,
+    victim: LowerRef,
+    /// If it's a directory
+    inode:  Option<Inode>,
 }
 
 const BUCKETS: usize = 4096;
@@ -90,10 +113,6 @@ struct State {
     next:  usize,
     gone:  Vec<Vec<Name>>,
     last:  u64,
-    /// Inodes whose locks somebody has, who waits for the queue
-    lent:  Vec<*mut c::inode>,
-    /// The ones in use so
-    taken: [*mut c::inode; 2],
 }
 
 // SAFETY: inodes and dentries, held
@@ -106,6 +125,9 @@ pub(super) struct Queue {
     state: Locked<Mutex, State>,
     /// How many names are gone and still below
     gone:  AtomicUsize,
+    /// How many of them somebody is at, and how many are done, ever
+    going: AtomicUsize,
+    went:  AtomicU64,
     /// How many files are to settle
     made:  AtomicUsize,
     /// How many of them couldn't, and are to be tried again; and why
@@ -151,19 +173,29 @@ fn bucket(dir: *mut c::inode, name: &[u8]) -> usize {
     (h >> 32 ^ h) as usize % BUCKETS
 }
 
-/// A lock the queue has: its own, or one lent.
-struct Has<'a> {
-    q:     &'a Queue,
-    inode: *mut c::inode,
-    slot:  Option<usize>,
+/// An inode's lock.
+struct Lock(*mut c::inode);
+
+impl Lock {
+    unsafe fn parent(dir: *mut c::inode) -> Self {
+        unsafe { c::rust_inode_lock_parent(dir) };
+        Lock(dir)
+    }
+
+    unsafe fn new(inode: *mut c::inode) -> Self {
+        unsafe { c::inode_lock(inode) };
+        Lock(inode)
+    }
+
+    unsafe fn now(inode: *mut c::inode) -> Option<Self> {
+        // not then_some(): what isn't had would be let go of
+        unsafe { c::rust_inode_trylock(inode) }.then(|| Lock(inode))
+    }
 }
 
-impl Drop for Has<'_> {
+impl Drop for Lock {
     fn drop(&mut self) {
-        match self.slot {
-            Some(i) => self.q.state.lock().taken[i] = core::ptr::null_mut(),
-            None    => unsafe { c::inode_unlock(self.inode) },
-        }
+        unsafe { c::inode_unlock(self.0) }
     }
 }
 
@@ -173,9 +205,9 @@ impl Queue {
         for _ in 0..BUCKETS {
             gone.push(Vec::new())?;
         }
-        let state = State { ops: Vec::new(), next: 0, gone, last: 0, lent: Vec::new(), taken: [core::ptr::null_mut(); 2] };
+        let state = State { ops: Vec::new(), next: 0, gone, last: 0 };
         let q = kbox_pin_init(pin_init!(Queue {
-            raw: AtomicPtr::new(core::ptr::null_mut()), state <- new_lock!(state, "pavofs queue"), gone: AtomicUsize::new(0),
+            raw: AtomicPtr::new(core::ptr::null_mut()), state <- new_lock!(state, "pavofs queue"), gone: AtomicUsize::new(0), going: AtomicUsize::new(0), went: AtomicU64::new(0),
             made: AtomicUsize::new(0), stuck: AtomicUsize::new(0), why: AtomicI32::new(0), asked: AtomicUsize::new(0), room: AtomicBool::new(false),
         }? Errno))?;
         let arg = core::ptr::from_ref(&*q).cast_mut().cast();
@@ -218,11 +250,19 @@ impl Queue {
     ///
     /// # Safety
     /// It's ours, held.
-    pub(super) unsafe fn made(&self, dentry: *mut c::dentry) -> Result<(), Errno> {
-        let (held, dir) = unsafe { (LowerRef::get(dentry), InDir::new((*(*dentry).d_parent).d_inode)) };
-        self.push(&mut self.state.lock(), Op::Made(held, dir))?;
+    pub(super) unsafe fn made(&self, dentry: *mut c::dentry) {
         self.made.fetch_add(1, Relaxed);
-        Ok(())
+        for _ in 0..1000 {
+            let (held, dir) = unsafe { (LowerRef::get(dentry), InDir::new((*(*dentry).d_parent).d_inode)) };
+            if self.push(&mut self.state.lock(), Op::Made(held, dir)).is_ok() {
+                return;
+            }
+            unsafe { c::rust_pavo_nap() };
+        }
+        // It's there, and nothing will move it but a remount: which is said till then
+        self.why.store(Errno::ENOMEM.to_errno(), Relaxed);
+        self.stuck.fetch_add(1, Release);
+        warn(format_args!("a new file is only in RAM: no memory"));
     }
 
     /// Whether one more file can wait in RAM: there's room below for all that do,
@@ -244,12 +284,60 @@ impl Queue {
         self.room.load(Relaxed)
     }
 
-    /// There's none below: true if there may be some now, as what's gone takes
-    /// none any more. drain()'s @locked.
-    pub(super) fn make_room(&self, locked: &[*mut c::inode]) -> bool {
-        let some = self.gone.load(Acquire) != 0;
-        if some {
-            self.drain(locked);
+    /// For make_room(), before what may find no room.
+    pub(super) fn went(&self) -> u64 {
+        self.went.load(SeqCst)
+    }
+
+    /// There's none below: some of what's gone removed there, as it takes none
+    /// then. True if any was since @seen. It waits for no directory for long; @dir
+    /// is one that the caller has locked, if it isn't NULL.
+    pub(super) fn make_room(&self, dir: *mut c::inode, seen: &mut u64) -> bool {
+        for _ in 0..200 {
+            let went = self.went();
+            if went != *seen || self.remove_some(dir) {
+                *seen = self.went();
+                return true;
+            }
+            if self.gone.load(SeqCst) == 0 && self.going.load(SeqCst) == 0 && went == self.went() {
+                break;
+            }
+            // somebody has the directory: the queue's thread, mostly
+            unsafe { c::rust_pavo_nap() };
+        }
+        false
+    }
+
+    /// What can be locked at once of what's gone removed below: whether there was any.
+    fn remove_some(&self, dir: *mut c::inode) -> bool {
+        let mut all: Vec<(usize, u64)> = Vec::new();
+        {
+            let state = self.state.lock();
+            for op in state.ops[state.next..].iter() {
+                if let Some((Op::Gone { bucket, id }, _)) = op && all.push((*bucket, *id)).is_err() {
+                    break;
+                }
+            }
+        }
+        let mut some = false;
+        for (bucket, id) in all.iter() {
+            let held = {
+                let state = self.state.lock();
+                // a directory takes little, and what was in it goes first
+                let Some(n) = state.gone[*bucket].iter().find(|n| n.id == *id && n.inode.is_none()) else { continue };
+                unsafe { c::ihold(n.dir.0) };
+                Inode(n.dir.0)
+            };
+            let _lock = if held.0 == dir { None } else {
+                match unsafe { Lock::now(held.0) } {
+                    Some(l) => Some(l),
+                    None    => continue,
+                }
+            };
+            if let Some(n) = self.take(*bucket, |n| n.id == *id) {
+                unsafe { self.go(n) };
+                some = true;
+            }
         }
         some
     }
@@ -275,14 +363,22 @@ impl Queue {
                 name.push(*b)?;
             }
             let bucket = bucket(dir, &name);
+            let inode = is_dir.then(|| {
+                c::ihold((*dentry).d_inode);
+                Inode((*dentry).d_inode)
+            });
             let mut state = self.state.lock();
             state.last += 1;
             let id = state.last;
-            state.gone[bucket].push(Name { dir, name, id })?;
-            let op = Op::Gone { dir: InDir::new(dir), parent: LowerRef::get(lower_dentry(parent)), victim: LowerRef::get(lower_dentry(dentry)), is_dir, bucket, id };
-            // which has our inode for the directory, that's in the table
-            if let Err(e) = self.push(&mut state, op) {
-                state.gone[bucket].retain(|n| n.id != id);
+            state.gone[bucket].push(Name {
+                dir: InDir::new(dir), name, id, inode,
+                parent: LowerRef::get(lower_dentry(parent)), victim: LowerRef::get(lower_dentry(dentry)),
+            })?;
+            if let Err(e) = self.push(&mut state, Op::Gone { bucket, id }) {
+                let at = state.gone[bucket].iter().position(|n| n.id == id).expect("just put there");
+                let n = state.gone[bucket].swap_remove(at);
+                drop(state);
+                drop(n);
                 return Err(e);
             }
             self.gone.fetch_add(1, Release);
@@ -290,10 +386,133 @@ impl Queue {
         }
     }
 
+    /// The Name that's @which, out of the table: its directory is locked.
+    fn take(&self, bucket: usize, which: impl Fn(&Name) -> bool) -> Option<Name> {
+        let mut state = self.state.lock();
+        let at = state.gone[bucket].iter().position(which)?;
+        let n = state.gone[bucket].swap_remove(at);
+        self.going.fetch_add(1, SeqCst);
+        self.gone.fetch_sub(1, SeqCst);
+        Some(n)
+    }
+
+    /// @n removed below.
+    ///
+    /// # Safety
+    /// Its directory is locked since it was taken, and nothing is left in it below
+    /// if it's one.
+    unsafe fn go(&self, n: Name) {
+        let removed = unsafe {
+            let lower = &fs_of(n.dir.0).lower;
+            let _times = Times::of(n.dir.0);
+            let _mounter = lower.as_mounter();
+            lower::remove(lower, n.parent.as_ptr(), n.victim.as_ptr(), n.inode.is_some())
+        };
+        if let Err(e) = removed {
+            warn(format_args!("a removed file is still below: {}", e.to_errno()));
+        }
+        drop(n);
+        self.went.fetch_add(1, SeqCst);
+        self.going.fetch_sub(1, SeqCst);
+    }
+
+    /// Nothing by the name @name is left below in @dir that's removed: for one that's
+    /// to be made or moved there now.
+    ///
+    /// # Safety
+    /// @dir is ours, locked.
+    pub(super) unsafe fn made_way(&self, dir: *mut c::inode, name: &[u8]) -> Result<(), Errno> {
+        if self.gone.load(Acquire) == 0 {
+            return Ok(());
+        }
+        let Some(n) = self.take(bucket(dir, name), |n| n.dir.0 == dir && &n.name[..] == name) else { return Ok(()) };
+        if let Some(inode) = &n.inode {
+            unsafe { self.emptied(inode.0, false)? }
+        }
+        unsafe { self.go(n) };
+        Ok(())
+    }
+
+    /// Nothing is left below in the directory @top that's removed, nor in one that
+    /// was in it. If it's not the caller who has it @locked, it's removed itself.
+    ///
+    /// # Safety
+    /// @top is ours, held, and what's locked is above it.
+    pub(super) unsafe fn emptied(&self, top: *mut c::inode, locked: bool) -> Result<(), Errno> {
+        // Directories, each after the one it was in. Nobody makes anything in
+        // them any more, so no lock is kept; what the thread is at in one is done
+        // when it can be locked
+        let mut dirs: Vec<Name> = Vec::new();
+        let mut at = 0;
+        loop {
+            let dir = if at == 0 { top } else { dirs[at - 1].inode.as_ref().expect("a directory").0 };
+            {
+                let _lock = if at == 0 && locked { None } else { Some(unsafe { Lock::new(dir) }) };
+                let mut from = 0;
+                while unsafe { pending_of(dir) }.load(Acquire) != 0 && let Some(n) = self.take_in(dir, &mut from) {
+                    if n.inode.is_some() { dirs.push(n)? } else { unsafe { self.go(n) } }
+                }
+            }
+            if at == dirs.len() {
+                break;
+            }
+            at += 1;
+        }
+        while let Some(n) = dirs.pop() {
+            unsafe { self.go(n) }
+        }
+        Ok(())
+    }
+
+    /// Nothing waits in the directory @dir any more, which is locked.
+    ///
+    /// # Safety
+    /// It's ours, held.
+    pub(super) unsafe fn finish_in(&self, dir: *mut c::inode) -> Result<(), Errno> {
+        unsafe {
+            if pending_of(dir).load(Acquire) == 0 {
+                return Ok(());
+            }
+            self.emptied(dir, true)?;
+            let mut files: Vec<LowerRef> = Vec::new();
+            {
+                let state = self.state.lock();
+                for op in state.ops[state.next..].iter() {
+                    if let Some((Op::Made(d, at) | Op::Again(d, at), _)) = op && at.0 == dir {
+                        files.push(LowerRef::get(d.as_ptr()))?;
+                    }
+                }
+            }
+            while let Some(d) = files.pop() {
+                let (inode, parent) = (d.inode(), LowerRef::get((*d.as_ptr()).d_parent));
+                if !inode.is_null() && parent.inode() == dir {
+                    let _lock = Lock::new(inode);
+                    self.settle_in(d.as_ptr(), parent.as_ptr())?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Any Name in @dir, which is locked: in a bucket @from there on.
+    fn take_in(&self, dir: *mut c::inode, from: &mut usize) -> Option<Name> {
+        let mut state = self.state.lock();
+        for bucket in *from..BUCKETS {
+            *from = bucket;
+            if let Some(at) = state.gone[bucket].iter().position(|n| n.dir.0 == dir) {
+                let n = state.gone[bucket].swap_remove(at);
+                self.going.fetch_add(1, SeqCst);
+        self.gone.fetch_sub(1, SeqCst);
+                return Some(n);
+            }
+        }
+        None
+    }
+
     /// Whether @name in @dir is removed, whatever is below.
     pub(super) fn is_gone(&self, dir: *mut c::inode, name: &[u8]) -> bool {
         self.gone.load(Acquire) != 0 &&
-            self.state.lock().gone[bucket(dir, name)].iter().any(|n| n.dir == dir && &n.name[..] == name)
+            self.state.lock().gone[bucket(dir, name)].iter().any(|n| n.dir.0 == dir && &n.name[..] == name)
     }
 
     /// Whether nothing is in the directory @dentry but what's removed: below.
@@ -315,7 +534,7 @@ impl Queue {
     /// It's ours, held, locked shared, and nothing else of ours.
     pub(super) unsafe fn before_listing(&self, dir: *mut c::inode) -> bool {
         unsafe extern "C" fn drain(q: *mut c_void) {
-            unsafe { &*q.cast::<Queue>() }.drain(&[])
+            unsafe { &*q.cast::<Queue>() }.drain()
         }
         unsafe {
             pending_of(dir).load(Acquire) == 0 || c::rust_pavo_unlisted(dir, Some(drain), core::ptr::from_ref(self).cast_mut().cast())
@@ -327,48 +546,11 @@ impl Queue {
         raw.is_null() || unsafe { c::rust_pavo_queue_empty(raw) }
     }
 
-    /// All that's in it applied. The caller has @locked locked, and nothing else
-    /// of ours.
-    pub(super) fn drain(&self, locked: &[*mut c::inode]) {
-        if self.empty() {
-            return;
-        }
-        for i in locked {
-            // if it can't be said, the queue waits for the lock, and so do we: no
-            while self.state.lock().lent.push(*i).is_err() {
-                unsafe { c::rust_pavo_nap() };
-            }
-        }
-        unsafe { c::rust_pavo_queue_drain(self.raw()) };
-        for i in locked {
-            loop {
-                let mut state = self.state.lock();
-                // it may be at one that came after
-                if !state.taken.contains(i) {
-                    if let Some(at) = state.lent.iter().position(|l| l == i) {
-                        state.lent.swap_remove(at);
-                    }
-                    break;
-                }
-                drop(state);
-                unsafe { c::rust_pavo_nap() };
-            }
-        }
-    }
-
-    /// @inode locked, or lent, as the @slot-th.
-    fn lock(&self, inode: *mut c::inode, slot: usize) -> Has<'_> {
-        loop {
-            if unsafe { c::rust_inode_trylock(inode) } {
-                return Has { q: self, inode, slot: None };
-            }
-            let mut state = self.state.lock();
-            if state.lent.contains(&inode) {
-                state.taken[slot] = inode;
-                return Has { q: self, inode, slot: Some(slot) };
-            }
-            drop(state);
-            unsafe { c::rust_pavo_nap() };
+    /// All that's in it applied. The caller has nothing of ours locked, and no other
+    /// has a lock and waits for one that the caller has.
+    pub(super) fn drain(&self) {
+        if !self.empty() {
+            unsafe { c::rust_pavo_queue_drain(self.raw()) }
         }
     }
 
@@ -379,17 +561,63 @@ impl Queue {
     pub(super) unsafe fn settle_now(&self, dentry: *mut c::dentry) -> Result<(), Errno> {
         unsafe {
             let held = LowerRef::get(dentry);
+            let mut seen = self.went();
             loop {
-                // what had its name goes first
-                let parent = LowerRef::get((*dentry).d_parent);
-                if self.is_gone(parent.inode(), ram::name_bytes(dentry)) {
-                    self.drain(&[]);
-                }
                 match self.settle(&held, false) {
-                    Err(e) if ram::is_full(e) && self.make_room(&[]) => {}
+                    Err(e) if ram::is_full(e) && self.make_room(core::ptr::null_mut(), &mut seen) => {}
                     r => return r,
                 }
             }
+        }
+    }
+
+    /// The same, for who has its inode and @dir locked, a directory that may be the
+    /// one it's in. ESTALE if it's in another that can't be had: the VFS lets go of
+    /// all then, and comes back.
+    ///
+    /// # Safety
+    /// It's ours, held.
+    pub(super) unsafe fn settle_locked(&self, dentry: *mut c::dentry, dir: *mut c::inode) -> Result<(), Errno> {
+        unsafe {
+            if later_of((*dentry).d_inode).load(Acquire) != TO_SETTLE {
+                return Ok(());
+            }
+            let parent = LowerRef::get((*dentry).d_parent);
+            for _ in 0..200 {
+                let _lock = if parent.inode() == dir { None } else {
+                    match Lock::now(parent.inode()) {
+                        Some(l) => Some(l),
+                        None    => {
+                            c::rust_pavo_nap();
+                            continue;
+                        }
+                    }
+                };
+                return self.settle_in(dentry, parent.as_ptr());
+            }
+            Err(Errno::ESTALE)
+        }
+    }
+
+    /// @dentry moved below, if it's to be and in RAM still.
+    ///
+    /// # Safety
+    /// It's ours, held, its inode and the directory @parent locked, where it is.
+    unsafe fn settle_in(&self, dentry: *mut c::dentry, parent: *mut c::dentry) -> Result<(), Errno> {
+        unsafe {
+            let inode = (*dentry).d_inode;
+            let fs = fs_of(inode);
+            if (*dentry).d_hash.pprev.is_null() || later_of(inode).load(Acquire) != TO_SETTLE || !fs.in_ram(lower_dentry(dentry)) || fs.in_ram(lower_dentry(parent)) {
+                return Ok(());
+            }
+            let dir = (*parent).d_inode;
+            self.made_way(dir, ram::name_bytes(dentry))?;
+            let times = Times::of(dir);
+            content::settle(fs, dentry, dentry, fs.below(parent), false)?;
+            drop(times);
+            refresh(inode);
+            refresh(dir);
+            Ok(())
         }
     }
 
@@ -410,20 +638,15 @@ impl Queue {
             }
             loop {
                 let parent = LowerRef::get((*d).d_parent);
-                let _dir = self.lock(parent.inode(), 0);
+                let _dir = Lock::parent(parent.inode());
                 if (*d).d_parent != parent.as_ptr() {
                     continue;
                 }
-                let fs = fs_of(inode);
-                if (*d).d_hash.pprev.is_null() || (*d).d_inode != inode || !fs.in_ram(lower_dentry(d)) || fs.in_ram(lower_dentry(parent.as_ptr())) {
+                if (*d).d_inode != inode {
                     return Ok(());
                 }
-                let _times = Times::of(parent.inode());
-                let _file = self.lock(inode, 1);
-                content::settle(fs, d, d, fs.below(parent.as_ptr()), false)?;
-                refresh(inode);
-                refresh(parent.inode());
-                return Ok(());
+                let _file = Lock::new(inode);
+                return self.settle_in(d, parent.as_ptr());
             }
         }
     }
@@ -480,23 +703,18 @@ unsafe extern "C" fn apply(arg: *mut c_void) {
                 }
             }
         }
-        Some((Op::Gone { dir, parent, victim, is_dir, bucket, id }, _)) => {
-            let removed = unsafe {
-                let lower = &fs_of(dir.0).lower;
-                let _dir = q.lock(dir.0, 0);
-                let _times = Times::of(dir.0);
-                let _mounter = lower.as_mounter();
-                lower::remove(lower, parent.as_ptr(), victim.as_ptr(), is_dir)
+        Some((Op::Gone { bucket, id }, _)) => {
+            let held = {
+                let state = q.state.lock();
+                // or somebody else has seen to it
+                let Some(n) = state.gone[bucket].iter().find(|n| n.id == id) else { return };
+                unsafe { c::ihold(n.dir.0) };
+                Inode(n.dir.0)
             };
-            if let Err(e) = removed {
-                warn(format_args!("a removed file is still below: {}", e.to_errno()));
+            let _lock = unsafe { Lock::parent(held.0) };
+            if let Some(n) = q.take(bucket, |n| n.id == id) {
+                unsafe { q.go(n) };
             }
-            let mut state = q.state.lock();
-            let at = state.gone[bucket].iter().position(|n| n.id == id).expect("it's there till this");
-            state.gone[bucket].swap_remove(at);
-            drop(state);
-            q.gone.fetch_sub(1, Release);
-            drop(dir);
         }
         None => {}
     }

@@ -1047,9 +1047,12 @@ u32 rust_pavo_random(void)
  */
 struct pavo_ino {
 	__le64 kept, below;
+	/* and when it was made */
+	__le64 sec;
+	__le32 nsec, pad;
 };
 
-u64 rust_pavo_ino(struct inode *inode)
+u64 rust_pavo_ino(struct inode *inode, struct timespec64 *btime)
 {
 	struct dentry *dentry;
 	struct pavo_ino v;
@@ -1062,14 +1065,32 @@ u64 rust_pavo_ino(struct inode *inode)
 		return 0;
 	len = __vfs_getxattr(dentry, inode, "trusted.pavo.ino", &v, sizeof(v));
 	dput(dentry);
-	return len == sizeof(v) && le64_to_cpu(v.below) == inode->i_ino ? le64_to_cpu(v.kept) : 0;
+	if (len != sizeof(v) || le64_to_cpu(v.below) != inode->i_ino)
+		return 0;
+	if (btime) {
+		btime->tv_sec = le64_to_cpu(v.sec);
+		btime->tv_nsec = le32_to_cpu(v.nsec);
+	}
+	return le64_to_cpu(v.kept);
 }
 
-int rust_pavo_keep_ino(struct dentry *dentry, u64 ino)
+int rust_pavo_keep_ino(struct dentry *dentry, u64 ino, struct timespec64 btime)
 {
-	struct pavo_ino v = { cpu_to_le64(ino), cpu_to_le64(d_inode(dentry)->i_ino) };
+	struct pavo_ino v = {
+		.kept = cpu_to_le64(ino), .below = cpu_to_le64(d_inode(dentry)->i_ino),
+		.sec = cpu_to_le64(btime.tv_sec), .nsec = cpu_to_le32(btime.tv_nsec),
+	};
 
 	return vfs_setxattr(&nop_mnt_idmap, dentry, "trusted.pavo.ino", &v, sizeof(v), 0);
+}
+
+/*
+ * Whether what's made in @dir, below, has to be there at once: it's to be durable
+ * then, or can't be made without a key
+ */
+bool rust_pavo_at_once(struct inode *dir)
+{
+	return IS_DIRSYNC(dir) || IS_ENCRYPTED(dir);
 }
 
 /* What a queue does below isn't a change that anybody made: it was made before */

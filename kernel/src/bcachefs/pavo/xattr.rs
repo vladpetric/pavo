@@ -14,8 +14,8 @@ use crate::util::errno::Errno;
 use crate::util::ffi::c_char;
 
 use super::inode::{acls_changed, refresh};
-use super::content::content;
-use super::fs_of;
+use super::content::{cap, content};
+use super::{fs_of, lower_dentry};
 
 /// The queue's own: what it's for is only what's below.
 const OURS: &[u8] = b"trusted.pavo.";
@@ -67,6 +67,10 @@ unsafe extern "C" fn set(_handler: *const c::xattr_handler, _idmap: RawIdmap, de
     unsafe {
         if is_ours(name) {
             return Errno::EPERM.to_errno();
+        }
+        // there's more room for them in RAM than there may be below
+        if let Err(e) = cap(fs_of(inode), inode, lower_dentry(dentry), i64::MAX) {
+            return e.to_errno();
         }
         let lower = fs_of(inode).mnt_of(content(dentry));
         let _write = match lower.want_write() {

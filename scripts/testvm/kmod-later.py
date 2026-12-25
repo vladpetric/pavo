@@ -47,11 +47,19 @@ def work(k, model, stop, r, ops, rarely):
     try:
         while not stop.is_set():
             seq += 1; name = f"d{r.randrange(4)}/f{r.randrange(12)}"; p = f"{here}/{name}"; have = now.get(name); d = os.path.dirname(p)
-            what = r.choice(("new", "new", "new", "gone", "gone", "replace", "replace", "append", "rename", "mapped", "rmdir", "ignored") + ("fsync", "fsyncdir", "syncfs", "replace-sync") * (not rarely or r.random() < .05))
+            what = r.choice(("new", "new", "new", "gone", "gone", "replace", "replace", "append", "rename", "mapped", "rmdir", "ignored") + ("fsync", "fsyncdir", "syncfs", "replace-sync", "dsync") * (not rarely or r.random() < .05))
             if not os.path.isdir(d): os.mkdir(d)
             if what == "new" and have is None:
                 b = body(); s = r.random() < .1 and not rarely; model.begins((name, b)); put(p, b, s); now[name] = b
                 if s: model.durable([name])
+            elif what == "dsync" and have is None:
+                # each write is durable, by the open or by itself
+                b = body(); model.begins((name, b)); fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | (os.O_DSYNC if len(b) % 2 else 0))
+                try:
+                    i = 0
+                    while i < len(b): i += os.pwritev(fd, [b[i:]], i, os.RWF_DSYNC)
+                finally: os.close(fd)
+                model.durable([name]); now[name] = b
             elif what == "gone" and have is not None: model.begins((name, None)); os.unlink(p); del now[name]
             elif what.startswith("replace"):
                 b = body(); s = what.endswith("sync"); put(p + ".tmp", b, s); model.begins((name, b)); os.rename(p + ".tmp", p); now[name] = b

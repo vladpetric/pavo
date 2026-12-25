@@ -35,7 +35,7 @@ impl SuperOps for PavoFs {
             return Ok(());
         }
         if let Some(q) = &self.queue {
-            q.drain(&[]);
+            q.drain();
             q.failed()?;
         }
         self.lower.sync()
@@ -44,7 +44,7 @@ impl SuperOps for PavoFs {
     fn statfs(&self, dentry: Dentry<'_, PavoInode>, buf: &mut c::kstatfs) -> Result<(), Errno> {
         // what's gone takes no room
         if let Some(q) = &self.queue {
-            q.make_room(&[]);
+            q.drain();
         }
         let path = {
             let below = unsafe { lower_dentry(dentry.as_ptr()) };

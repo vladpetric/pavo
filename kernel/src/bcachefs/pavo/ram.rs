@@ -415,11 +415,13 @@ impl Ram {
     }
 
     /// Whether moving the directory @old, below, to @path would leave a file
-    /// in RAM that isn't ignored there.
+    /// in RAM that isn't ignored there, @but for those that it says needn't be.
     ///
     /// # Safety
     /// @old is held, and the table's lock for writing.
-    pub(super) unsafe fn declassifies(&self, table: &Table, old: *mut c::dentry, path: &[u8]) -> Result<bool, Errno> {
+    pub(super) unsafe fn declassifies(&self, table: &Table, old: *mut c::dentry, path: &[u8], but: impl Fn(*mut c::dentry, &[u8]) -> bool)
+        -> Result<bool, Errno>
+    {
         // what's in them can't change, nor any be made or go: all of that
         // reads the table
         let mut inside: Vec<(NonNull<c::dentry>, NonNull<c::dentry>)> = Vec::new();
@@ -449,7 +451,7 @@ impl Ram {
                 for c in name.name.iter() {
                     full.push(*c)?;
                 }
-                if !table.rules().ignored_in(class, found.as_ref(), &full, name.is_dir) {
+                if !table.rules().ignored_in(class, found.as_ref(), &full, name.is_dir) && !but(ram.as_ptr(), &name.name) {
                     return Ok(true);
                 }
             }

@@ -23,7 +23,7 @@ use crate::util::errno::Errno;
 
 use super::inode::{later_of, lower_inode, refresh, PavoInode, StackInodeOps};
 use super::content::content_inode;
-use super::queue::{TO_GO, TO_SETTLE};
+use super::queue::{went, TO_GO, TO_SETTLE};
 use super::ram::{self, ram_dir, Home, PathBuf, Table};
 use super::{content, file, fs_of, lower_dentry, PavoFs};
 
@@ -97,33 +97,38 @@ unsafe fn make(dir: *mut c::inode, dentry: *mut c::dentry, is_dir: bool, later: 
 {
     unsafe {
         let fs = fs_of(dir);
+        let below = fs.below((*dentry).d_parent);
+        let make_in = |home: Home<'_>| make(&mut Creating::start(home.mnt, home.dir, name_of(dentry))?);
+        let mut seen = went(fs);
         let table = fs.ram.as_ref().map(|ram| ram.table.read());
         let mut home = fs.place(table.as_deref(), dentry, is_dir)?;
         let mut queued = false;
-        if let (Some(q), Some(ram)) = (&fs.queue, &fs.ram) && !fs.in_ram(home.dir) {
-            if later && q.has_room(fs) && let Ok(dir) = ram.dir_for(dir, home.dir) {
-                home = Home { mnt: &ram.mnt, dir };
-                queued = true;
-            } else if q.is_gone(dir, ram::name_bytes(dentry)) {
-                q.drain(&[dir]);
-            }
+        if let (Some(q), Some(ram)) = (&fs.queue, &fs.ram) && later && !fs.in_ram(home.dir) && q.has_room(fs) && !c::rust_pavo_at_once((*home.dir).d_inode) && !c::rust_pavo_at_once(dir) &&
+            let Ok(dir) = ram.dir_for(dir, home.dir)
+        {
+            home = Home { mnt: &ram.mnt, dir };
+            queued = true;
         }
-        let make_in = |home: Home<'_>| make(&mut Creating::start(home.mnt, home.dir, name_of(dentry))?);
+        let make_below = || {
+            if let Some(q) = &fs.queue {
+                q.made_way(dir, ram::name_bytes(dentry))?;
+            }
+            make_in(fs.below((*dentry).d_parent))
+        };
 
-        let below = fs.below((*dentry).d_parent);
-        let lower = match make_in(home) {
+        let lower = match if home.dir == below.dir { make_below() } else { make_in(home) } {
             // the disk is behind the RAM
-            Err(e) if ram::is_full(e) && home.dir != below.dir => make_in(below),
+            Err(e) if ram::is_full(e) && home.dir != below.dir => make_below(),
             r => r,
         };
         let lower = match lower {
-            Err(e) if ram::is_full(e) && fs.queue.as_ref().is_some_and(|q| q.make_room(&[dir])) => make_in(below)?,
+            Err(e) if ram::is_full(e) && fs.queue.as_ref().is_some_and(|q| q.make_room(dir, &mut seen)) => make_below()?,
             r => r?,
         };
         finish(dir, dentry, lower)?;
         if queued && fs.in_ram(lower_dentry(dentry)) {
             later_of((*dentry).d_inode).store(TO_SETTLE, Release);
-            fs.queue.as_ref().expect("a queue").made(dentry)?;
+            fs.queue.as_ref().expect("a queue").made(dentry);
         }
         touched(fs, dentry);
         Ok(())
@@ -193,7 +198,7 @@ unsafe fn remove(dir: *mut c::inode, dentry: *mut c::dentry, is_dir: bool) -> Re
                         gone(dir, inode);
                         return Ok(());
                     }
-                    q.drain(&[dir, inode]);
+                    q.emptied(inode, true)?;
                 }
             } else if !fs.in_ram(victim) && (*inode).i_mode as u32 & c::S_IFMT == c::S_IFREG && (*inode).__bindgen_anon_1.i_nlink == 1 &&
                 q.remove(dentry, false).is_ok()
@@ -216,6 +221,19 @@ unsafe fn remove(dir: *mut c::inode, dentry: *mut c::dentry, is_dir: bool) -> Re
         refresh(dir);
         touched(fs, dentry);
         ret
+    }
+}
+
+/// Whether @name in @dir, in RAM, is to be below, whatever its path.
+fn to_settle(sb: &SuperBlock<PavoFs>, dir: *mut c::dentry, name: &[u8]) -> bool {
+    if sb.data().queue.is_none() {
+        return false;
+    }
+    // the queue holds the inode
+    unsafe {
+        LowerRef::lookup(dir, &super::spill::name(name)).ok().filter(|d| !d.inode().is_null())
+            .and_then(|d| PavoInode::find(sb, d.inode()))
+            .is_some_and(|i| later_of(vfs_ptr(&i)).load(Acquire) == TO_SETTLE)
     }
 }
 
@@ -250,7 +268,7 @@ unsafe fn move_name(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentry, flags
             for (d, to) in [(old, new), (new, old)] {
                 let moves = d == old || exchange;
                 if moves && ram::is_dir(d) && !fs.in_ram(lower_dentry(d)) &&
-                    ram.declassifies(&alone, lower_dentry(d), PathBuf::new()?.path(to)?)?
+                    ram.declassifies(&alone, lower_dentry(d), PathBuf::new()?.path(to)?, |dir, name| to_settle(sb_of((*old).d_inode), dir, name))?
                 {
                     return Err(Errno::EXDEV);
                 }
@@ -397,7 +415,10 @@ impl StackInodeOps for DirOps {
         unsafe {
             let fs = fs_of(dir);
             if let Some(q) = &fs.queue {
-                q.drain(&[dir, (*old).d_inode]);
+                if later_of((*old).d_inode).load(Acquire) == TO_SETTLE {
+                    q.settle_locked(old, dir)?;
+                }
+                q.made_way(dir, ram::name_bytes(dentry))?;
             }
             let table = fs.ram.as_ref().map(|ram| ram.table.read());
             // a link is where its file is: one below may have an ignored
@@ -426,14 +447,28 @@ impl StackInodeOps for DirOps {
     {
         unsafe {
             let fs = fs_of(old_dir);
-            // a file's name that isn't one that's still to go: at once, though what
-            // came before isn't below yet
-            if let Some(q) = &fs.queue && (flags != 0 || ram::is_dir(old) || q.is_gone(new_dir, ram::name_bytes(new)) || q.is_gone(old_dir, ram::name_bytes(old))) {
-                q.drain(&[old_dir, new_dir, (*old).d_inode, if (*new).d_inode.is_null() { old_dir } else { (*new).d_inode }]);
+            // What's gone from where it goes is gone there first. All else can wait: a
+            // directory takes with it what's to be done in it
+            if let Some(q) = &fs.queue {
+                q.made_way(new_dir, ram::name_bytes(new))?;
+                if ram::is_dir(new) {
+                    q.emptied((*new).d_inode, true)?;
+                }
+                if flags & !c::RENAME_NOREPLACE != 0 {
+                    for (d, dir) in [(old, old_dir), (new, new_dir)] {
+                        if !(*d).d_inode.is_null() && later_of((*d).d_inode).load(Acquire) == TO_SETTLE {
+                            q.settle_locked(d, dir)?;
+                        }
+                    }
+                }
             }
             // by both names it has had
             touched(fs, old);
             let ret = move_name(fs, old, new, flags);
+            // one that's in RAM still has an ignored name now, and stays
+            if ret.is_ok() && later_of((*old).d_inode).load(Acquire) == TO_SETTLE {
+                later_of((*old).d_inode).store(0, Release);
+            }
             touched(fs, old);
             if let Some(ram) = &fs.ram && ram::is_dir(old) && !fs.in_ram(lower_dentry(old)) {
                 ram.touch_all()
