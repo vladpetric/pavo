@@ -186,6 +186,8 @@ const BUCKETS: usize = 4096;
 /// How long a file is left alone after its last writer is gone: but not if
 /// there's LITTLE room.
 const WAIT_MS: u64 = 2000;
+/// And if there is: a file that's open for writing still is looked at again.
+const LITTLE_MS: u64 = 10;
 /// How often there's a look at how much room and memory is left, at least.
 const TICK_MS: u32 = 1000;
 /// Less than an eighth of RAM's limit is left, or was a moment ago.
@@ -283,8 +285,9 @@ impl Table {
         while let Some(l) = self.late.get(self.next) {
             if let Some(l) = l {
                 let (inode, now) = (l.inode, unsafe { c::rust_ms() });
-                if l.due > now && !LITTLE.load(Relaxed) {
-                    return Err(l.due - now);
+                let due = if LITTLE.load(Relaxed) { l.due - WAIT_MS + LITTLE_MS } else { l.due };
+                if due > now {
+                    return Err(due - now);
                 }
                 self.unlist(inode);
                 return Ok(inode);
@@ -371,12 +374,17 @@ pub(super) unsafe fn own_locked(inode: *mut c::inode, dentry: *mut c::dentry) ->
         if o.as_ref().is_in(inode) {
             if !last(o) {
                 // who has it mapped would see what's written
-                if c::rust_mapping_mapped((*content_inode(inode)).i_mapping) || rehouse(ram, o).is_err() {
+                let mapping = (*content_inode(inode)).i_mapping;
+                if content::mapped(mapping) || rehouse(ram, o).is_err() {
                     return content::overflow(fs, inode, lower_dentry(dentry), false);
                 }
                 share.object.store(null_mut(), Release);
                 c::rust_pavo_synchronize();
                 put(o);
+                // or has got it from the object since
+                if content::mapped(mapping) {
+                    return content::overflow(fs, inode, lower_dentry(dentry), false);
+                }
             } else {
                 share.object.store(null_mut(), Release);
                 c::rust_pavo_synchronize();
@@ -412,8 +420,8 @@ pub(super) unsafe fn own_locked(inode: *mut c::inode, dentry: *mut c::dentry) ->
 /// What's to be done once nobody reads what they found before: by the worker.
 struct Later {
     next:   *mut Later,
-    /// A use of an object, or, if it was the last, the object
-    object: NonNull<Object>,
+    /// A use of an object, or, if it was the last, the object, if it's of one
+    object: Option<NonNull<Object>>,
     last:   bool,
     /// The file it was in
     file:   *mut c::file,
@@ -435,7 +443,11 @@ fn done_waiting() {
             if !l.file.is_null() {
                 c::fput(l.file);
             }
-            if l.last { drop(KBox::from_raw(l.object.as_ptr())) } else { put(l.object) }
+            match l.object {
+                Some(o) if l.last => drop(KBox::from_raw(o.as_ptr())),
+                Some(o) => put(o),
+                None => {}
+            }
         }
     }
 }
@@ -455,17 +467,26 @@ pub(super) unsafe fn own_unwaited(inode: *mut c::inode) -> Result<(), Errno> {
         let fs = fs_of(inode);
         let ram = fs.ram.as_ref().expect("what's shared is in RAM");
         // first, as nothing can fail once it's needed
-        let mut later = kbox_new(Later { next: null_mut(), object: o, last: false, file: null_mut() })?;
+        let mut later = kbox_new(Later { next: null_mut(), object: Some(o), last: false, file: null_mut() })?;
 
         if o.as_ref().is_in(inode) {
             later.last = last(o);
             if !later.last {
-                if c::rust_mapping_mapped((*content_inode(inode)).i_mapping) {
+                let mapping = (*content_inode(inode)).i_mapping;
+                if content::mapped(mapping) {
                     return Ok(());
                 }
                 match moved_out(ram, o) {
                     Ok(was) => later.file = was,
                     Err(_)  => return Ok(()),
+                }
+                // Another file's mapping got it from the object since: back, then. One
+                // that hasn't been seen here sees that it's moved
+                if content::mapped(mapping) {
+                    later.file = o.as_ref().file.swap(later.file, SeqCst);
+                    later.object = None;
+                    done_later(later);
+                    return Ok(());
                 }
             }
             // who writes to it waits, in own()
@@ -485,18 +506,23 @@ pub(super) unsafe fn own_unwaited(inode: *mut c::inode) -> Result<(), Errno> {
         refresh(inode);
         unpin(ram, inode);
 
-        let later = KBox::into_raw(later);
-        let mut head = LATER.load(Relaxed);
-        loop {
-            (*later).next = head;
-            match LATER.compare_exchange_weak(head, later, AcqRel, Relaxed) {
-                Ok(_)    => break,
-                Err(now) => head = now,
-            }
-        }
-        c::rust_pavo_share_now(Some(work));
+        done_later(later);
         Ok(())
     }
+}
+
+/// @later done by the worker, soon.
+fn done_later(later: KBox<Later>) {
+    let later = KBox::into_raw(later);
+    let mut head = LATER.load(Relaxed);
+    loop {
+        unsafe { (*later).next = head };
+        match LATER.compare_exchange_weak(head, later, AcqRel, Relaxed) {
+            Ok(_)    => break,
+            Err(now) => head = now,
+        }
+    }
+    unsafe { c::rust_pavo_share_now(Some(work)) }
 }
 
 /// @inode needn't be kept in memory for its data, unless that's below.
@@ -542,7 +568,7 @@ unsafe fn moved_out(ram: &Ram, object: NonNull<Object>) -> Result<*mut c::file, 
         let size = c::i_size_read(o.inode());
         content::copy_data(o.file(), file.as_ptr(), size)?;
         lower::set_size(&ram.mnt, &file, size)?;
-        Ok(o.file.swap(file.into_raw(), AcqRel))
+        Ok(o.file.swap(file.into_raw(), SeqCst))
     }
 }
 
@@ -656,20 +682,7 @@ pub(super) unsafe fn closed(inode: *mut c::inode, writer: bool) {
         if !worth {
             return;
         }
-        let listed = with_table(|t| {
-            if share.state.fetch_or(LISTED, Relaxed) & LISTED != 0 {
-                return false;
-            }
-            let late = Late { inode: NonNull::new(inode).expect("an inode"), due: c::rust_ms() + WAIT_MS };
-            share.at.store(t.late.len(), Relaxed);
-            if t.late.push(Some(late)).is_err() {
-                share.state.fetch_and(!LISTED, Relaxed);
-                return false;
-            }
-            c::ihold(inode);
-            true
-        });
-        if listed {
+        if list(inode) {
             // looked at now and then: it costs more than the rest of this
             static WRITTEN: AtomicU32 = AtomicU32::new(0);
             if let Some(ram) = ram && WRITTEN.fetch_add(1, Relaxed) % 32 == 0 && content::little_room(&ram.mnt) {
@@ -682,6 +695,27 @@ pub(super) unsafe fn closed(inode: *mut c::inode, writer: bool) {
             }
         }
     }
+}
+
+/// @inode put in the worker's list, unless it's there: whether it was.
+///
+/// # Safety
+/// @inode is ours, a regular file, held.
+unsafe fn list(inode: *mut c::inode) -> bool {
+    let share = unsafe { share_of(inode) };
+    with_table(|t| {
+        if share.state.fetch_or(LISTED, Relaxed) & LISTED != 0 {
+            return false;
+        }
+        let late = Late { inode: NonNull::new(inode).expect("an inode"), due: unsafe { c::rust_ms() } + WAIT_MS };
+        share.at.store(t.late.len(), Relaxed);
+        if t.late.push(Some(late)).is_err() {
+            share.state.fetch_and(!LISTED, Relaxed);
+            return false;
+        }
+        unsafe { c::ihold(inode) };
+        true
+    })
 }
 
 /// @inode's last name is gone: it isn't kept for being looked at.
@@ -712,8 +746,8 @@ unsafe extern "C" fn work() {
         loop {
             c::rust_pavo_sharing_lock();
             done_waiting();
-            // looking at files takes memory: not the last there is
-            if c::rust_pavo_short() && make_room() {
+            // looking at files takes memory: not what others wait for
+            if c::rust_pavo_low() && make_room() {
                 c::rust_pavo_sharing_unlock();
                 c::bch2_cond_resched();
                 continue;
@@ -768,7 +802,14 @@ unsafe fn make_room() -> bool {
             return false;
         }
         // if all of it is in use, not again till the next tick
+        let low = c::rust_pavo_low();
+        if low {
+            c::rust_pavo_first(true);
+        }
         let moved = evict::evict(&mounts, bytes).unwrap_or(0);
+        if low {
+            c::rust_pavo_first(false);
+        }
         LITTLE.store(content::little_room(&ram.mnt), Relaxed);
         let some = moved >= bytes / 2;
         c::rust_pavo_room(!some);
@@ -784,7 +825,7 @@ unsafe fn fit(inode: *mut c::inode, changes: u32) -> bool {
         // only what's in RAM by its name: the rest is durable
         named_in_ram(inode) && !saved(inode) && share.changes.load(SeqCst) == changes && !c::rust_open_for_write(inode) &&
             (*inode).__bindgen_anon_1.i_nlink != 0 && share.object.load(Acquire).is_null() &&
-            !c::rust_mapping_mapped((*below).i_mapping) && c::i_size_read(below) > 0 &&
+            !content::mapped((*below).i_mapping) && c::i_size_read(below) > 0 &&
             (below != lower_inode(inode) || (*below).i_blocks != 0)
     }
 }
@@ -806,6 +847,12 @@ unsafe fn look(inode: *mut c::inode) -> Result<(), Errno> {
         let share = share_of(inode);
         let changes = share.changes.load(SeqCst);
         fence(SeqCst);
+        // Who closes it lists it first, and is a writer till a moment after: there
+        // may be no other close
+        if c::rust_open_for_write(inode) && (*inode).__bindgen_anon_1.i_nlink != 0 {
+            list(inode);
+            return Ok(());
+        }
         if !named_in_ram(inode) {
             share.state.fetch_or(SEEN, Relaxed);
             return reflink::look(inode, changes);
@@ -943,7 +990,7 @@ unsafe fn give(inode: *mut c::inode, changes: u32, object: NonNull<Object>) {
             // who reads, or maps, its own data is through with that; and an open
             // for writing that didn't see the object is seen here
             c::rust_pavo_synchronize();
-            if c::rust_open_for_write(inode) || c::rust_mapping_mapped((*content_inode(inode)).i_mapping) {
+            if c::rust_open_for_write(inode) || content::mapped((*content_inode(inode)).i_mapping) {
                 share.object.store(null_mut(), SeqCst);
                 c::rust_pavo_synchronize();
                 unpin(ram, inode);

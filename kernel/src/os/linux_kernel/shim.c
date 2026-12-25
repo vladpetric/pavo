@@ -10,6 +10,7 @@
 
 #include <linux/blkdev.h>
 #include <linux/gfp.h>
+#include <linux/hash.h>
 #include <linux/irqflags.h>
 #include <linux/jump_label.h>
 #include <linux/local_lock.h>
@@ -651,9 +652,25 @@ static bool pavo_is_worker(void)
 	return pavo_worker && current == pavo_worker->task;
 }
 
+/*
+ * What the kernel has for itself: what's set aside for contiguous memory is
+ * there for programs, and files in RAM, but not for a filesystem to write with.
+ */
+static long pavo_usable(void)
+{
+	return si_mem_available() - (long)global_zone_page_state(NR_FREE_CMA_PAGES);
+}
+
+/* Next to none: evict.rs's KERNEL */
 static bool pavo_short(void)
 {
-	return si_mem_available() < (long)(totalram_pages() / 64);
+	return pavo_usable() < (long)(totalram_pages() / 64);
+}
+
+/* Little enough for contents to go below: evict.rs's MEMORY, or KERNEL */
+static bool pavo_low(void)
+{
+	return si_mem_available() < (long)(totalram_pages() / 16) || pavo_short();
 }
 
 static unsigned long pavo_shrink_count(struct shrinker *s, struct shrink_control *sc)
@@ -683,7 +700,7 @@ static int pavo_oom(struct notifier_block *nb, unsigned long unused, void *freed
 	int rooms = atomic_read(&pavo_rooms);
 
 	/* short of some kind of memory only: files in RAM aren't why */
-	if (READ_ONCE(pavo_no_room) || si_mem_available() > (long)(totalram_pages() / 16))
+	if (READ_ONCE(pavo_no_room) || !pavo_low())
 		return NOTIFY_OK;
 	if (!first || time_after(jiffies, last + 5 * HZ))
 		first = jiffies;
@@ -702,12 +719,27 @@ static int pavo_oom(struct notifier_block *nb, unsigned long unused, void *freed
 static struct notifier_block pavo_oom_nb = { .notifier_call = pavo_oom };
 
 /*
- * Whether the caller is the worker, and has to make room out of next to none:
- * then it takes no more than a little at a time.
+ * Whether the caller is the worker, and makes room in memory: then what it moves
+ * doesn't go by the page cache. That takes memory, and the kernel's writeback of
+ * the start of a file, waiting for some, would have its end wait too.
  */
-bool rust_pavo_short(void)
+bool rust_pavo_low(void)
 {
-	return pavo_is_worker() && pavo_short();
+	return pavo_is_worker() && pavo_low();
+}
+
+/*
+ * What the worker does from here on, till it's no longer @first, frees memory
+ * that others wait for: so it goes first, and has some of what the kernel keeps
+ * for such, as a realtime thread does. PF_MEMALLOC is for all of it, but not for
+ * filesystems, which take some that they can't do without.
+ */
+void rust_pavo_first(bool first)
+{
+	if (first)
+		sched_set_fifo_low(current);
+	else
+		sched_set_normal(current, 0);
 }
 
 /*
@@ -777,6 +809,15 @@ void rust_inode_lock_parent(struct inode *dir)
 	inode_lock_nested(dir, I_MUTEX_PARENT);
 }
 
+/*
+ * A directory that's removed, for who may have locked one that it was in, which
+ * the VFS does as the parent, or the child, or neither: so as none of those
+ */
+void rust_inode_lock_removed(struct inode *dir)
+{
+	inode_lock_nested(dir, I_MUTEX_XATTR);
+}
+
 /* The worker waits for others, till it says that it doesn't */
 void rust_pavo_waits(bool waits)
 {
@@ -836,10 +877,131 @@ void rust_pavo_nap(void)
 	usleep_range(50, 200);
 }
 
+/*
+ * Mappings being made. A file's ->mmap() is called before the mapping is among
+ * those of the file below, which is when mapping_mapped() and
+ * mapping_deny_writable() know of it. That's done before the mmap_lock is let go
+ * of, which its mm's sequence tells: so it's noted here until that's another.
+ */
+struct pavo_mapping {
+	struct hlist_node node;
+	struct address_space *mapping;
+	/* held for its sequence alone */
+	struct mm_struct *mm;
+	unsigned int seq;
+	bool to_write;
+};
+
+static struct pavo_mappings {
+	spinlock_t lock;
+	struct hlist_head all;
+} pavo_mappings[64] = {
+	[0 ... 63] = { .lock = __SPIN_LOCK_UNLOCKED(pavo_mappings.lock) },
+};
+
+static struct pavo_mappings *pavo_mappings_of(struct address_space *mapping)
+{
+	return &pavo_mappings[hash_ptr(mapping, 6)];
+}
+
+static bool pavo_mapping_made(struct pavo_mapping *m)
+{
+	return raw_read_seqcount(&m->mm->mm_lock_seq) != m->seq;
+}
+
+/*
+ * @vma, whose mm is locked, is about to be a mapping of @real. Who has moved what's
+ * in @real and then asks rust_pavo_mapped() sees it, or has moved it before this
+ * returns.
+ */
+int rust_pavo_mapping(struct file *real, struct vm_area_struct *vma)
+{
+	struct pavo_mappings *of = pavo_mappings_of(real->f_mapping);
+	struct pavo_mapping *m;
+
+	/* one that's done is used again, so there are few */
+	spin_lock(&of->lock);
+	hlist_for_each_entry(m, &of->all, node)
+		if (pavo_mapping_made(m)) {
+			hlist_del(&m->node);
+			break;
+		}
+	spin_unlock(&of->lock);
+	if (m) {
+		mmdrop(m->mm);
+	} else {
+		m = kmalloc_obj(*m);
+		if (!m)
+			return -ENOMEM;
+	}
+
+	m->mapping = real->f_mapping;
+	m->mm = vma->vm_mm;
+	m->seq = raw_read_seqcount(&m->mm->mm_lock_seq);
+	m->to_write = (vma->vm_flags & VM_SHARED) && (vma->vm_flags & VM_MAYWRITE);
+	mmgrab(m->mm);
+	spin_lock(&of->lock);
+	hlist_add_head(&m->node, &of->all);
+	spin_unlock(&of->lock);
+	smp_mb();
+	return 0;
+}
+
+static bool pavo_mapping_now(struct address_space *mapping, bool to_write)
+{
+	struct pavo_mappings *of = pavo_mappings_of(mapping);
+	struct pavo_mapping *m;
+	bool some = false;
+
+	spin_lock(&of->lock);
+	hlist_for_each_entry(m, &of->all, node)
+		if (m->mapping == mapping && (m->to_write || !to_write) &&
+		    !pavo_mapping_made(m)) {
+			some = true;
+			break;
+		}
+	spin_unlock(&of->lock);
+	return some;
+}
+
+/*
+ * Whether @mapping is mapped, or is about to be: by one that can write to it, if
+ * it's @to_write. One about to be is waited for a little, as it may be over soon.
+ */
+bool rust_pavo_mapped(struct address_space *mapping, bool to_write)
+{
+	int i;
+
+	smp_mb();
+	for (i = 0; pavo_mapping_now(mapping, to_write); i++) {
+		if (i == 100)
+			return true;
+		rust_pavo_nap();
+	}
+	return to_write ? mapping_writably_mapped(mapping) :
+			  mapping_mapped(mapping);
+}
+
+/* Nothing is mounted, or will be */
+void rust_pavo_mapping_exit(void)
+{
+	struct pavo_mapping *m;
+	struct hlist_node *next;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(pavo_mappings); i++)
+		hlist_for_each_entry_safe(m, next, &pavo_mappings[i].all, node) {
+			hlist_del(&m->node);
+			mmdrop(m->mm);
+			kfree(m);
+		}
+}
+
 /* What could be had without swapping, and all there is: bytes */
-void rust_pavo_memory(u64 *available, u64 *all)
+void rust_pavo_memory(u64 *available, u64 *usable, u64 *all)
 {
 	*available = (u64)max(si_mem_available(), 0L) << PAGE_SHIFT;
+	*usable = (u64)max(pavo_usable(), 0L) << PAGE_SHIFT;
 	*all = (u64)totalram_pages() << PAGE_SHIFT;
 }
 

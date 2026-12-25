@@ -182,6 +182,11 @@ impl Lock {
         Lock(dir)
     }
 
+    unsafe fn removed(dir: *mut c::inode) -> Self {
+        unsafe { c::rust_inode_lock_removed(dir) };
+        Lock(dir)
+    }
+
     unsafe fn new(inode: *mut c::inode) -> Self {
         unsafe { c::inode_lock(inode) };
         Lock(inode)
@@ -433,6 +438,17 @@ impl Queue {
         Ok(())
     }
 
+    /// made_way(), if what's removed is a directory: those in it have locks to take,
+    /// which nobody may with the table of rules.
+    ///
+    /// # Safety
+    /// made_way()'s, and the caller doesn't have the table.
+    pub(super) unsafe fn made_way_of_dir(&self, dir: *mut c::inode, name: &[u8]) -> Result<(), Errno> {
+        let is = self.gone.load(Acquire) != 0 &&
+            self.state.lock().gone[bucket(dir, name)].iter().any(|n| n.dir.0 == dir && &n.name[..] == name && n.inode.is_some());
+        if is { unsafe { self.made_way(dir, name) } } else { Ok(()) }
+    }
+
     /// Nothing is left below in the directory @top that's removed, nor in one that
     /// was in it. If it's not the caller who has it @locked, it's removed itself.
     ///
@@ -447,7 +463,7 @@ impl Queue {
         loop {
             let dir = if at == 0 { top } else { dirs[at - 1].inode.as_ref().expect("a directory").0 };
             {
-                let _lock = if at == 0 && locked { None } else { Some(unsafe { Lock::new(dir) }) };
+                let _lock = if at == 0 && locked { None } else { Some(unsafe { Lock::removed(dir) }) };
                 let mut from = 0;
                 while unsafe { pending_of(dir) }.load(Acquire) != 0 && let Some(n) = self.take_in(dir, &mut from) {
                     if n.inode.is_some() { dirs.push(n)? } else { unsafe { self.go(n) } }
@@ -502,7 +518,7 @@ impl Queue {
             if let Some(at) = state.gone[bucket].iter().position(|n| n.dir.0 == dir) {
                 let n = state.gone[bucket].swap_remove(at);
                 self.going.fetch_add(1, SeqCst);
-        self.gone.fetch_sub(1, SeqCst);
+                self.gone.fetch_sub(1, SeqCst);
                 return Some(n);
             }
         }

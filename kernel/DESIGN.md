@@ -184,6 +184,15 @@ A file mapped to be written to can't be moved, and one that's being moved can't 
 mapped so till that's done: `content.rs`'s Maps. The kernel's own means for that,
 mapping_deny_writable(), doesn't hold for a file mapped by one stacked on it.
 
+That a file isn't mapped is known only once no mmap(2) is on its way: the kernel calls
+ours first, which finds the file below, and has the mapping among that one's later, with
+nothing of ours called again. A move that came between the two freed the pages in RAM, and
+the mapping had zeros; or it let a mapping be made to write to the old file, and what was
+written was lost. So mmap() notes the file below with its mm's lock sequence, which is
+another once the mapping is made, and who moves contents asks for that too (shim.c's
+rust_pavo_mapped()). The debug kernel found it, once; `kmod-mapped.py` does within seconds,
+as it stops who maps at any moment with a real-time task on its CPU.
+
 core's sort isn't for the kernel: it recurses, and overflowed the stack with some
 thousands of files. `rules.rs` has a heapsort.
 
@@ -206,7 +215,7 @@ Tests: `kernel/tests/rules` (the table against `git check-ignore`),
 `kmod-ram.sh`, `kmod-spill.sh`, `kmod-pjd.sh none|ram|mixed`, `kmod-race.py`, and
 `kmod-spill-crash.sh`: 100 crashes in an unmount, no file damaged, which without
 the sync some are within 13; `kmod-open.py` (files opened with none below, and
-ACLs), `kmod-overflow.py`, `kmod-save.sh` (an unmount with no room below).
+ACLs), `kmod-mapped.py` (mapped while moved), `kmod-overflow.py`, `kmod-save.sh` (an unmount with no room below).
 
 ## Step 2, measured
 
@@ -409,9 +418,20 @@ gone below. What it took, each found by a run without it:
   waits for others itself.
 - An OOM notifier puts off a kill while the worker gets on, for 10 s at most
   since it last did. A process that wants more than there is, is still killed.
-- The worker makes room first, and hashes files for sharing after.
+- The worker makes room first, and hashes files for sharing after: from the time
+  there's little memory, not just next to none.
 - It writes a file from the pages it's in, by direct I/O, where the filesystem
-  can: a copy in the page cache takes memory that there isn't.
+  can: a copy in the page cache takes memory that there isn't, and ext4's
+  writeback of a file's start, waiting for some, has the writer of its end wait.
+- It's a realtime thread while it makes room, which can have half of what the
+  kernel keeps back: ext4 takes memory for its maps of free blocks. PF_MEMALLOC,
+  for all of it, isn't for filesystems: they ask for some with __GFP_NOFAIL.
+- Memory set aside to be contiguous (CMA) doesn't count as there for the kernel:
+  a filesystem can't have it. With kexec handover on, it's twice what the kernel
+  reserves at boot: with KASAN, two thirds of a machine of 32 GiB.
+
+The last three are from the debug kernel, where one was killed in 5 rounds of 16
+without them, and none in 24 with them.
 
 VM 1, 3 rounds, seconds:
 
@@ -442,10 +462,13 @@ step 4 moves to step 2.
 their data is in an object, a file of the tmpfs with no name that nobody writes
 to. Only data is shared: attributes, xattrs and size stay with each file.
 
-- A file is looked at 2 s after its last writer closed it, or at once if less than
+- A file is looked at 2 s after its last writer closed it, or 10 ms if less than
   an eighth of RAM is left, by one worker, which names its contents: the SHA-256
   that git gives a blob. Of the first file with some contents only that name is
   kept; the second makes the object.
+  Who closes it is a writer still when it's listed, and for a moment after: one
+  that's looked at then goes back in the list. It was dropped at first, and its
+  contents were in RAM twice: that was the first file after a mount had been full.
 - Making an object takes no room: it's one of the two files' own data, its host's,
   and the other gives back its pages. A host that changes copies the data to a
   new one, if others have it still; with no room for that, it goes on below.

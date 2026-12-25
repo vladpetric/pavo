@@ -100,6 +100,9 @@ unsafe fn make(dir: *mut c::inode, dentry: *mut c::dentry, is_dir: bool, later: 
         let below = fs.below((*dentry).d_parent);
         let make_in = |home: Home<'_>| make(&mut Creating::start(home.mnt, home.dir, name_of(dentry))?);
         let mut seen = went(fs);
+        if let Some(q) = &fs.queue {
+            q.made_way_of_dir(dir, ram::name_bytes(dentry))?;
+        }
         let table = fs.ram.as_ref().map(|ram| ram.table.read());
         let mut home = fs.place(table.as_deref(), dentry, is_dir)?;
         let mut queued = false;

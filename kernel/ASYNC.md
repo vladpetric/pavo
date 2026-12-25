@@ -34,7 +34,8 @@ and then go below: what they promise is what they promised.
 - **Nobody waits for the queue who has a lock**, or the table of rules. fsync(2), sync(2), a
   listing that begins and an unmount do wait, and have none. The first design let an op wait
   and lent its locks to the queue; but a third op may have a directory that the queue needs,
-  and wait for the one that was lent. xfstests' generic/011 hung so.
+  and wait for the one that was lent. xfstests' generic/011 hung so. What was in a removed
+  directory is seen to before its name is made again, and before the table is taken: lockdep's.
 - **Order.** The queue is applied in the order of the changes. A new directory isn't in
   it, and is there before what came earlier: a crash may show it.
 

@@ -105,5 +105,6 @@ pub(crate) fn unregister() {
 pub(crate) fn exit(q: &Quiesced<'_>) {
     unsafe { c::rust_pavo_sysfs_remove() };
     share::stop();
+    unsafe { c::rust_pavo_mapping_exit() };
     inode::exit(q)
 }

@@ -29,6 +29,8 @@ MB = 1 << 20; hog = None
 try:
     os.mkdir(L); os.mkdir(M); open(top + "/rules", "w").write("*.o\nout/\n")
     sh("truncate", "-s", "20G", top + "/img"); sh("mkfs.ext4", "-q", top + "/img"); sh("mount", "-o", "loop", top + "/img", L)
+    # as a disk is: without a cache of its own, which takes memory to write to
+    sh("losetup", "--direct-io=on", subprocess.run(["findmnt", "-no", "SOURCE", L], stdout=subprocess.PIPE, text=True).stdout.strip())
     open("/dev/kmsg", "w").write("kmod-evict: start\n"); r = random.Random(6)
     sh("mount", "-t", "pavofs", "-o", f"rules={top}/rules,size=256M", L, M); os.makedirs(M + "/out/deep"); base = info("Shmem")
 

@@ -135,7 +135,8 @@ impl Maps {
         r
     }
 
-    /// None is being made till this drops.
+    /// None is being made till this drops. Nobody may wait for readers with it: one
+    /// may want the lock of mmap's that who waits here in make() has.
     fn hold(&self) -> Held<'_> {
         self.moving.store(true, SeqCst);
         unsafe { c::rust_pavo_waits(true) };
@@ -147,11 +148,30 @@ impl Maps {
     }
 }
 
-struct Held<'a>(&'a Maps);
+pub(super) struct Held<'a>(&'a Maps);
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
         self.0.moving.store(false, SeqCst);
+    }
+}
+
+/// Whether anybody has @mapping mapped, or will have by an mmap() that found it
+/// before the caller moved what's there, and waited for readers.
+pub(super) unsafe fn mapped(mapping: *mut c::address_space) -> bool {
+    unsafe { c::rust_pavo_mapped(mapping, false) }
+}
+
+/// Nobody can write by a mapping to @mapping, what's below @inode, till
+/// rust_mapping_allow_writable(); nor is one made of @inode till this drops. None
+/// if somebody can.
+///
+/// # Safety
+/// @inode is ours, held and locked.
+pub(super) unsafe fn deny_writers<'a>(inode: *mut c::inode, mapping: *mut c::address_space) -> Option<Held<'a>> {
+    unsafe {
+        let held = maps_of(inode).hold();
+        (!c::rust_pavo_mapped(mapping, true) && c::rust_mapping_deny_writable(mapping) == 0).then_some(held)
     }
 }
 
@@ -171,11 +191,8 @@ pub(super) unsafe fn overflow(fs: &PavoFs, inode: *mut c::inode, from: *mut c::d
         }
         // from here on nobody can make a mapping to write to, if nobody has, till
         // it would be of the new one
-        let _held = maps_of(inode).hold();
         let mapping = (*(*from).d_inode).i_mapping;
-        if c::rust_mapping_deny_writable(mapping) != 0 {
-            return Err(Errno::EXDEV);
-        }
+        let Some(held) = deny_writers(inode, mapping) else { return Err(Errno::EXDEV) };
         // one that's to settle is made where it will be
         let near = if later_of(inode).load(Acquire) == super::queue::TO_SETTLE { directory_of(inode) } else { None };
         let moved = copy(&ram.mnt, from, inode, &fs.lower, near.as_ref().map(|d| lower_dentry(d.as_ptr())).filter(|d| !fs.in_ram(*d))).and_then(|(old, new)| {
@@ -197,6 +214,7 @@ pub(super) unsafe fn overflow(fs: &PavoFs, inode: *mut c::inode, from: *mut c::d
             }
         }
         content_slot(inode).store(KBox::into_raw(new), Release);
+        drop(held);
         refresh(inode);
         if !share::disown(inode, (*from).d_inode) {
             return Ok(());
@@ -212,7 +230,7 @@ pub(super) unsafe fn overflow(fs: &PavoFs, inode: *mut c::inode, from: *mut c::d
             return Ok(());
         }
         c::rust_pavo_synchronize();
-        if !c::rust_mapping_mapped(mapping) {
+        if !mapped(mapping) {
             let mode = c::FALLOC_FL_PUNCH_HOLE | c::FALLOC_FL_KEEP_SIZE;
             let _mounter = ram.mnt.as_mounter();
             // if it fails, they're freed later
@@ -349,12 +367,12 @@ pub(super) unsafe fn copy_data(old: *mut c::file, new: *mut c::file, size: i64) 
             pos = data;
             while pos < hole {
                 // without memory if there's none, or with a little at a time
-                let short = c::rust_pavo_short();
-                let len = (hole - pos).min(if short { 4 << 20 } else { 16 << 20 }) as usize;
-                let direct = if short { c::rust_pavo_copy_direct(old, new, pos, len) } else { 0 };
+                let low = c::rust_pavo_low();
+                let len = (hole - pos).min(4 << 20) as usize;
+                let direct = if low { c::rust_pavo_copy_direct(old, new, pos, len) } else { 0 };
                 let n = if direct > 0 { direct } else { c::vfs_copy_file_range(old, pos, new, pos, len, c::COPY_FILE_SPLICE) };
                 ret_to_result_void((n as i32).min(0))?;
-                if short && direct <= 0 && n > 0 {
+                if low && direct <= 0 && n > 0 {
                     ret_to_result_void(c::rust_pavo_flush(new, pos, n as usize))?;
                 }
                 if n == 0 {

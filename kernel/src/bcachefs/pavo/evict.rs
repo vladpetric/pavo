@@ -29,6 +29,8 @@ use super::{share, PavoFs};
 /// memory; and how much there should be after.
 const LAYER:  u64 = 16;
 const MEMORY: u64 = 16;
+/// The same of the memory that the kernel can have for itself.
+const KERNEL: u64 = 64;
 
 struct Cold {
     used: i64,
@@ -42,10 +44,11 @@ struct Cold {
 pub(super) fn wanted(ram: &Ram) -> u64 {
     let (left, all) = content::room_of(&ram.mnt);
     let layer = if left < all / LAYER { all / LAYER * 2 - left } else { 0 };
-    let (mut free, mut total) = (0, 0);
-    unsafe { c::rust_pavo_memory(&mut free, &mut total) };
+    let (mut free, mut usable, mut total) = (0, 0, 0);
+    unsafe { c::rust_pavo_memory(&mut free, &mut usable, &mut total) };
     let memory = if free < total / MEMORY { total / MEMORY * 2 - free } else { 0 };
-    layer.max(memory)
+    let kernel = if usable < total / KERNEL { total / KERNEL * 2 - usable } else { 0 };
+    layer.max(memory).max(kernel)
 }
 
 /// @bytes of the least recently used contents in RAM moved below, of any of
@@ -112,7 +115,7 @@ unsafe fn one(f: &Cold) -> Result<bool, Errno> {
         }
         let still = lower_inode(inode) == f.file.inode() && (*inode).__bindgen_anon_1.i_nlink != 0 &&
             content_slot(inode).load(core::sync::atomic::Ordering::Acquire).is_null() &&
-            !c::rust_open_for_write(inode) && !c::rust_mapping_mapped((*f.file.inode()).i_mapping) && !share::has_others(inode);
+            !c::rust_open_for_write(inode) && !content::mapped((*f.file.inode()).i_mapping) && !share::has_others(inode);
         let r = if still { content::overflow(fs, inode, f.file.as_ptr(), false).map(|()| true) } else { Ok(false) };
         if let Ok(true) = r {
             // for its memory to be free soon, too

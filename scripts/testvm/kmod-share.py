@@ -5,7 +5,7 @@ the first failure.
     kmod-share.py"""
 import ctypes, errno, mmap, os, random, shutil, subprocess, tempfile, time
 
-top = tempfile.mkdtemp(prefix="kmod-share.", dir="/var/tmp")
+top = tempfile.mkdtemp(prefix="kmod-share.", dir=os.environ.get("KMOD_TMP", "/var/tmp"))
 LS, MS = [top + "/la", top + "/lb"], [top + "/ma", top + "/mb"]
 def sh(*a): subprocess.run(a, check=True)
 def mount(i, opts=""): sh("mount", "-t", "pavofs", "-o", f"rules={top}/rules,size=1G{opts}", LS[i], MS[i])
@@ -31,6 +31,10 @@ try:
     sh("truncate", "-s", "8G", top + "/img"); sh("mkfs.ext4", "-q", top + "/img"); os.mkdir(top + "/fs"); sh("mount", "-o", "loop", top + "/img", top + "/fs")
     LS = [top + "/fs/a", top + "/fs/b"]; [os.mkdir(d) for d in LS]
     open("/dev/kmsg", "w").write("kmod-share: start\n")
+    # one that's full, and left so: the first file after it is looked at as it's closed
+    sh("mount", "-t", "pavofs", "-o", f"rules={top}/rules,size=16M", LS[0], MS[0])
+    for i in range(70): put(f"{MS[0]}/z{i}.o", os.urandom(256 << 10))
+    sh("umount", MS[0]); [os.unlink(f"{LS[0]}/z{i}.o") for i in range(70)]
     base = shmem(); mount(0); mount(1); r = random.Random(3)
 
     # two trees with the same 200 MiB, and one file each that differs
@@ -50,7 +54,9 @@ try:
         for p in random.sample(sorted(before), 40): assert attrs(p) == before[p], (p, attrs(p), before[p]); watched += 1
         return shmem() - base <= total + 8
     until("not shared", halved)
-    until("not all shared", lambda: all(shared(*(f"{m}/{n}" for m in MS for n in data if data[n] == d)) for d in set(data.values())))
+    same = [[f"{m}/{n}" for m in MS for n in data if data[n] == d] for d in set(data.values())]
+    try: until("not all shared", lambda: all(shared(*ps) for ps in same))
+    except AssertionError as e: raise AssertionError(f"{e}: " + "; ".join(str([(p[len(top):], len(data[os.path.basename(p)]), blocks(p)) for p in ps]) for ps in same if not shared(*ps))) from None
     assert blocks(MS[0] + "/own.o") > 0
     for p, a in before.items(): assert attrs(p) == a, (p, attrs(p), a)
     for m in MS:

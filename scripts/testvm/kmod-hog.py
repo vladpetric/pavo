@@ -46,7 +46,7 @@ try:
         with open(f"{M}/m{i}.o", "wb") as f: [f.write(b) for b in block * 8]
     t = time.time(); h = subprocess.run([sys.executable, "-c", HOG, str(total * 2)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
     print(f"one that wanted {total * 2} MiB ended with {h.returncode} after {time.time() - t:.1f} s", flush=True)
-    assert h.returncode == -9 and time.time() - t < 60
+    assert h.returncode == -9 and time.time() - t < 60 * float(os.environ.get("KMOD_SLOW", 1))
     for i in range(40):
         with open(f"{M}/m{i}.o", "rb") as f: assert all(f.read(MB) == b for b in block * 8), i
         os.unlink(f"{M}/m{i}.o")

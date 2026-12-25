@@ -415,11 +415,6 @@ static inline void rust_mapping_allow_writable(struct address_space *mapping)
 	mapping_allow_writable(mapping);
 }
 
-static inline bool rust_mapping_mapped(struct address_space *mapping)
-{
-	return mapping_mapped(mapping);
-}
-
 static inline bool rust_vma_may_write_shared(struct vm_area_struct *vma)
 {
 	return (vma->vm_flags & VM_SHARED) && (vma->vm_flags & VM_MAYWRITE);

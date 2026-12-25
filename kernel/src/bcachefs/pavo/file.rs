@@ -756,14 +756,21 @@ impl StackFileOps for DataFile {
             // for readers
             let map = || {
                 let _reading = Reading::start();
-                if let Some(o) = share::object(inode) {
+                // who moves what it's of has to see it before the kernel does
+                while let Some(o) = share::object(inode) {
                     let fs = fs_of(inode);
-                    let mnt = fs.mnt_of(o.dentry());
+                    let (was, dentry) = (o.file(), o.dentry());
                     // the mapping holds it
-                    let real = opened(c::backing_file_open(file, flags_below(file), &mnt.path(o.dentry()), fs.lower.cred()))?;
-                    return ret_to_result_void(c::backing_file_mmap(real.0.as_ptr(), vma, &mut ctx(file)));
+                    let real = opened(c::backing_file_open(file, flags_below(file), &fs.mnt_of(dentry).path(dentry), fs.lower.cred()))?;
+                    ret_to_result_void(c::rust_pavo_mapping(real.0.as_ptr(), vma))?;
+                    // moved_out() waits for nobody
+                    if o.file() == was {
+                        return ret_to_result_void(c::backing_file_mmap(real.0.as_ptr(), vma, &mut ctx(file)));
+                    }
                 }
-                ret_to_result_void(c::backing_file_mmap(real(file)?, vma, &mut ctx(file)))
+                let real = real(file)?;
+                ret_to_result_void(c::rust_pavo_mapping(real, vma))?;
+                ret_to_result_void(c::backing_file_mmap(real, vma, &mut ctx(file)))
             };
             if c::rust_vma_may_write_shared(vma) { maps_of(inode).make(map) } else { map() }
         }

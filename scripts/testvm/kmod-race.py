@@ -11,11 +11,13 @@ os.mkdir(L); os.mkdir(M); os.makedirs(L + "/a/sub")
 open(top + "/rules", "w").write("/a/**/*.t\n")
 subprocess.run(["mount", "-t", "pavofs", "-o", f"rules={top}/rules", L, M], check=True)
 end = time.time() + float(sys.argv[1] if len(sys.argv) > 1 else 20)
+# a slow kernel has more time, for some rounds to end at each
+last = end + 60 * (float(os.environ.get("KMOD_SLOW", 1)) - 1)
 seen = {"a": 0, "b": 0}
 wrong = []
 try:
     d = os.open(M + "/a/sub", os.O_RDONLY)
-    while time.time() < end and not wrong:
+    while not wrong and time.time() < (end if min(seen.values()) >= 5 else last):
         go, left = threading.Barrier(3), []
 
         def make(n):

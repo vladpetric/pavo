@@ -149,9 +149,7 @@ unsafe fn same_blocks(fs: &super::PavoFs, inode: *mut c::inode, from: &LowerFile
         }
         // nor may anybody write by a mapping
         let mapping = (*lower_inode(inode)).i_mapping;
-        if c::rust_mapping_deny_writable(mapping) != 0 {
-            return Ok(());
-        }
+        let Some(_held) = super::content::deny_writers(inode, mapping) else { return Ok(()) };
         let r = share::in_place(fs, inode, |to| {
             loff_to_result(c::vfs_clone_file_range(ours.as_ptr(), 0, to, 0, size, 0)).map(|_| ())
         });
