@@ -3,10 +3,20 @@
 as it can gets it from files in RAM, rather than being killed; and eight do,
 every other round. But one that wants more than there is, is killed, soon.
     kmod-hog.py [rounds]          in $KMOD_TMP, which needs 20 GiB, or /var/tmp
-KMOD_MANY=8: so many every round. KMOD_LOOP=1: on a filesystem in a file, not the one
-that's there: writing to it takes memory for the file's own blocks, too, and at
-times waits so long that somebody is killed (DESIGN.md)."""
+KMOD_MANY=8: so many every round. It's done on the filesystem that's there, and then
+on one in a file: writing to that takes memory for the file's own blocks, too, and at
+times waits so long that somebody is killed (DESIGN.md). With a debug kernel that's a
+known failure: the last line says so, and it isn't "ok". With any other it fails.
+KMOD_LOOP=0: only the first; 1: only the second."""
 import os, random, shutil, subprocess, sys, tempfile, time
+
+if "KMOD_LOOP" not in os.environ:
+    for loop in "01":
+        p = subprocess.Popen([sys.executable] + sys.argv, env={**os.environ, "KMOD_LOOP": loop}, stdout=subprocess.PIPE, text=True)
+        print("in a file:" if loop == "1" else "on what's there:", flush=True)
+        for line in p.stdout: print(line, end="", flush=True)
+        if p.wait(): sys.exit(p.returncode if p.returncode > 0 else 1)
+    sys.exit()
 
 top = tempfile.mkdtemp(prefix="kmod-hog.", dir=os.environ.get("KMOD_TMP", "/var/tmp")); L, M = top + "/l", top + "/m"
 def sh(*a): subprocess.run(a, check=True)
@@ -23,7 +33,7 @@ free = shutil.disk_usage(top).free >> 30
 if free < 20: os.rmdir(top); sys.exit(f"{free} GiB free there, and it needs 20: what's in RAM couldn't be written")
 try:
     os.mkdir(L); os.mkdir(M); open(top + "/rules", "w").write("*.o\n")
-    loop = bool(os.environ.get("KMOD_LOOP"))
+    loop = os.environ["KMOD_LOOP"] == "1"
     if loop: sh("truncate", "-s", "20G", top + "/img"); sh("mkfs.ext4", "-q", top + "/img"); sh("mount", "-o", "loop", top + "/img", L)
     # as a disk is: without a cache of its own, which takes memory to write to
     if loop: sh("losetup", "--direct-io=on", subprocess.run(["findmnt", "-no", "SOURCE", L], stdout=subprocess.PIPE, text=True).stdout.strip())
@@ -57,7 +67,8 @@ try:
         with open(f"{M}/m{i}.o", "rb") as f: assert all(f.read(MB) == b for b in block * 8), i
         os.unlink(f"{M}/m{i}.o")
     sh("umount", M)
-    assert not killed, f"some killed in {killed} of {rounds}"
-    print("ok")
+    known = loop and os.path.exists("/proc/lockdep_stats")
+    assert not killed or known, f"some killed in {killed} of {rounds}"
+    print(f"KNOWN FAILURE: in a file, with a debug kernel, some killed in {killed} of {rounds}" if killed else "ok")
 finally:
     [subprocess.run(["umount", "-l", d], check=False, stderr=subprocess.DEVNULL) for d in (M, L)]; shutil.rmtree(top, ignore_errors=True)

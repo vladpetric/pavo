@@ -438,8 +438,10 @@ The last three are from the debug kernel, where one was killed in 5 rounds of 16
 without them. With them, and eight processes each round, none was in 54 there, right
 after a boot too, nor in 30 on the normal kernel.
 
-On a filesystem in a sparse file (`KMOD_LOOP=1`), one still is, at times: in 10
-rounds of 66 on the debug kernel, and none of 30 on the normal one. PAVO's write
+**Known failure:** on a filesystem in a sparse file, one still is, at times: in 10
+rounds of 66 on the debug kernel, then none of 20, and none of 36 on the normal one. `kmod-hog.py`
+does that too, each time: on the debug kernel its last line says KNOWN FAILURE and
+how many, and on the normal one it fails. PAVO's write
 waits for the filesystem that the file is in, which has to give it blocks, and that
 was seen to wait for a lock of ext4's for 10 s, while the kernel had no memory for
 itself: who had the lock isn't known. In one of the 10 all that was in RAM had gone
