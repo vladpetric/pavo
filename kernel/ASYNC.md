@@ -97,3 +97,14 @@ By the clock, on another machine (6 checkouts each; writing to the same disk):
 | ext4 | 4.20 s | 4.01 s |
 | PAVO | 4.61 s | 4.49 s |
 | PAVO, later | 3.96 s | 3.89 s |
+
+And `git status` in a clean Linux tree (81,798 files; 4 rounds, taking turns, medians):
+
+| | nothing in memory | again |
+|---|---|---|
+| ext4 | 1.73 s | 0.51 s |
+| PAVO | 1.80 s | 0.53 s |
+| PAVO, later | 1.87 s | 0.58 s |
+
+What `later` adds to that is the numbers in listings: 0.05 s, and it takes 0.6 s off a
+checkout.
