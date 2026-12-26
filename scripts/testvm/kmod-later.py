@@ -7,11 +7,11 @@ filesystem; what was said to be durable is there; each name has what it had at
 that time or since, and one that was replaced was never missing. A file that
 wasn't synced may be cut short, or zeros, as on ext4 alone. Stops at the first failure.
     kmod-later.py REPLAY-LOG [CUTS] [SEED] [ROUNDS]
-KMOD_PLAIN=1: on ext4 alone, for what it promises itself."""
+KMOD_PLAIN=1: on ext4 alone, for what it promises itself. KMOD_WHAT="mapped syncfs gone": only these changes."""
 import collections, ctypes, mmap, os, random, shutil, subprocess, sys, tempfile, threading, time
 
 replay = sys.argv[1]; cuts = int(sys.argv[2]) if len(sys.argv) > 2 else 40; seed = int(sys.argv[3]) if len(sys.argv) > 3 else int(time.time()) % 100000; rounds = int(sys.argv[4]) if len(sys.argv) > 4 else 3
-top = tempfile.mkdtemp(prefix="kmod-later.", dir=os.environ.get("KMOD_TMP", "/var/tmp")); L, M, C = top + "/l", top + "/m", top + "/c"; dm = f"pavo-later-{os.getpid()}"; MB = 192; plain = bool(os.environ.get("KMOD_PLAIN"))
+top = tempfile.mkdtemp(prefix="kmod-later.", dir=os.environ.get("KMOD_TMP", "/var/tmp")); L, M, C = top + "/l", top + "/m", top + "/c"; dm = f"pavo-later-{os.getpid()}"; MB = 192; plain = bool(os.environ.get("KMOD_PLAIN")); only = os.environ.get("KMOD_WHAT", "").split()
 libc = ctypes.CDLL(None, use_errno=True)
 def sh(*a, **k): return subprocess.run(a, check=True, **k)
 def out(*a): return subprocess.run(a, check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
@@ -47,7 +47,7 @@ def work(k, model, stop, r, ops, rarely):
     try:
         while not stop.is_set():
             seq += 1; name = f"d{r.randrange(4)}/f{r.randrange(12)}"; p = f"{here}/{name}"; have = now.get(name); d = os.path.dirname(p)
-            what = r.choice(("new", "new", "new", "gone", "gone", "replace", "replace", "append", "rename", "mapped", "rmdir", "ignored") + ("fsync", "fsyncdir", "syncfs", "replace-sync", "dsync") * (not rarely or r.random() < .05))
+            what = r.choice(only or ("new", "new", "new", "gone", "gone", "replace", "replace", "append", "rename", "mapped", "rmdir", "ignored") + ("fsync", "fsyncdir", "syncfs", "replace-sync", "dsync") * (not rarely or r.random() < .05))
             if not os.path.isdir(d): os.mkdir(d)
             if what == "new" and have is None:
                 b = body(); s = r.random() < .1 and not rarely; model.begins((name, b)); put(p, b, s); now[name] = b
@@ -103,10 +103,19 @@ def work(k, model, stop, r, ops, rarely):
     except BaseException as e: work.failed.append(e); stop.set(); raise
 
 def like(data, w, synced=0):
-    """@data is @w cut short; and what wasn't @synced may be zeros, from anywhere in a page on, as ext4 has a file's size on disk first."""
-    if isinstance(w, tuple): w = w[1]
+    """@data is @w cut short; and what wasn't @synced may be zeros, from anywhere in a page on, as ext4 has a file's size on disk first.
+    What's copied to a mapping isn't there in order (glibc's memcpy has the first bytes last), and a page may go to disk meanwhile: each byte is right, or zero."""
+    if isinstance(w, tuple): return len(data) == len(w[1]) and all(a == b or not a for a, b in zip(data, w[1]))
     if w is None or len(data) > len(w) or len(data) < synced or data[:synced] != w[:synced]: return False
     return all(w.startswith(data[i:i + 4096].rstrip(b"\0"), i) for i in range(0, len(data), 4096))
+
+def shape(data, w):
+    """For a failure: the runs of @data that are zeros, right by the last of @w, or neither."""
+    b = next((x[1] if isinstance(x, tuple) else x for x in reversed(w) if x), b""); runs = []
+    for i, a in enumerate(data):
+        k = "zeros" if not a else "right" if i < len(b) and a == b[i] else "wrong"
+        if not runs or runs[-1][0] != k and (a or data[i:i + 8] == bytes(len(data[i:i + 8]))): runs.append([k, i])
+    return f"{len(data)} bytes: {data[:12]}, {runs[:12]} of {len(runs)}"
 
 def look(models, said, begun):
     short = kept = 0
@@ -126,7 +135,7 @@ def look(models, said, begun):
                     b = w[i][1] if isinstance(w[i], tuple) else w[i]; whole = w[f] if f >= 0 and i >= f and isinstance(w[f], bytes) and b is not None and b.startswith(w[f]) else b""
                     ok = like(data, w[i], len(whole)); short += ok and b != data
                 if ok: break
-            assert ok, (f"seed {seed}: t{m.k}/{n} is {'missing' if data is None else f'{len(data)} bytes: {data[:12]}'}; from {first} (all of {f}) of "
+            assert ok, (f"seed {seed}: t{m.k}/{n} is {'missing' if data is None else shape(data, w)}; from {first} (all of {f}) of "
                         f"{[(x if x is None else (x[0], len(x[1])) if isinstance(x, tuple) else (x[:12], len(x))) for x in w[-8:]]}, {len(w)} in all")
             kept += data is not None and first > 0
     return short, kept

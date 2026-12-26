@@ -16,6 +16,8 @@ size = int(sys.argv[1]) << 20; m = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | 
 page = b"h" * (4 << 20)
 for at in range(0, size, 4 << 20): m[at:at + (4 << 20)] = page
 print("got it", flush=True); sys.stdin.read()"""
+free = shutil.disk_usage(top).free >> 30
+if free < 20: os.rmdir(top); sys.exit(f"{free} GiB free there, and it needs 20: what's in RAM couldn't be written")
 try:
     os.mkdir(L); os.mkdir(M); open(top + "/rules", "w").write("*.o\n")
     sh("truncate", "-s", "20G", top + "/img"); sh("mkfs.ext4", "-q", top + "/img"); sh("mount", "-o", "loop", top + "/img", L)

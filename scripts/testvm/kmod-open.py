@@ -3,7 +3,8 @@
 have none open below till they need it (pavo/file.rs), and the ACLs that the VFS
 keeps with our inodes. Everything is done to a file in RAM and to one below.
 Stops at the first failure.
-    kmod-open.py [SECONDS]      SECONDS: how long readers race with changes"""
+    kmod-open.py [SECONDS]      SECONDS: how long readers race with changes
+KMOD_PLAIN=1: that race alone, on ext4 alone."""
 import ctypes, errno, fcntl, mmap, os, random, shutil, subprocess, sys, tempfile, threading, time
 
 top = tempfile.mkdtemp(prefix="kmod-open.", dir="/var/tmp")
@@ -12,7 +13,8 @@ os.mkdir(L); os.mkdir(M); os.chmod(top, 0o755)
 def sh(*a): subprocess.run(a, check=True)
 sh("truncate", "-s", "3G", top + "/img"); sh("mkfs.ext4", "-q", top + "/img"); sh("mount", "-o", "loop", top + "/img", L)
 open(top + "/rules", "w").write("*.o\n")
-def mount(opts=""): sh("mount", "-t", "pavofs", "-o", f"rules={top}/rules{opts}", L, M)
+plain = bool(os.environ.get("KMOD_PLAIN"))
+def mount(opts=""): sh("mount", "--bind", L, M) if plain else sh("mount", "-t", "pavofs", "-o", f"rules={top}/rules{opts}", L, M)
 def data(n, seed=0): return random.Random(seed).randbytes(n)
 def put(p, d):
     with open(p, "wb") as f: f.write(d)
@@ -163,18 +165,19 @@ def races(x, seconds):
     def writer(k):
         r = random.Random(k); p = f"{M}/r{k}{x}"
         while time.time() < end and not bad:
-            c = bytes([r.randrange(1, 255)]); put(p + ".tmp" + x, c * r.randrange(1, 200_000)); os.rename(p + ".tmp" + x, p)
-            if r.random() < .3: os.truncate(p, r.randrange(1, 5000))
+            c = bytes([r.randrange(1, 255)]); size = r.randrange(1, 200_000); put(p + ".tmp" + x, c * size); os.rename(p + ".tmp" + x, p)
+            if r.random() < .3: os.truncate(p, r.randrange(1, min(size, 4999) + 1))
             if r.random() < .1: drop()
     def reader(k):
         r = random.Random(100 + k)
         while time.time() < end and not bad:
             try: fd = ro(f"{M}/r{r.randrange(3)}{x}")
             except FileNotFoundError: continue
-            b = all_of(fd, r.choice((1000, 4096, 1 << 18))); os.close(fd); n[0] += 1
-            # what's being cut off may read as zeros: on any filesystem
-            b = b.rstrip(b"\0")
-            if len(set(b)) > 1: bad.append((k, len(b), sorted(set(b))))
+            b = all_of(fd, r.choice((1000, 4096, 1 << 18))); size = os.fstat(fd).st_size; os.close(fd); n[0] += 1
+            # what's being cut off may read as zeros, and as data after them, on any
+            # filesystem: but only past the size that it's cut to, which is there first
+            z = b.find(0)
+            if len(set(b) - {0}) > 1 or 0 <= z < size: bad.append((k, len(b), sorted(set(b)), z, size))
     ts = [threading.Thread(target=writer, args=(k,)) for k in range(3)] + [threading.Thread(target=reader, args=(k,)) for k in range(5)]
     [t.start() for t in ts]; [t.join() for t in ts]
     assert not bad, bad
@@ -183,9 +186,10 @@ def races(x, seconds):
 try:
     os.sync(); open("/dev/kmsg", "w").write("kmod-open: start\n"); mount()
     for x in (".o", ".c"):
-        for f in (contents, while_open, other_calls, atime, acls): f(x); print(f.__name__, x, "ok", flush=True)
+        for f in () if plain else (contents, while_open, other_calls, atime, acls): f(x); print(f.__name__, x, "ok", flush=True)
         print("races", x, races(x, float(sys.argv[1]) if len(sys.argv) > 1 else 10), "reads ok", flush=True)
-    moved(); print("moved ok")
+    if not plain: moved()
+    print("moved ok")
     log = subprocess.run(["dmesg"], capture_output=True, text=True).stdout.split("kmod-open: start")[-1]
     assert not any(w in log for w in ("WARNING", "BUG", "Oops")), log
 finally:
