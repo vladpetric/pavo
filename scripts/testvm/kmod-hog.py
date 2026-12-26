@@ -2,7 +2,10 @@
 """The kernel module, in a test VM as root: a process that takes memory as fast
 as it can gets it from files in RAM, rather than being killed; and eight do,
 every other round. But one that wants more than there is, is killed, soon.
-    kmod-hog.py [rounds]          in $KMOD_TMP, which needs 20 GiB, or /var/tmp"""
+    kmod-hog.py [rounds]          in $KMOD_TMP, which needs 20 GiB, or /var/tmp
+KMOD_MANY=8: so many every round. KMOD_LOOP=1: on a filesystem in a file, not the one
+that's there: writing to it takes memory for the file's own blocks, too, and at
+times waits so long that somebody is killed (DESIGN.md)."""
 import os, random, shutil, subprocess, sys, tempfile, time
 
 top = tempfile.mkdtemp(prefix="kmod-hog.", dir=os.environ.get("KMOD_TMP", "/var/tmp")); L, M = top + "/l", top + "/m"
@@ -20,9 +23,10 @@ free = shutil.disk_usage(top).free >> 30
 if free < 20: os.rmdir(top); sys.exit(f"{free} GiB free there, and it needs 20: what's in RAM couldn't be written")
 try:
     os.mkdir(L); os.mkdir(M); open(top + "/rules", "w").write("*.o\n")
-    sh("truncate", "-s", "20G", top + "/img"); sh("mkfs.ext4", "-q", top + "/img"); sh("mount", "-o", "loop", top + "/img", L)
+    loop = bool(os.environ.get("KMOD_LOOP"))
+    if loop: sh("truncate", "-s", "20G", top + "/img"); sh("mkfs.ext4", "-q", top + "/img"); sh("mount", "-o", "loop", top + "/img", L)
     # as a disk is: without a cache of its own, which takes memory to write to
-    sh("losetup", "--direct-io=on", subprocess.run(["findmnt", "-no", "SOURCE", L], stdout=subprocess.PIPE, text=True).stdout.strip())
+    if loop: sh("losetup", "--direct-io=on", subprocess.run(["findmnt", "-no", "SOURCE", L], stdout=subprocess.PIPE, text=True).stdout.strip())
     total = info("MemTotal"); n = total * 5 // 10 // 64; block = [r.randbytes(MB) for _ in range(8)]
     for k in range(rounds):
         sh("mount", "-t", "pavofs", "-o", f"rules={top}/rules,size={total * 6 // 10}M", L, M); base = info("Shmem")
@@ -30,7 +34,7 @@ try:
             with open(f"{M}/m{i}.o", "wb") as f:
                 for j in range(64): f.write(i.to_bytes(4, "little") + bytes([j]) + block[(i + j) % 8][5:])
         had = info("Shmem") - base; time.sleep(r.random())
-        many = 8 if k % 2 else 1; want = total * 7 // 10 // many // 4 * 4; t = time.time()
+        many = int(os.environ.get("KMOD_MANY", 8 if k % 2 else 1)); want = total * 7 // 10 // many // 4 * 4; t = time.time()
         hogs = [subprocess.Popen([sys.executable, "-c", HOG, str(want)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) for _ in range(many)]
         # each keeps what it has till all have
         [h.stdout.readline() for h in hogs]; took = time.time() - t; left = info("Shmem") - base

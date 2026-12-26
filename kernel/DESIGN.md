@@ -435,7 +435,16 @@ gone below. What it took, each found by a run without it:
   reserves at boot: with KASAN, two thirds of a machine of 32 GiB.
 
 The last three are from the debug kernel, where one was killed in 5 rounds of 16
-without them, and none in 24 with them.
+without them. With them, and eight processes each round, none was in 54 there, right
+after a boot too, nor in 30 on the normal kernel.
+
+On a filesystem in a sparse file (`KMOD_LOOP=1`), one still is, at times: in 10
+rounds of 66 on the debug kernel, and none of 30 on the normal one. PAVO's write
+waits for the filesystem that the file is in, which has to give it blocks, and that
+was seen to wait for a lock of ext4's for 10 s, while the kernel had no memory for
+itself: who had the lock isn't known. In one of the 10 all that was in RAM had gone
+below already, and what was free was CMA. It isn't what else the host does: they came
+while it did little, and none while it did most.
 
 VM 1, 3 rounds, seconds:
 
