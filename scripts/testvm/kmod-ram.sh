@@ -52,6 +52,7 @@ sys.exit(r == 0 or ctypes.get_errno() != errno.EXDEV)'
 [[ $(find . -name '*.o' | wc -l) == 6 ]]
 [[ $(find . -printf '%i\n' | sort | uniq -d) == "" ]] # no inode number twice
 [[ $(stat -c %d src/a.o) == $(stat -c %d src/a.c) ]]
+head -c 9000 /dev/zero > src/9k.o; [[ $(stat -c %o src/9k.o) == $(stat -c %o src/a.c) ]]; rm src/9k.o # what programs make their buffers of
 python3 - src/dir.o src <<'PY'
 import os, sys
 # readdir's inode numbers are stat's, ".." too; and a listing can go on from

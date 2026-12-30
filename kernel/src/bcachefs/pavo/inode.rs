@@ -429,6 +429,11 @@ unsafe fn getattr(dentry: *mut c::dentry, stat: &mut c::kstat, request_mask: u32
             ret_to_result_void(c::vfs_getattr_nosec(&fs.mnt_of(below).path(below), stat, request_mask, flags))
         })?;
         stat.dev = (*(*inode).i_sb).s_dev;
+        if fs.in_ram(below) {
+            // a huge page to the tmpfs, and programs that make a buffer of that size
+            // copy everything once more
+            stat.blksize = (*(*inode).i_sb).s_blocksize as u32;
+        }
         if request_mask & c::STATX_BTIME != 0 && (*inode).i_mode as u32 & c::S_IFMT == c::S_IFREG {
             // when it was made, wherever it has been since
             if fs.in_ram(lower_dentry(dentry)) {
