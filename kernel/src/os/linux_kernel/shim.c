@@ -579,11 +579,27 @@ void rust_pavo_synchronize(void)
 	rust_pavo_waits(false);
 }
 
+/* For the worker, which waits for no reader: those there are now, */
+unsigned long rust_pavo_readers_now(void)
+{
+	return start_poll_synchronize_srcu(&pavo_reading);
+}
+
+/* and whether they are through */
+bool rust_pavo_readers_gone(unsigned long now)
+{
+	return poll_state_synchronize_srcu(&pavo_reading, now);
+}
+
 /*
  * pavo/share.rs's: the worker's lock, and that of the table of contents, in
  * which nothing may be evicted
  */
 static DEFINE_MUTEX(pavo_sharing);
+/* who has it: the worker waits for them, so they aren't to wait for the worker */
+static struct task_struct *pavo_holder;
+/* since when, in jiffies */
+static unsigned long pavo_held;
 static DEFINE_MUTEX(pavo_objects);
 static void (*pavo_share_fn)(void);
 
@@ -597,14 +613,20 @@ static DEFINE_KTHREAD_DELAYED_WORK(pavo_share, pavo_share_work);
  * left, and one that's promised for then may not wait for others, as ext4 does.
  */
 static struct kthread_worker *pavo_worker;
+/* What it reads files to */
+#define PAVO_BUF	(128 << 10)
+static void *pavo_buf;
 
 void rust_pavo_sharing_lock(void)
 {
 	mutex_lock(&pavo_sharing);
+	WRITE_ONCE(pavo_held, jiffies);
+	WRITE_ONCE(pavo_holder, current);
 }
 
 void rust_pavo_sharing_unlock(void)
 {
+	WRITE_ONCE(pavo_holder, NULL);
 	mutex_unlock(&pavo_sharing);
 }
 
@@ -640,16 +662,48 @@ void rust_pavo_share_now(void (*fn)(void))
  */
 static DECLARE_WAIT_QUEUE_HEAD(pavo_room);
 static atomic_t pavo_rooms;
-static bool pavo_no_room = true;
+/* there was none to be made, when it last looked, from pavo_looked on, in jiffies */
+static bool pavo_no_room;
+static unsigned long pavo_looked;
+/* there are files in RAM, or can be */
+static bool pavo_mounted;
+/* mounts that are being unmounted, and when the last one was, in jiffies */
+static atomic_t pavo_leaving;
+static unsigned long pavo_left;
+/* when the kernel last had no memory for somebody, in jiffies */
+static unsigned long pavo_asked;
 /* jiffies, when it last got on */
 static unsigned long pavo_got_on;
 /* the worker waits for others: for them not to wait for it */
 static bool pavo_waits;
 static struct shrinker *pavo_shrinker;
+/*
+ * One in so many pages, kept from when there's enough, for when the worker is stuck:
+ * whoever writes for it, as a loop device's threads do, may wait for memory, which
+ * there'd be when the worker got on. They ask again each tick, and programs that wait
+ * for the worker don't.
+ */
+#define PAVO_SPARE	128
+/* and no more than this, in pages: what's written at once doesn't grow with memory */
+#define PAVO_SPARE_MAX	(SZ_256M >> PAGE_SHIFT)
+static LIST_HEAD(pavo_spares);
+static unsigned long pavo_spare;
+module_param(pavo_spare, ulong, 0444);
+MODULE_PARM_DESC(pavo_spare, "Pages kept for when there are none, now");
+static DEFINE_SPINLOCK(pavo_spare_lock);
+/* since when the worker makes room for want of memory, in jiffies, if it does */
+static unsigned long pavo_began;
+static bool pavo_busy;
 
 static bool pavo_is_worker(void)
 {
 	return pavo_worker && current == pavo_worker->task;
+}
+
+/* It's the worker, or who keeps it from its work: there's no room till they get on */
+static bool pavo_is_first(void)
+{
+	return pavo_is_worker() || READ_ONCE(pavo_holder) == current;
 }
 
 /*
@@ -667,15 +721,89 @@ static bool pavo_short(void)
 	return pavo_usable() < (long)(totalram_pages() / 64);
 }
 
-/* Little enough for contents to go below: evict.rs's MEMORY, or KERNEL */
+/*
+ * Little enough for contents to go below: evict.rs's MEMORY, or KERNEL. Or the
+ * kernel says so: what there is by its count has some that can't be had.
+ */
 static bool pavo_low(void)
 {
-	return si_mem_available() < (long)(totalram_pages() / 16) || pavo_short();
+	return si_mem_available() < (long)(totalram_pages() / 16) || pavo_short() ||
+		time_before(jiffies, READ_ONCE(pavo_asked) + HZ);
+}
+
+/*
+ * There's no room to be made. That's so for a moment only: files are written in no
+ * time, and the worker looks once a second if nobody asks.
+ */
+static bool pavo_none(void)
+{
+	/* what an unmounted one has is free only once the unmount has returned */
+	if (atomic_read(&pavo_leaving) || time_before(jiffies, READ_ONCE(pavo_left) + 5 * HZ))
+		return false;
+	return !READ_ONCE(pavo_mounted) ||
+		(READ_ONCE(pavo_no_room) && time_before(jiffies, READ_ONCE(pavo_looked) + HZ / 10));
+}
+
+/* The pages kept, for whoever wants them. Returns how many. */
+static unsigned long pavo_spare_give(void)
+{
+	LIST_HEAD(pages);
+	struct page *page, *next;
+	unsigned long n;
+
+	if (!READ_ONCE(pavo_spare))
+		return 0;
+	spin_lock(&pavo_spare_lock);
+	list_splice_init(&pavo_spares, &pages);
+	n = pavo_spare;
+	WRITE_ONCE(pavo_spare, 0);
+	spin_unlock(&pavo_spare_lock);
+	list_for_each_entry_safe(page, next, &pages, lru) {
+		list_del(&page->lru);
+		__free_page(page);
+	}
+	return n;
+}
+
+/*
+ * The worker has been at the same thing for long, or who keeps it from its work
+ * has, or an unmount: a disk takes far less
+ */
+static bool pavo_stuck(void)
+{
+	return (atomic_read(&pavo_leaving) ||
+		(READ_ONCE(pavo_busy) && time_after(jiffies, READ_ONCE(pavo_began) + HZ / 2)) ||
+		(READ_ONCE(pavo_holder) && time_after(jiffies, READ_ONCE(pavo_held) + HZ / 2))) &&
+		time_after(jiffies, READ_ONCE(pavo_got_on) + HZ / 2);
+}
+
+/* Pages kept, till that's all of them, or there are no more than @leave */
+static void pavo_spare_fill(gfp_t gfp, long leave)
+{
+	unsigned long most = min(totalram_pages() / PAVO_SPARE, (unsigned long)PAVO_SPARE_MAX);
+
+	while (READ_ONCE(pavo_spare) < most && pavo_usable() > leave) {
+		struct page *page = alloc_page(gfp | __GFP_NOWARN);
+
+		if (!page)
+			return;
+		spin_lock(&pavo_spare_lock);
+		list_add(&page->lru, &pavo_spares);
+		WRITE_ONCE(pavo_spare, pavo_spare + 1);
+		spin_unlock(&pavo_spare_lock);
+		cond_resched();
+	}
+}
+
+/* Pages kept, if there's enough of them */
+void rust_pavo_spare(void)
+{
+	pavo_spare_fill(GFP_KERNEL | __GFP_NORETRY, totalram_pages() / 8);
 }
 
 static unsigned long pavo_shrink_count(struct shrinker *s, struct shrink_control *sc)
 {
-	return READ_ONCE(pavo_no_room) || !pavo_short() ? 0 : global_node_page_state(NR_SHMEM);
+	return pavo_none() || !pavo_short() ? 0 : global_node_page_state(NR_SHMEM);
 }
 
 static unsigned long pavo_shrink_scan(struct shrinker *s, struct shrink_control *sc)
@@ -683,10 +811,13 @@ static unsigned long pavo_shrink_scan(struct shrinker *s, struct shrink_control 
 	unsigned long before = global_node_page_state(NR_SHMEM), after;
 
 	kthread_mod_delayed_work(pavo_worker, &pavo_share, 0);
+	/* if it's the worker that wants some, nobody else makes room */
+	if (pavo_is_worker() || pavo_stuck())
+		pavo_spare_give();
 	/* not who may be writing what the worker moves: a filesystem, or the kernel */
-	if (!(sc->gfp_mask & __GFP_FS) || (current->flags & PF_KTHREAD))
+	if (!(sc->gfp_mask & __GFP_FS) || (current->flags & PF_KTHREAD) || pavo_is_first())
 		return SHRINK_STOP;
-	wait_event_killable_timeout(pavo_room, !pavo_short() || READ_ONCE(pavo_no_room) || READ_ONCE(pavo_waits), HZ / 10);
+	wait_event_killable_timeout(pavo_room, !pavo_short() || pavo_none() || READ_ONCE(pavo_waits), HZ / 10);
 	after = global_node_page_state(NR_SHMEM);
 	if (after < before)
 		mm_account_reclaimed_pages(before - after);
@@ -699,13 +830,17 @@ static int pavo_oom(struct notifier_block *nb, unsigned long unused, void *freed
 	static unsigned long first, last;
 	int rooms = atomic_read(&pavo_rooms);
 
-	/* short of some kind of memory only: files in RAM aren't why */
-	if (READ_ONCE(pavo_no_room) || !pavo_low())
+	if (pavo_none()) {
+		*(unsigned long *)freed += pavo_spare_give();
 		return NOTIFY_OK;
+	}
+	WRITE_ONCE(pavo_asked, jiffies);
 	if (!first || time_after(jiffies, last + 5 * HZ))
 		first = jiffies;
 	kthread_mod_delayed_work(pavo_worker, &pavo_share, 0);
-	if (pavo_is_worker())
+	if (pavo_is_first() || pavo_stuck())
+		*(unsigned long *)freed += pavo_spare_give();
+	if (pavo_is_first())
 		schedule_timeout_uninterruptible(HZ / 50);
 	else
 		wait_event_timeout(pavo_room, atomic_read(&pavo_rooms) != rooms, HZ / 10);
@@ -713,6 +848,8 @@ static int pavo_oom(struct notifier_block *nb, unsigned long unused, void *freed
 	/* if it doesn't get on, it's not to be waited for for ever */
 	if (time_before(jiffies, first + 10 * HZ) || time_before(jiffies, READ_ONCE(pavo_got_on) + 10 * HZ))
 		*(unsigned long *)freed += 1;
+	else
+		*(unsigned long *)freed += pavo_spare_give();
 	return NOTIFY_OK;
 }
 
@@ -729,6 +866,15 @@ bool rust_pavo_low(void)
 }
 
 /*
+ * Whether there'd be next to no memory with @bytes more taken: the worker, which
+ * begins at pavo_low(), is behind.
+ */
+bool rust_pavo_behind(u64 bytes)
+{
+	return si_mem_available() - (long)(bytes >> PAGE_SHIFT) < (long)(totalram_pages() / 32) || pavo_short();
+}
+
+/*
  * What the worker does from here on, till it's no longer @first, frees memory
  * that others wait for: so it goes first, and has some of what the kernel keeps
  * for such, as a realtime thread does. PF_MEMALLOC is for all of it, but not for
@@ -736,6 +882,9 @@ bool rust_pavo_low(void)
  */
 void rust_pavo_first(bool first)
 {
+	if (first)
+		WRITE_ONCE(pavo_began, jiffies);
+	WRITE_ONCE(pavo_busy, first);
 	if (first)
 		sched_set_fifo_low(current);
 	else
@@ -801,6 +950,22 @@ int rust_pavo_flush(struct file *file, loff_t pos, size_t len)
 void rust_pavo_got_on(void)
 {
 	WRITE_ONCE(pavo_got_on, jiffies);
+	/*
+	 * What it has freed is for the next time it's stuck, first: before programs have
+	 * any, which wait till there's more. Not from what the kernel keeps back.
+	 */
+	if (pavo_is_worker() && READ_ONCE(pavo_busy))
+		pavo_spare_fill(GFP_NOWAIT | __GFP_NOMEMALLOC, 0);
+}
+
+/*
+ * It's still looking for what to move, which takes long if there's much. Nothing
+ * is free yet for it: so none is kept, and what's kept is for when it moves some.
+ */
+void rust_pavo_still_looks(void)
+{
+	if (pavo_is_first() && READ_ONCE(pavo_got_on) != jiffies)
+		WRITE_ONCE(pavo_got_on, jiffies);
 }
 
 /* @dir locked before what's in it is, for lockdep to know which is which */
@@ -828,7 +993,40 @@ void rust_pavo_waits(bool waits)
 		wake_up_all(&pavo_room);
 }
 
-/* The worker has made some room, or there's @none to be made */
+/* The worker looks for room to make, from here on */
+void rust_pavo_looks(void)
+{
+	WRITE_ONCE(pavo_looked, jiffies);
+}
+
+/* There are mounts with files in RAM, or the last one goes */
+void rust_pavo_mounted(bool any)
+{
+	WRITE_ONCE(pavo_mounted, any);
+}
+
+/* A mount with files in RAM is being unmounted, or has been: the RAM is free soon */
+void rust_pavo_leaves(bool leaves)
+{
+	rust_pavo_got_on();
+	if (leaves) {
+		atomic_inc(&pavo_leaving);
+		return;
+	}
+	WRITE_ONCE(pavo_left, jiffies);
+	/* kept till then, as an unmount writes too */
+	if (atomic_dec_and_test(&pavo_leaving) && !READ_ONCE(pavo_mounted))
+		pavo_spare_give();
+}
+
+/* What @inode has in memory, a tmpfs's file that nobody uses any more */
+void rust_pavo_free_pages(struct inode *inode)
+{
+	if (S_ISREG(inode->i_mode) && inode->i_sb->s_magic == TMPFS_MAGIC)
+		shmem_truncate_range(inode, 0, -1);
+}
+
+/* The worker has made some room, or there was @none to be made */
 void rust_pavo_room(bool none)
 {
 	WRITE_ONCE(pavo_no_room, none);
@@ -836,22 +1034,53 @@ void rust_pavo_room(bool none)
 	wake_up_all(&pavo_room);
 }
 
+/* Whether there's little enough memory for the worker to make room */
+bool rust_pavo_wanted(void)
+{
+	return pavo_low();
+}
+
+/* Whether there was none to be made, when the worker last looked */
+bool rust_pavo_no_room(void)
+{
+	return READ_ONCE(pavo_no_room);
+}
+
+/*
+ * The worker has begun to make room, or found none: it's through with that when
+ * it's no longer locked. -EINTR if the caller is killed meanwhile.
+ */
+int rust_pavo_make_way(void)
+{
+	int rooms = atomic_read(&pavo_rooms);
+
+	kthread_mod_delayed_work(pavo_worker, &pavo_share, 0);
+	return wait_event_killable(pavo_room, atomic_read(&pavo_rooms) != rooms) ? -EINTR : 0;
+}
+
 int rust_pavo_share_start(void)
 {
 	int ret;
 
+	pavo_buf = kvmalloc(PAVO_BUF, GFP_KERNEL);
+	if (!pavo_buf)
+		return -ENOMEM;
 	pavo_worker = kthread_run_worker(0, "pavo");
 	if (IS_ERR(pavo_worker)) {
 		ret = PTR_ERR(pavo_worker);
 		pavo_worker = NULL;
+		kvfree(pavo_buf);
 		return ret;
 	}
+	pavo_left = jiffies - 5 * HZ;
+	pavo_asked = jiffies - HZ;
 	pavo_shrinker = shrinker_alloc(0, "pavo");
 	ret = pavo_shrinker ? register_oom_notifier(&pavo_oom_nb) : -ENOMEM;
 	if (ret) {
 		shrinker_free(pavo_shrinker);
 		kthread_destroy_worker(pavo_worker);
 		pavo_worker = NULL;
+		kvfree(pavo_buf);
 		return ret;
 	}
 	pavo_shrinker->count_objects = pavo_shrink_count;
@@ -870,6 +1099,8 @@ void rust_pavo_share_stop(void)
 	kthread_cancel_delayed_work_sync(&pavo_share);
 	kthread_destroy_worker(pavo_worker);
 	pavo_worker = NULL;
+	pavo_spare_give();
+	kvfree(pavo_buf);
 }
 
 void rust_pavo_nap(void)
@@ -1033,29 +1264,29 @@ bool rust_vma_shared(struct vm_area_struct *vma)
 	return vma->vm_flags & VM_MAYSHARE;
 }
 
-/* The SHA-256 git gives a blob with what's in @file */
+/*
+ * The SHA-256 git gives a blob with what's in @file. Only for the worker: it has a
+ * buffer for it, as one that it'd wait for may be what it has to make room for.
+ */
 int rust_pavo_blob_id(struct file *file, u8 *id)
 {
-	const size_t max = 128 << 10;
 	loff_t pos = 0, size = i_size_read(file_inode(file));
 	struct sha256_ctx sha;
 	char head[32];
-	void *buf = kvmalloc(max, GFP_KERNEL);
 	ssize_t n = 0;
 
-	if (!buf)
-		return -ENOMEM;
 	sha256_init(&sha);
 	sha256_update(&sha, head, 1 + scnprintf(head, sizeof(head), "blob %lld", size));
 	while (pos < size) {
-		n = kernel_read(file, buf, min_t(loff_t, max, size - pos), &pos);
+		if (pavo_low())
+			return -EAGAIN;
+		n = kernel_read(file, pavo_buf, min_t(loff_t, PAVO_BUF, size - pos), &pos);
 		if (n <= 0)
 			break;
-		sha256_update(&sha, buf, n);
+		sha256_update(&sha, pavo_buf, n);
 		cond_resched();
 	}
 	sha256_final(&sha, id);
-	kvfree(buf);
 	return n < 0 ? n : pos < size ? -EBUSY : 0;
 }
 
@@ -1081,11 +1312,12 @@ ssize_t rust_pavo_splice_object(struct file *file, loff_t *pos,
  * filemap_read() does, but only of what's there: @inode is below the file's
  * own, and no file is open on it. It stops at the first folio that a read of
  * the filesystem's own would do anything about - read, wait for, read ahead of,
- * drop - and says in @rest that one has to go on from there. Returns what it
- * read, or -EFAULT.
+ * drop - and says in @rest that one has to go on from there; or at a page of the
+ * reader's that isn't there, and says that in @fault: it may take memory that's
+ * to be had from what is read here. Returns what it read.
  */
 ssize_t rust_pavo_read_cached(struct inode *inode, struct kiocb *iocb,
-			      struct iov_iter *to, bool *rest)
+			      struct iov_iter *to, bool *rest, bool *fault)
 {
 	struct address_space *mapping = inode->i_mapping;
 	struct file_ra_state *ra = &iocb->ki_filp->f_ra;
@@ -1140,19 +1372,35 @@ ssize_t rust_pavo_read_cached(struct inode *inode, struct kiocb *iocb,
 		    !folio_contains(folio, (last_pos - 1) >> PAGE_SHIFT))
 			folio_mark_accessed(folio);
 
+		pagefault_disable();
 		copied = copy_folio_to_iter(folio, offset, bytes, to);
+		pagefault_enable();
 		folio_put(folio);
 		done += copied;
 		iocb->ki_pos += copied;
 		last_pos = iocb->ki_pos;
 		if (copied < bytes) {
-			if (!done)
-				done = -EFAULT;
+			*fault = true;
 			break;
 		}
 	}
 	ra->prev_pos = last_pos;
 	return done;
+}
+
+/*
+ * Some of the pages that a read of @inode, by @iocb, is to put next in @to: false
+ * if not even the first can be had. No more than there is to read, nor many at once.
+ */
+bool rust_pavo_fault_in(struct inode *inode, struct kiocb *iocb,
+			struct iov_iter *to)
+{
+	loff_t left = i_size_read(inode) - iocb->ki_pos;
+	size_t n = min_t(size_t, iov_iter_count(to), SZ_1M);
+
+	if (left > 0)
+		n = min_t(loff_t, n, left);
+	return !n || fault_in_iov_iter_writeable(to, n) != n;
 }
 
 /*

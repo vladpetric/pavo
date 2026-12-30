@@ -77,7 +77,8 @@ try:
             q = random.Random(rounds * 10 + k); have = mine[k]; n = 0
             try:
                 while not stop.is_set():
-                    n += 1; what = q.random(); have_names = list(have)
+                    # not more than the disk has, however long a remount takes
+                    n += 1; what = q.random() if sum(map(len, have.values())) < 200 << 20 else .75; have_names = list(have)
                     if what < .55 or not have_names:
                         dirs = q.choice(["", "out/", "d1/", f"out/s{q.randrange(3)}/", f"d2/s{q.randrange(3)}/out/"]); os.makedirs(M + "/" + dirs, exist_ok=True)
                         p = dirs + q.choice(["", "keep"]) + f"{k}-{n}" + q.choice([".o", ".t", ".c"]); data = q.randbytes(q.choice([0, 9, 5000, 200000])); put(f"{M}/{p}", data); have[p] = data

@@ -392,6 +392,17 @@ impl LowerFile {
     }
 }
 
+impl LowerFile {
+    /// Closed now. Dropped, it's when the system call returns: one that's been
+    /// deleted has its blocks till then.
+    ///
+    /// # Safety
+    /// The caller has no lock that closing it takes.
+    pub unsafe fn close(self) {
+        unsafe { c::__fput_sync(self.into_raw()) }
+    }
+}
+
 impl Drop for LowerFile {
     fn drop(&mut self) {
         unsafe { c::fput(self.as_ptr()) }

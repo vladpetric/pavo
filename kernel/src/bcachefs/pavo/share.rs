@@ -23,14 +23,18 @@
 //! counts itself in i_writecount and then looks for one; the worker gives one,
 //! then looks at i_writecount, and takes it back if it isn't 0.
 //!
-//! Readers find the data under Reading (content.rs), which is waited for before
-//! it goes from where they may have found it.
+//! Readers find the data under Reading (content.rs). A file's use of an object is
+//! dropped, and the data it had itself freed, when nobody reads that file: Left,
+//! which the worker sees to. Only what goes from under others that have the object,
+//! as a host changes, is for all readers to be through with: who writes waits for
+//! that. The worker never does: one of them may wait for memory, which is its to free.
 //!
 //! Locks: the worker's own, which an unmount takes to be rid of it; then our
 //! inode's; then the table's, which nothing is taken in, and in which memory is
 //! allocated without going to filesystems for it: they'd evict our inodes.
 
 use core::cell::UnsafeCell;
+use core::mem::take;
 use core::ptr::{null_mut, NonNull};
 use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering::*};
 
@@ -190,6 +194,8 @@ const WAIT_MS: u64 = 2000;
 const LITTLE_MS: u64 = 10;
 /// How often there's a look at how much room and memory is left, at least.
 const TICK_MS: u32 = 1000;
+/// And at whether a file is still read whose data has moved.
+const READ_MS: u32 = 50;
 /// Less than an eighth of RAM's limit is left, or was a moment ago.
 static LITTLE: AtomicBool = AtomicBool::new(false);
 
@@ -376,14 +382,14 @@ pub(super) unsafe fn own_locked(inode: *mut c::inode, dentry: *mut c::dentry) ->
                 // who has it mapped would see what's written
                 let mapping = (*content_inode(inode)).i_mapping;
                 if content::mapped(mapping) || rehouse(ram, o).is_err() {
-                    return content::overflow(fs, inode, lower_dentry(dentry), false);
+                    return content::overflow(fs, inode, lower_dentry(dentry), false).map(|_| ());
                 }
                 share.object.store(null_mut(), Release);
                 c::rust_pavo_synchronize();
                 put(o);
                 // or has got it from the object since
                 if content::mapped(mapping) {
-                    return content::overflow(fs, inode, lower_dentry(dentry), false);
+                    return content::overflow(fs, inode, lower_dentry(dentry), false).map(|_| ());
                 }
             } else {
                 share.object.store(null_mut(), Release);
@@ -407,7 +413,7 @@ pub(super) unsafe fn own_locked(inode: *mut c::inode, dentry: *mut c::dentry) ->
             // it goes on below, then, from the object
             Err(e) if ram::is_full(e) && content_slot(inode).load(Acquire).is_null() => {
                 punch(fs, inode);
-                return content::overflow(fs, inode, lower_dentry(dentry), false);
+                return content::overflow(fs, inode, lower_dentry(dentry), false).map(|_| ());
             }
             Err(e) => return Err(e),
         }
@@ -429,26 +435,139 @@ struct Later {
 
 static LATER: AtomicPtr<Later> = AtomicPtr::new(null_mut());
 
-/// All that's Later done. Before an unmount: an object's file is the tmpfs's.
-fn done_waiting() {
-    let mut at = LATER.swap(null_mut(), AcqRel);
-    if at.is_null() {
-        return;
-    }
-    unsafe {
-        c::rust_pavo_synchronize();
-        while let Some(l) = NonNull::new(at) {
-            let l = KBox::from_raw(l.as_ptr());
-            at = l.next;
-            if !l.file.is_null() {
-                c::fput(l.file);
-            }
-            match l.object {
-                Some(o) if l.last => drop(KBox::from_raw(o.as_ptr())),
+/// Those of them that wait already, and what for: under the worker's lock.
+struct Waiting(UnsafeCell<(*mut Later, crate::util::ffi::c_ulong)>);
+unsafe impl Sync for Waiting {}
+static WAITING: Waiting = Waiting(UnsafeCell::new((null_mut(), 0)));
+
+/// What a file had till its data was elsewhere, for when nobody reads it.
+pub(super) struct Left {
+    next:   *mut Left,
+    /// The file's, held
+    inode:  *mut c::inode,
+    /// Its use of an object, or, if it was the last, the object
+    object: Option<NonNull<Object>>,
+    last:   bool,
+    /// What it had itself, in RAM
+    file:   Option<LowerFile>,
+}
+
+static LEFT: AtomicPtr<Left> = AtomicPtr::new(null_mut());
+
+/// One to fill in: first, as nothing can fail once it's needed.
+pub(super) fn new_left() -> Result<KBox<Left>, Errno> {
+    Ok(kbox_new(Left { next: null_mut(), inode: null_mut(), object: None, last: false, file: None })?)
+}
+
+impl Left {
+    /// Nobody reads it any more: true if there's nothing left of it in RAM.
+    unsafe fn done(&self, inode: *mut c::inode) -> bool {
+        unsafe {
+            let ram = fs_of(inode).ram.as_ref().expect("it was in RAM");
+            let freed = self.file.as_ref().is_some_and(|f| content::free_pages(ram, f.as_ptr()));
+            match self.object {
+                Some(o) if self.last => drop(KBox::from_raw(o.as_ptr())),
                 Some(o) => put(o),
                 None => {}
             }
+            freed
         }
+    }
+}
+
+/// @left done with now, if nobody reads @inode, which had that, or soon after. True if
+/// its RAM is free.
+///
+/// # Safety
+/// @inode is ours, held, and has its data elsewhere already.
+unsafe fn leave(inode: *mut c::inode, mut left: KBox<Left>, cant_wait: bool) -> bool {
+    unsafe {
+        if !cant_wait && !content::being_read(inode) {
+            return left.done(inode);
+        }
+        c::ihold(inode);
+        left.inode = inode;
+        push_left(left);
+        c::rust_pavo_share_now(Some(work));
+        false
+    }
+}
+
+fn push_left(left: KBox<Left>) {
+    let left = KBox::into_raw(left);
+    let mut head = LEFT.load(Relaxed);
+    loop {
+        unsafe { (*left).next = head };
+        match LEFT.compare_exchange_weak(head, left, AcqRel, Relaxed) {
+            Ok(_)    => return,
+            Err(now) => head = now,
+        }
+    }
+}
+
+/// All that's Later or Left done, but for what somebody reads still.
+///
+/// # Safety
+/// The worker's lock is held.
+unsafe fn done_waiting() {
+    unsafe {
+        let waiting = &mut *WAITING.0.get();
+        loop {
+            if waiting.0.is_null() {
+                waiting.0 = LATER.swap(null_mut(), AcqRel);
+                if waiting.0.is_null() {
+                    break;
+                }
+                waiting.1 = c::rust_pavo_readers_now();
+            }
+            if !c::rust_pavo_readers_gone(waiting.1) {
+                break;
+            }
+            let mut at = core::mem::replace(&mut waiting.0, null_mut());
+            while let Some(l) = NonNull::new(at) {
+                let l = KBox::from_raw(l.as_ptr());
+                at = l.next;
+                if !l.file.is_null() {
+                    c::fput(l.file);
+                }
+                match l.object {
+                    Some(o) if l.last => drop(KBox::from_raw(o.as_ptr())),
+                    Some(o) => put(o),
+                    None => {}
+                }
+            }
+        }
+        let mut at = LEFT.swap(null_mut(), AcqRel);
+        while let Some(l) = NonNull::new(at) {
+            let l = KBox::from_raw(l.as_ptr());
+            let inode = l.inode;
+            at = l.next;
+            if content::being_read(inode) {
+                push_left(l);
+                continue;
+            }
+            if l.done(inode) {
+                c::rust_pavo_got_on();
+            }
+            c::iput(inode);
+        }
+    }
+}
+
+/// Whether done_waiting() has left anything, that's of @sb, unless it's NULL.
+///
+/// # Safety
+/// The worker's lock is held.
+unsafe fn waits(sb: *mut c::super_block) -> bool {
+    unsafe {
+        let mut at = LEFT.load(Acquire);
+        while let Some(l) = at.as_ref() {
+            if sb.is_null() || (*l.inode).i_sb == sb {
+                return true;
+            }
+            at = l.next;
+        }
+        !(*WAITING.0.get()).0.is_null()
     }
 }
 
@@ -580,6 +699,31 @@ pub(super) unsafe fn has_others(inode: *mut c::inode) -> bool {
     unsafe { share_of(inode).object.load(Acquire).as_ref() }.is_some_and(|o| o.users.load(Relaxed) > 1)
 }
 
+/// Whether what the file below @inode has in RAM is nobody else's, nor will be:
+/// @inode is as good as gone, and has no object from here on if so.
+///
+/// # Safety
+/// @inode is ours, held, of a mount that nobody uses any more, and that
+/// unmounting() is done with; it's a regular file.
+pub(super) unsafe fn let_go(inode: *mut c::inode) -> bool {
+    unsafe {
+        // it went below, and may have left what it had in RAM to an object
+        if !content_slot(inode).load(Acquire).is_null() {
+            return false;
+        }
+        let share = share_of(inode);
+        if let Some(o) = NonNull::new(share.object.load(Acquire)) {
+            // the worker may be about to give it to a file of another mount's
+            if !o.as_ref().is_in(inode) || !last(o) {
+                return false;
+            }
+            share.object.store(null_mut(), Release);
+            drop(KBox::from_raw(o.as_ptr()));
+        }
+        true
+    }
+}
+
 /// @f, which changes the data of the file below that's @inode's own, but not
 /// what's in @inode: so nobody sees its times change.
 ///
@@ -616,27 +760,31 @@ unsafe fn home(fs: &PavoFs, inode: *mut c::inode) -> (&LowerMnt, *mut c::inode) 
     }
 }
 
-/// @inode's data is elsewhere now, and its own: content.rs's overflow(). True if
-/// what's in the file it had is nobody's.
+/// @inode's data is elsewhere now, and its own: content.rs's overflow(). What it
+/// had in RAM, in @from, goes, unless others have that. True if it's gone already.
 ///
 /// # Safety
-/// @inode is ours, and locked, and over @from; nobody is Reading here.
-pub(super) unsafe fn disown(inode: *mut c::inode, from: *mut c::inode) -> bool {
+/// @inode is ours, and locked, and had @from below it.
+pub(super) unsafe fn disown(inode: *mut c::inode, from: LowerFile, mut left: KBox<Left>, cant_wait: bool) -> bool {
     unsafe {
-        let Some(o) = NonNull::new(share_of(inode).object.swap(null_mut(), AcqRel)) else { return true };
-        let hosted = {
-            let _reading = Reading::start();
-            o.as_ref().inode() == from
+        let own = match NonNull::new(share_of(inode).object.swap(null_mut(), AcqRel)) {
+            None => true,
+            Some(o) => {
+                let hosted = {
+                    let _reading = Reading::start();
+                    o.as_ref().inode() == (*from.as_ptr()).f_inode
+                };
+                // its other users were rid of their readers before they were of it
+                left.last = last(o);
+                left.object = Some(o);
+                // else it had none
+                hosted && left.last
+            }
         };
-        c::rust_pavo_synchronize();
-        let alone = last(o);
-        if alone {
-            drop(KBox::from_raw(o.as_ptr()));
-        } else {
-            put(o);
+        if own {
+            left.file = Some(from);
         }
-        // else it had none
-        hosted && alone
+        leave(inode, left, cant_wait)
     }
 }
 
@@ -746,16 +894,29 @@ unsafe extern "C" fn work() {
         loop {
             c::rust_pavo_sharing_lock();
             done_waiting();
+            let waits = waits(null_mut());
             // looking at files takes memory: not what others wait for
-            if c::rust_pavo_low() && make_room() {
+            let low = c::rust_pavo_low();
+            if low && make_room() {
                 c::rust_pavo_sharing_unlock();
                 c::bch2_cond_resched();
                 continue;
             }
-            let next = with_table(|t| t.next());
+            let mut next = with_table(|t| t.next());
+            if low {
+                // Nor what it'd wait for itself, with nobody else to make room: so
+                // these aren't shared
+                for _ in 0..1024 {
+                    let Ok(inode) = next else { break };
+                    c::iput(inode.as_ptr());
+                    next = with_table(|t| t.next());
+                }
+            }
             if let Ok(inode) = next {
                 // an error leaves a file as it is
-                let _ = look(inode.as_ptr());
+                if !low {
+                    let _ = look(inode.as_ptr());
+                }
                 if let Some(ram) = &fs_of(inode.as_ptr()).ram && LITTLE.load(Relaxed) {
                     LITTLE.store(content::little_room(&ram.mnt), Relaxed);
                 }
@@ -767,8 +928,9 @@ unsafe extern "C" fn work() {
             c::rust_pavo_sharing_unlock();
             if let (Err(wait), false) = (next, more) {
                 let mounted = with_table(|t| !t.rams.is_empty());
-                if wait > 0 || mounted {
-                    c::rust_pavo_share_later(Some(work), if wait == 0 { TICK_MS } else { TICK_MS.min(wait as u32) });
+                if wait > 0 || mounted || waits {
+                    let most = if waits { READ_MS } else { TICK_MS };
+                    c::rust_pavo_share_later(Some(work), if wait == 0 { most } else { most.min(wait as u32) });
                 }
                 return;
             }
@@ -784,6 +946,7 @@ unsafe extern "C" fn work() {
 /// The worker's lock is held.
 unsafe fn make_room() -> bool {
     unsafe {
+        c::rust_pavo_looks();
         // nobody is unmounted while they are used
         let mut mounts: Vec<*mut c::super_block> = Vec::new();
         with_table(|t| for sb in t.rams.iter() {
@@ -799,6 +962,7 @@ unsafe fn make_room() -> bool {
         let bytes = evict::wanted(ram);
         if bytes == 0 {
             c::rust_pavo_room(false);
+            c::rust_pavo_spare();
             return false;
         }
         // if all of it is in use, not again till the next tick
@@ -812,7 +976,9 @@ unsafe fn make_room() -> bool {
         }
         LITTLE.store(content::little_room(&ram.mnt), Relaxed);
         let some = moved >= bytes / 2;
-        c::rust_pavo_room(!some);
+        // if it's too little, there may be more by now: others write meanwhile
+        // or who reads what has moved is through with it soon
+        c::rust_pavo_room(moved == 0 && !waits(null_mut()));
         some
     }
 }
@@ -933,6 +1099,7 @@ unsafe fn host(inode: *mut c::inode, changes: u32, id: &Id) -> Result<NonNull<Ob
         }
         let _mounter = ram.mnt.as_mounter();
         let file = lower::open_inode(&ram.mnt, below, c::O_RDONLY | c::O_LARGEFILE | c::O_NOATIME)?;
+        let mut left = new_left()?;
         let o = NonNull::new(KBox::into_raw(kbox_new(Object {
             file: AtomicPtr::new(file.into_raw()), id: *id, users: AtomicUsize::new(3),
         })?)).expect("a box");
@@ -960,18 +1127,16 @@ unsafe fn host(inode: *mut c::inode, changes: u32, id: &Id) -> Result<NonNull<Ob
                 None => Ok(t.names[bucket(id)].push((*id, Has::Many(o)))?),
             }
         }));
-        if made.is_err() && !share.object.swap(null_mut(), SeqCst).is_null() {
-            c::rust_pavo_synchronize();
+        if made.is_err() {
+            share.object.store(null_mut(), SeqCst);
+            // nobody else knows of it
+            left.object = Some(o);
+            left.last = true;
+            leave(inode, left, false);
             unpin(ram, inode);
         }
         c::inode_unlock(inode);
-        match made {
-            Ok(()) => Ok(o),
-            Err(e) => {
-                drop(KBox::from_raw(o.as_ptr()));
-                Err(e)
-            }
-        }
+        made.map(|()| o)
     }
 }
 
@@ -982,29 +1147,42 @@ unsafe fn give(inode: *mut c::inode, changes: u32, object: NonNull<Object>) {
         let fs = fs_of(inode);
         let ram = fs.ram.as_ref().expect("it's in RAM");
         let share = share_of(inode);
+        let Ok(mut left) = new_left() else { return put(object) };
         c::inode_lock(inode);
         // our inode alone knows of it
-        let mut given = fit(inode, changes) && ram.pin(inode).is_ok();
-        if given {
+        if fit(inode, changes) && ram.pin(inode).is_ok() {
             share.object.store(object.as_ptr(), SeqCst);
             // who reads, or maps, its own data is through with that; and an open
             // for writing that didn't see the object is seen here
-            c::rust_pavo_synchronize();
-            if c::rust_open_for_write(inode) || content::mapped((*content_inode(inode)).i_mapping) {
+            if !unread(inode) || c::rust_open_for_write(inode) || content::mapped((*content_inode(inode)).i_mapping) {
                 share.object.store(null_mut(), SeqCst);
-                c::rust_pavo_synchronize();
+                left.object = Some(object);
+                leave(inode, left, false);
                 unpin(ram, inode);
-                given = false;
             } else {
                 punch(fs, inode);
                 refresh(inode);
             }
-        }
-        c::inode_unlock(inode);
-        if !given {
+        } else {
             put(object);
         }
+        c::inode_unlock(inode);
     }
+}
+
+/// Whether nobody reads @inode, or is through with it in no time: not one that waits
+/// for a disk, or for memory, which may be the worker's to free.
+unsafe fn unread(inode: *mut c::inode) -> bool {
+    for _ in 0..20 {
+        if !unsafe { content::being_read(inode) } {
+            return true;
+        }
+        if unsafe { c::rust_pavo_low() } {
+            return false;
+        }
+        unsafe { c::rust_pavo_nap() };
+    }
+    false
 }
 
 /// The worker kept from anything till it's dropped.
@@ -1021,6 +1199,12 @@ impl Drop for Paused {
     }
 }
 
+/// Room made in memory, or not, if there's none to be made: the worker isn't
+/// Paused. EINTR if the caller is killed.
+pub(super) fn make_way() -> Result<(), Errno> {
+    ret_to_result_void(unsafe { c::rust_pavo_make_way() })
+}
+
 /// @sb is mounted over @below.
 pub(super) fn mounting(sb: *mut c::super_block, below: *mut c::super_block, in_ram: bool) -> Result<(), Errno> {
     let counted: Result<(), Errno> = with_table(|t| match t.disks.iter_mut().find(|(s, _)| *s == below) {
@@ -1032,7 +1216,11 @@ pub(super) fn mounting(sb: *mut c::super_block, below: *mut c::super_block, in_r
     });
     counted?;
     if in_ram {
-        with_table(|t| t.rams.push(sb))?;
+        with_table(|t| {
+            t.rams.push(sb)?;
+            unsafe { c::rust_pavo_mounted(true) };
+            Ok::<(), Errno>(())
+        })?;
         unsafe { c::rust_pavo_share_later(Some(work), TICK_MS) };
     }
     Ok(())
@@ -1041,9 +1229,21 @@ pub(super) fn mounting(sb: *mut c::super_block, below: *mut c::super_block, in_r
 /// @sb is being unmounted: nothing here holds an inode of it any more, or finds
 /// one, nor a file on @below, which it was over, if no other mount is.
 pub(super) fn unmounting(sb: *mut c::super_block, below: *mut c::super_block) {
-    let _paused = pause();
-    done_waiting();
-    with_table(|t| t.rams.retain(|s| *s != sb));
+    // what's left of it is read by nobody. An object that others have may be, and
+    // for that the worker isn't kept from its work
+    let _paused = loop {
+        let paused = pause();
+        unsafe { done_waiting() };
+        if !unsafe { waits(sb) } {
+            break paused;
+        }
+        drop(paused);
+        unsafe { c::rust_pavo_nap() };
+    };
+    with_table(|t| {
+        t.rams.retain(|s| *s != sb);
+        unsafe { c::rust_pavo_mounted(!t.rams.is_empty()) };
+    });
     let mut at = 0;
     loop {
         // iput() evicts, which takes the lock
@@ -1076,6 +1276,20 @@ pub(super) fn unmounting(sb: *mut c::super_block, below: *mut c::super_block) {
         }
         t.below.iter_mut().for_each(|b| b.retain(|(_, s, _)| *s != below));
     });
+    // The last one: what the table took goes too, as nothing drops a static when the
+    // module goes. Freed when the lock isn't held, and no more once there's a mount.
+    for i in 0..BUCKETS {
+        let took = with_table(|t| t.disks.is_empty().then(|| (take(&mut t.names[i]), take(&mut t.below[i]))));
+        if took.is_none() {
+            return;
+        }
+    }
+    drop(with_table(|t| {
+        t.disks.is_empty().then(|| {
+            t.next = 0;
+            (take(&mut t.disks), take(&mut t.rams), take(&mut t.late))
+        })
+    }));
 }
 
 /// What the worker needs to run.
@@ -1085,6 +1299,12 @@ pub(super) fn start() -> Result<(), Errno> {
 
 /// No more runs of the worker: for the module to go.
 pub(super) fn stop() {
-    unsafe { c::rust_pavo_share_stop() }
-    done_waiting()
+    unsafe {
+        c::rust_pavo_share_stop();
+        done_waiting();
+        while waits(null_mut()) {
+            c::rust_pavo_nap();
+            done_waiting();
+        }
+    }
 }

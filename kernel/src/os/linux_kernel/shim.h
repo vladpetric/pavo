@@ -97,9 +97,13 @@ void rust_bio_pages_free(void *p, size_t size);
 int rust_pavo_read_lock(void);
 void rust_pavo_read_unlock(int idx);
 void rust_pavo_synchronize(void);
+unsigned long rust_pavo_readers_now(void);
+bool rust_pavo_readers_gone(unsigned long now);
 void rust_call_on_worker(void (*fn)(void *), void *arg);
 ssize_t rust_pavo_read_cached(struct inode *inode, struct kiocb *iocb,
-			      struct iov_iter *to, bool *rest);
+			      struct iov_iter *to, bool *rest, bool *fault);
+bool rust_pavo_fault_in(struct inode *inode, struct kiocb *iocb,
+			struct iov_iter *to);
 
 void rust_pavo_sharing_lock(void);
 void rust_pavo_sharing_unlock(void);
@@ -110,9 +114,19 @@ void rust_pavo_share_now(void (*fn)(void));
 int rust_pavo_share_start(void);
 void rust_pavo_share_stop(void);
 void rust_pavo_room(bool none);
+bool rust_pavo_wanted(void);
+bool rust_pavo_no_room(void);
+int rust_pavo_make_way(void);
 void rust_pavo_got_on(void);
+void rust_pavo_still_looks(void);
 bool rust_pavo_low(void);
+bool rust_pavo_behind(u64 bytes);
 void rust_pavo_first(bool first);
+void rust_pavo_spare(void);
+void rust_pavo_looks(void);
+void rust_pavo_mounted(bool any);
+void rust_pavo_leaves(bool leaves);
+void rust_pavo_free_pages(struct inode *inode);
 void rust_pavo_waits(bool waits);
 void rust_inode_lock_parent(struct inode *dir);
 void rust_inode_lock_removed(struct inode *dir);

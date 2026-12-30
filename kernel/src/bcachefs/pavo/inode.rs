@@ -56,6 +56,8 @@ pub(crate) struct PavoInode<St = Live> {
     groups:  [AtomicU64; 2],
     /// Shared mappings to write to, being made or kept from it: content.rs's
     maps:    content::Maps,
+    /// Who reads its contents, now: content.rs's Reading
+    readers: AtomicU32,
     /// Whether it's to be below, or gone from there, later: queue.rs's
     later:   AtomicU8,
     /// Of a directory, how many names the queue is to make or remove in it
@@ -109,6 +111,14 @@ pub(super) unsafe fn class_of<'a>(inode: *mut c::inode) -> &'a AtomicU64 {
 /// @inode is one of ours, live for 'a.
 pub(super) unsafe fn maps_of<'a>(inode: *mut c::inode) -> &'a content::Maps {
     unsafe { &(*inode.cast::<PavoInode>()).maps }
+}
+
+/// PavoInode's readers.
+///
+/// # Safety
+/// @inode is one of ours, live for 'a.
+pub(super) unsafe fn readers_of<'a>(inode: *mut c::inode) -> &'a AtomicU32 {
+    unsafe { &(*inode.cast::<PavoInode>()).readers }
 }
 
 /// PavoInode's later: 0, TO_SETTLE, or TO_GO.
@@ -235,6 +245,7 @@ impl PavoInode {
             class: AtomicU64::new(0),
             groups: [AtomicU64::new(0), AtomicU64::new(0)],
             maps: content::Maps::new(),
+            readers: AtomicU32::new(0),
             later: AtomicU8::new(0),
             pending: AtomicU32::new(0),
             share: Share::new(),

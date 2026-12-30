@@ -48,11 +48,13 @@ pub(super) fn wanted(ram: &Ram) -> u64 {
     unsafe { c::rust_pavo_memory(&mut free, &mut usable, &mut total) };
     let memory = if free < total / MEMORY { total / MEMORY * 2 - free } else { 0 };
     let kernel = if usable < total / KERNEL { total / KERNEL * 2 - usable } else { 0 };
-    layer.max(memory).max(kernel)
+    // the kernel has none, whatever it counts
+    let asked = if unsafe { c::rust_pavo_wanted() } { total / KERNEL } else { 0 };
+    layer.max(memory).max(kernel).max(asked)
 }
 
 /// @bytes of the least recently used contents in RAM moved below, of any of
-/// @mounts, if there are that many.
+/// @mounts, if there are that many; and more, while memory is short.
 ///
 /// # Safety
 /// The worker's lock is held, so that none of @mounts is unmounted meanwhile.
@@ -66,6 +68,8 @@ pub(super) unsafe fn evict(mounts: &[*mut c::super_block], bytes: u64) -> Result
             left.push(unsafe { LowerRef::get(dir.as_ptr()) })?;
             while let Some(dir) = left.pop() {
                 for e in unsafe { names(&ram.mnt, dir.as_ptr())? } {
+                    // there may be very many, in one directory
+                    unsafe { c::rust_pavo_still_looks() };
                     // gone meanwhile, or being made
                     let Ok(Some(d)) = (unsafe { LowerRef::cached(dir.as_ptr(), &super::spill::name(&e.name)) }) else { continue };
                     let Some(inode) = NonNull::new(d.inode()) else { continue };
@@ -84,11 +88,16 @@ pub(super) unsafe fn evict(mounts: &[*mut c::super_block], bytes: u64) -> Result
         }
     }
     // larger ones first, of the same second: fewer to move
-    heapsort(&mut cold, |a, b| (a.used, u64::MAX - a.size) < (b.used, u64::MAX - b.size));
+    heapsort(&mut cold, |a, b| {
+        unsafe { c::rust_pavo_still_looks() };
+        (a.used, u64::MAX - a.size) < (b.used, u64::MAX - b.size)
+    });
 
     let mut moved = 0;
     for f in cold.iter() {
-        if moved >= bytes {
+        // Others may have taken it all meanwhile: then on with these, as finding
+        // them again takes long, and memory
+        if moved >= bytes && !unsafe { c::rust_pavo_low() } {
             break;
         }
         // one that can't go stays
@@ -102,7 +111,8 @@ pub(super) unsafe fn evict(mounts: &[*mut c::super_block], bytes: u64) -> Result
 }
 
 /// @f moved below, if that gives back its room: not if other files share its
-/// data, nor if it's in use in a way that keeps it.
+/// data, nor if it's in use in a way that keeps it. Whether it has: if somebody
+/// reads it, it will once they're through.
 unsafe fn one(f: &Cold) -> Result<bool, Errno> {
     unsafe {
         let sb = SuperBlock::<PavoFs>::from_raw(f.sb);
@@ -116,8 +126,8 @@ unsafe fn one(f: &Cold) -> Result<bool, Errno> {
         let still = lower_inode(inode) == f.file.inode() && (*inode).__bindgen_anon_1.i_nlink != 0 &&
             content_slot(inode).load(core::sync::atomic::Ordering::Acquire).is_null() &&
             !c::rust_open_for_write(inode) && !content::mapped((*f.file.inode()).i_mapping) && !share::has_others(inode);
-        let r = if still { content::overflow(fs, inode, f.file.as_ptr(), false).map(|()| true) } else { Ok(false) };
-        if let Ok(true) = r {
+        let r = if still { content::overflow(fs, inode, f.file.as_ptr(), false) } else { Ok(false) };
+        if r.is_ok() && still {
             // for its memory to be free soon, too
             c::filemap_flush((*super::content::content_inode(inode)).i_mapping);
         }

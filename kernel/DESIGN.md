@@ -438,15 +438,91 @@ The last three are from the debug kernel, where one was killed in 5 rounds of 16
 without them. With them, and eight processes each round, none was in 54 there, right
 after a boot too, nor in 30 on the normal kernel.
 
-**Known failure:** on a filesystem in a sparse file, one still is, at times: in 10
-rounds of 66 on the debug kernel, then none of 20, and none of 36 on the normal one. `kmod-hog.py`
-does that too, each time: on the debug kernel its last line says KNOWN FAILURE and
-how many, and on the normal one it fails. PAVO's write
-waits for the filesystem that the file is in, which has to give it blocks, and that
-was seen to wait for a lock of ext4's for 10 s, while the kernel had no memory for
-itself: who had the lock isn't known. In one of the 10 all that was in RAM had gone
-below already, and what was free was CMA. It isn't what else the host does: they came
-while it did little, and none while it did most.
+On a filesystem in a sparse file, that wasn't all. The loop device's threads write
+the file, and the journals' theirs: they want memory, and aren't PAVO's to put first.
+Lock dumps showed them waiting for some, with the file's i_data_sem held, while PAVO's
+worker waited for its write; and after 10 s one was killed. Programs go on for longer
+than they can, as memory set aside to be contiguous counts for those. So 1/128 of
+memory, and 256 MiB at most, is kept from when there's enough (`pavo_spare`, a parameter
+that says how many pages now), given when the worker has been stuck for half a second, or before
+anybody is killed, and kept again from what the worker frees next. On the debug
+kernel, 8 boots with 3 rounds after each, eight processes: one was killed in 10 of 24
+without it, in 3 when it was kept again only once there was enough, and in none with
+it. Without a boot before, none was in 100 even without it. To have programs wait for
+2 s and not 0.1 did no good, and made some rounds twice as long.
+
+Who writes files that stay in RAM is another case than who takes memory, and
+`kmod-writers.py` is that one: others hold all of what's available but 2 GB for good,
+and 8 GiB are written, as files of 64 MiB, one large one, or small ones. One was killed
+each time at first. Two things were wrong:
+
+- That there's no room to be made was taken from the worker's last look, up to a
+  second ago, or from before the mount. In a second 4 GiB are written. It holds for
+  0.1 s now, and then the worker is asked again; and it's said only if nothing at all
+  could go below, not if it was less than half of what was wanted.
+- A file that's open to write to can't go below, so one large file took all there
+  was. Now who writes looks at each MiB: with less than 1/32 of memory left, which
+  is when the worker is behind, the file goes below, and is written there from
+  then on.
+
+On the debug kernel, where two thirds of memory is set aside to be contiguous, and with
+next to none left by the others, one was still killed. The worker waited, with hundreds
+of MiB of files in RAM that it alone could have moved:
+
+- For readers. It moved a file, and waited till nobody read any file in RAM before it
+  freed what that had; and one who did waited for memory, for its own pages, or to open
+  the file below. Now each file counts its readers (`Reading`). What it had is freed at
+  once if there are none, as mostly; if there are, the worker goes on with others, and
+  looks again after. And who reads a file in RAM has the memory for it before it counts.
+  That's also a wait less for each file that's moved.
+- For memory itself, to hash a file for sharing. So with little memory it hashes
+  nothing, and the files that it would have aren't shared; it has its buffer from the
+  start; and what's kept is given at once if it's the worker that wants memory.
+
+- For itself. To find what's been used least it goes through all names in RAM, and it
+  said that it got on once for each directory. 131,072 files in one take 10 s and more
+  to go through there. Now it says so for each name. And what's kept is no longer given
+  meanwhile, as nothing waits for it: programs took it, and wrote more.
+
+`kmod-readstuck.py` has a reader wait, for a page of its own that doesn't come, and RAM
+full: without the count nothing went below for as long as it did. And without a look at
+the count, it read zeros.
+
+An unmount writes below what's in RAM with the worker locked out, so that all stays as
+it was if it fails; and copies free nothing. With little memory, it lets go of what it
+has copied, waits for the worker to make room, and copies what's left. From then on
+it takes no memory till the worker has been let go on, and what it has copied is
+removed only then, as that takes long. Who has the worker's lock never waits for the
+worker. At first it did, for the names in each directory that was left, and nothing
+went below in four minutes. Its files are closed at once, not when the mount returns: a
+copy that was removed had its blocks till then, and copying again filled the disk. And
+till an unmounted one's RAM is free, nobody is killed while that gets on, though the
+worker has nothing left to move. That's before the files have their names, not after:
+they are on disk by then, and giving names takes memory. But what a file of another mount's
+has too stays (`share::let_go`): the data of a shared file is one of the files', so it may
+be of the mount that goes, even once that one's own file has gone below. It was freed too
+at first, and the other tree read zeros; `kmod-share.py` has each case.
+
+The worker goes on with the files it has found while memory is short: it looked for them
+again after each 2 GB, for 14 seconds, and what's kept was gone by then. And if the kernel
+has no memory for somebody, that's what counts, not how much there seems to be: some of
+that is caches that can't go, or set aside.
+
+`kmod-savehog.py` takes 8/10 of memory meanwhile, or 9/10 of what's available. That's
+when `umount.pavofs` does it: an unmount without it can't begin again. Nor does one look
+in the middle of a file.
+
+**Known limit:** a kernel that sets most of its memory aside to be contiguous. The debug
+kernel does so with two thirds of it, for kexec handover, and the process that takes the
+memory in `kmod-savehog.py` is killed there: 1.3 GB were free at the time, nearly all of
+it set aside, and PAVO's worker couldn't have it. Ext4 alone does with as much taken.
+Booted with `kho=off`, so with none set aside, nobody was killed in 3 rounds of 3, and
+the build from before these changes still had it killed. The save took 15 to 30 minutes
+there, and the kernel logs that its task is blocked meanwhile: it waits while the worker
+makes room.
+
+A large file that's written through a mapping stays in RAM while it's mapped,
+unless it had more than 64 MiB of holes when it got its size, as a linker's has.
 
 VM 1, 3 rounds, seconds:
 
@@ -460,6 +536,23 @@ With 128 MiB the build took 16.7, to ext4's 16.2 in the same rounds. The copy to
 7.9 s at first: a new file's size was set to 0, which ext4 takes for a file being
 replaced, and writes it out when it's closed; and each move waited for readers
 of RAM that the file had none of.
+
+### What's left when the module goes
+
+Nothing drops a Rust static when a module is unloaded, so what the sharing table had
+allocated stayed for good, 8 to 16 MiB each time. The last unmount frees it now.
+`kmod-reload.sh` has kmemleak look for what's left, after the module is gone; its
+functions have no names then, so any address without one counts.
+
+### Tests that hang
+
+`wait.sh` waits for a test that runs as a systemd unit in the VM, with `stuck.py`
+beside it. A test is stuck if it has printed nothing, and either has used next to no
+CPU time and disk for 10 minutes (a deadlock, or a script that waits for what never
+comes), or for 90 minutes whatever it did (a loop that gets nowhere). It's left as
+it is, and what each process waits for is printed; the blocked tasks, and on a debug
+kernel the locks held, go to the kernel log. A VM that doesn't answer for 45
+minutes is reported too: with memory short it has taken more than ten.
 
 ## What is compared
 

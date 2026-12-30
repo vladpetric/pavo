@@ -43,6 +43,10 @@ struct Spill<'a> {
     failed: usize,
     /// The first's reason
     why:    Option<Errno>,
+    /// To give up when there's little memory, for room to be made
+    yields: bool,
+    /// That's what it did
+    gave_up: bool,
 }
 
 /// What's in RAM, copied to .pavo/spill, and on disk: only the names are left
@@ -62,10 +66,17 @@ pub(super) fn spill(sb: &SuperBlock<PavoFs>, ram: &Ram) {
     let _mounter = lower.as_mounter();
     let mut s = Spill::new(sb, ram);
     let done = match ram.staged.lock().take() {
-        Some(staged) => s.place(ram, staged),
+        Some(staged) => {
+            // what stays till they have their names is only in the way
+            let _ = s.free(ram);
+            s.place(ram, staged)
+        }
         // it was never anything else
         None if sb.rdonly() => return,
-        None => s.copy(ram).and_then(|staged| s.place(ram, staged)),
+        None => s.copy(ram).and_then(|staged| {
+            let _ = s.free(ram);
+            s.place(ram, staged)
+        }),
     };
     if let Err(e) = done {
         warn(format_args!("ignored files were not written at unmount: {}", e.to_errno()));
@@ -79,19 +90,38 @@ pub(super) fn spill(sb: &SuperBlock<PavoFs>, ram: &Ram) {
 /// spill() comes to it. An unmount can't fail; this can, before it.
 pub(super) fn save(sb: &SuperBlock<PavoFs>, ram: &Ram) -> Result<(), Errno> {
     let _mounter = sb.data().lower.as_mounter();
-    let _paused = share::pause();
-    let mut s = Spill::new(sb, ram);
-    let staged = s.copy(ram).and_then(|staged| s.why.map_or(Ok(staged), Err));
-    // the first copies of linked files, held
-    drop(s);
-    match staged {
-        Ok(staged) => *ram.staged.lock() = Some(staged),
-        Err(e) => {
-            undo(sb, ram);
-            return Err(e);
+    let mut paused = share::pause();
+    let mut yields = true;
+    loop {
+        let mut s = Spill::new(sb, ram);
+        s.yields = yields;
+        let staged = s.copy(ram).and_then(|staged| s.why.map_or(Ok(staged), Err));
+        let gave_up = s.gave_up;
+        // the first copies of linked files, held
+        drop(s);
+        match staged {
+            Ok(staged) => {
+                *ram.staged.lock() = Some(staged);
+                return Ok(());
+            }
+            Err(e) if !gave_up => {
+                undo(sb, ram);
+                return Err(e);
+            }
+            Err(_) => {}
         }
+        // Copies free nothing, and the worker can't meanwhile. So it does now,
+        // and then there's less to copy. If it can't, it won't the next time.
+        // Copies are removed once it has, and without its lock: that takes long,
+        // and what's short is memory, not room below
+        drop(paused);
+        let made = share::make_way();
+        drop(share::pause());
+        undo(sb, ram);
+        made?;
+        paused = share::pause();
+        yields = unsafe { !c::rust_pavo_no_room() };
     }
-    Ok(())
 }
 
 /// save() undone, for what's in RAM to change again.
@@ -124,12 +154,19 @@ pub(super) fn clean(lower: &LowerMnt) -> Result<(), Errno> {
 
 impl<'a> Spill<'a> {
     fn new(sb: &'a SuperBlock<PavoFs>, ram: &'a Ram) -> Self {
-        Spill { sb, ram: &ram.mnt, lower: &sb.data().lower, links: Vec::new(), dirs: Vec::new(), failed: 0, why: None }
+        Spill { sb, ram: &ram.mnt, lower: &sb.data().lower, links: Vec::new(), dirs: Vec::new(), failed: 0, why: None, yields: false, gave_up: false }
     }
 
     fn fail(&mut self, e: Errno) {
         self.failed += 1;
         self.why.get_or_insert(e);
+    }
+
+    /// EAGAIN if it's to give up, or has: from then on it takes no memory,
+    /// which there's none of till the worker is let go on.
+    fn go_on(&mut self) -> Result<(), Errno> {
+        self.gave_up = self.gave_up || self.yields && unsafe { c::rust_pavo_wanted() };
+        if self.gave_up { Err(Errno::EAGAIN) } else { Ok(()) }
     }
 
     /// All of it copied, and synced.
@@ -138,7 +175,9 @@ impl<'a> Spill<'a> {
         let mut jobs: Vec<(NonNull<c::dentry>, LowerRef, LowerRef, Vec<u8>)> = Vec::new();
         let mut stage = None;
         for (dir, below) in ram.dirs()?.iter() {
+            self.go_on()?;
             for e in unsafe { names(self.ram, dir.as_ptr())? } {
+                self.go_on()?;
                 let stage = match &stage {
                     Some(stage) => stage,
                     None => stage.insert(self.stage()?),
@@ -170,6 +209,37 @@ impl<'a> Spill<'a> {
         Ok(Staged { jobs })
     }
 
+    /// The memory of all that copy() has copied: it's on disk, and only its names
+    /// are left to be given, which takes some. For an unmount, after which it'd
+    /// be gone, whatever has its name or not: but for what files of other mounts
+    /// have too.
+    fn free(&self, ram: &Ram) -> Result<(), Errno> {
+        let mut left: Vec<LowerRef> = Vec::new();
+        for (dir, _) in ram.dirs()?.iter() {
+            left.push(unsafe { LowerRef::get(dir.as_ptr()) })?;
+        }
+        while let Some(dir) = left.pop() {
+            for e in unsafe { names(self.ram, dir.as_ptr())? } {
+                let Some(d) = (unsafe { LowerRef::cached(dir.as_ptr(), &name(&e.name))? }) else { continue };
+                if e.is_dir {
+                    left.push(d)?;
+                } else if unsafe { (*d.inode()).i_mode } as u32 & c::S_IFMT == c::S_IFREG {
+                    // one that's shared is kept in memory, so it's found
+                    let ours = PavoInode::find(self.sb, d.inode());
+                    let raw = ours.as_ref().map(|i| core::ptr::from_ref(&**i).cast_mut().cast());
+                    unsafe {
+                        // another mount's file that had this may be mapped still
+                        if raw.is_none_or(|i| share::let_go(i)) && !content::mapped((*d.inode()).i_mapping) {
+                            c::rust_pavo_free_pages(d.inode());
+                        }
+                        c::rust_pavo_got_on();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// What copy() has copied given its names.
     fn place(&mut self, ram: &Ram, staged: Staged) -> Result<(), Errno> {
         if staged.jobs.is_empty() {
@@ -189,6 +259,7 @@ impl<'a> Spill<'a> {
             if let Err(e) = moved {
                 self.fail(e);
             }
+            unsafe { c::rust_pavo_got_on() };
         }
         for (below, mtime) in times.iter() {
             let mut attr: c::iattr = unsafe { core::mem::zeroed() };
@@ -224,7 +295,9 @@ impl<'a> Spill<'a> {
             let mut left: Vec<(LowerRef, LowerRef)> = Vec::new();
             left.push((from, LowerRef::get(top.as_ptr())))?;
             while let Some((from, new)) = left.pop() {
+                self.go_on()?;
                 for e in names(self.ram, from.as_ptr())? {
+                    self.go_on()?;
                     let Some(child) = LowerRef::cached(from.as_ptr(), &name(&e.name))? else { continue };
                     match self.one(&child, &new, &e.name) {
                         Ok(made) if e.is_dir => left.push((child, made))?,
@@ -268,9 +341,12 @@ impl<'a> Spill<'a> {
                             start()?.link(moved.dentry())?
                         }
                         None => {
-                            let (_, file) = content::copy(self.ram, from.as_ptr(), raw, self.lower, None)?;
-                            let file = crate::os::file::File::from_raw(file.as_ptr());
-                            start()?.link(file.dentry())?
+                            let (old, file) = content::copy(self.ram, from.as_ptr(), raw, self.lower, None)?;
+                            let new = start().and_then(|mut at| at.link(crate::os::file::File::from_raw(file.as_ptr()).dentry()));
+                            // it may be removed again before the mount has returned
+                            old.close();
+                            file.close();
+                            new?
                         }
                     }
                 }
@@ -326,6 +402,8 @@ pub(super) unsafe fn remove_tree(mnt: &LowerMnt, dir: *mut c::dentry, victim: Lo
                     inside.push(child)?;
                 } else {
                     lower::remove(mnt, d.as_ptr(), child.as_ptr(), false)?;
+                    // the worker may wait for this to be done, and others for it
+                    c::rust_pavo_got_on();
                 }
             }
             if inside.is_empty() {

@@ -4,9 +4,8 @@ as it can gets it from files in RAM, rather than being killed; and eight do,
 every other round. But one that wants more than there is, is killed, soon.
     kmod-hog.py [rounds]          in $KMOD_TMP, which needs 20 GiB, or /var/tmp
 KMOD_MANY=8: so many every round. It's done on the filesystem that's there, and then
-on one in a file: writing to that takes memory for the file's own blocks, too, and at
-times waits so long that somebody is killed (DESIGN.md). With a debug kernel that's a
-known failure: the last line says so, and it isn't "ok". With any other it fails.
+on one in a file: threads of the kernel's write that, and want memory for it. With a
+debug kernel, the first rounds after a boot are the ones that find most (DESIGN.md).
 KMOD_LOOP=0: only the first; 1: only the second."""
 import os, random, shutil, subprocess, sys, tempfile, time
 
@@ -67,8 +66,7 @@ try:
         with open(f"{M}/m{i}.o", "rb") as f: assert all(f.read(MB) == b for b in block * 8), i
         os.unlink(f"{M}/m{i}.o")
     sh("umount", M)
-    known = loop and os.path.exists("/proc/lockdep_stats")
-    assert not killed or known, f"some killed in {killed} of {rounds}"
-    print(f"KNOWN FAILURE: in a file, with a debug kernel, some killed in {killed} of {rounds}" if killed else "ok")
+    assert not killed, f"some killed in {killed} of {rounds}"
+    print("ok")
 finally:
     [subprocess.run(["umount", "-l", d], check=False, stderr=subprocess.DEVNULL) for d in (M, L)]; shutil.rmtree(top, ignore_errors=True)

@@ -180,6 +180,28 @@ try:
     print("little room, changed ok", flush=True)
     sh("umount", MS[0]); sh("umount", MS[1]); mount(0); mount(1)
 
+    # an unmount leaves what the other tree has too, whichever's file has the data,
+    # which is the second one's, and whatever became of the one that goes
+    def nothing(a, b): return big, big
+    def goes_changed(a, b): return write(a), big
+    def stays_changed(a, b): return big, write(b)
+    for f in (nothing, goes_changed, stays_changed):
+        for i in (0, 1):
+            for as_mapped, second in ((m, n) for m in ("not", "till it's changed", "still") for n in (0, 1)):
+                what = f"{f.__name__}, {i}, mapped: {as_mapped}, second: {('the one that goes', 'the other')[second]}"; a, b = f"{MS[i]}/w.o", f"{MS[1 - i]}/w.o"
+                for p in (a, b) if second else (b, a): put(p, big); time.sleep(.05)
+                until("two not shared", lambda: shared(a, b))
+                # one that's private is of the shared data; one that isn't has the file own its data
+                if as_mapped != "not": fd = os.open(b, os.O_RDONLY); m = mmap.mmap(fd, 0, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ); assert m[:9] == big[:9]; os.close(fd)
+                gone, stays = f(a, b)
+                if as_mapped == "till it's changed": m.close()
+                sh("umount", MS[i]); assert get(LS[i] + "/w.o") == gone, what
+                assert get(b) == stays, what
+                if as_mapped == "still": assert m[:] in (big, stays), what + ": the mapping"; m.close()
+                sh("umount", MS[1 - i]); assert get(LS[1 - i] + "/w.o") == stays, what
+                mount(0); mount(1); os.unlink(a); os.unlink(b)
+        print(f"unmounted, {f.__name__} ok", flush=True)
+
     # an unmount takes its own, and writes them all
     every(); want = {n: get(f"{MS[0]}/{n}") for n in list(data) + ["x.o", "y.o", "own.o"]}
     sh("umount", MS[0])

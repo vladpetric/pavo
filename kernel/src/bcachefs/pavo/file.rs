@@ -706,7 +706,7 @@ impl StackFileOps for DataFile {
             }
             // where the one below is doesn't matter, but as what this moves
             let _writing = Writing::lock(file);
-            let _reading = Reading::start();
+            let _reading = Reading::of((*file).f_inode);
             let real = source(file)?;
             let _mounter = as_mounter(file);
             let pos = loff_to_result(c::vfs_llseek(real, offset, whence))?;
@@ -717,28 +717,53 @@ impl StackFileOps for DataFile {
     fn read_iter(iocb: *mut c::kiocb, iter: *mut c::iov_iter) -> isize {
         unsafe {
             let file = (*iocb).ki_filp;
-            let _reading = Reading::start();
-            let mut done = 0;
-            let shared = share::object((*file).f_inode);
-            if shared.is_some() || opened_below(file).is_none() {
-                let (asked, mut rest) = (c::rust_iov_iter_count(iter) != 0, false);
-                done = c::rust_pavo_read_cached(shared.map_or_else(|| content_inode((*file).f_inode), |o| o.inode()), iocb, iter, &mut rest);
-                if !rest {
-                    if asked {
-                        accessed(file);
+            let inode = (*file).f_inode;
+            let asked = c::rust_iov_iter_count(iter) != 0;
+            let (mut done, mut ready) = (0, false);
+            // what takes memory, for the reader's own pages or a file below, is had
+            // while it isn't Reading: what it reads can go meanwhile, to make room
+            loop {
+                let reading = Reading::of(inode);
+                let shared = share::object(inode);
+                if shared.is_some() || opened_below(file).is_none() {
+                    let (mut rest, mut fault) = (false, false);
+                    done += c::rust_pavo_read_cached(shared.map_or_else(|| content_inode(inode), |o| o.inode()), iocb, iter, &mut rest, &mut fault);
+                    if fault {
+                        drop(reading);
+                        if c::rust_pavo_fault_in(inode, iocb, iter) {
+                            continue;
+                        }
+                        return if done > 0 { done } else { Errno::EFAULT.to_errno() as isize };
                     }
-                    return done;
+                    if !rest {
+                        if asked {
+                            accessed(file);
+                        }
+                        return done;
+                    }
                 }
-            }
-            if let Some(o) = shared {
-                let ret = c::rust_pavo_read_object(o.file(), iocb, iter);
-                accessed(file);
+                // but of a file below there's nothing to go
+                if !ready && (shared.is_some() || fs_of(inode).in_ram(content(dentry_of(file)))) {
+                    let shared = shared.is_some();
+                    drop(reading);
+                    // if it can't, the read says so
+                    c::rust_pavo_fault_in(inode, iocb, iter);
+                    if !shared {
+                        let _ = real(file);
+                    }
+                    ready = true;
+                    continue;
+                }
+                if let Some(o) = shared {
+                    let ret = c::rust_pavo_read_object(o.file(), iocb, iter);
+                    accessed(file);
+                    return if ret < 0 && done > 0 { done } else { done + ret };
+                }
+                let ret = ret_len(real(file).map(|real| {
+                    c::backing_file_read_iter(real, iter, iocb, (*iocb).ki_flags, &mut ctx(file))
+                }));
                 return if ret < 0 && done > 0 { done } else { done + ret };
             }
-            let ret = ret_len(real(file).map(|real| {
-                c::backing_file_read_iter(real, iter, iocb, (*iocb).ki_flags, &mut ctx(file))
-            }));
-            if ret < 0 && done > 0 { done } else { done + ret }
         }
     }
 
@@ -756,6 +781,9 @@ impl StackFileOps for DataFile {
             let end = (*iocb).ki_pos.saturating_add(c::rust_iov_iter_count(iter) as i64);
             if let Err(e) = content::cap(fs, (*file).f_inode, lower_dentry(dentry_of(file)), end) {
                 return e.to_errno() as isize;
+            }
+            if (*iocb).ki_flags & c::IOCB_NOWAIT as i32 == 0 {
+                content::crowded(fs, (*file).f_inode, lower_dentry(dentry_of(file)), (*iocb).ki_pos, c::rust_iov_iter_count(iter) as i64);
             }
             // past the end leaves a hole
             let hole = (*iocb).ki_pos > c::i_size_read((*file).f_inode);
@@ -794,7 +822,7 @@ impl StackFileOps for DataFile {
         -> isize
     {
         unsafe {
-            let _reading = Reading::start();
+            let _reading = Reading::of((*file).f_inode);
             if let Some(o) = share::object((*file).f_inode) {
                 let ret = c::rust_pavo_splice_object(o.file(), pos, pipe, len, flags);
                 accessed(file);
@@ -821,6 +849,7 @@ impl StackFileOps for DataFile {
             if let Err(e) = content::cap(fs_of((*file).f_inode), (*file).f_inode, lower_dentry(dentry_of(file)), end) {
                 return e.to_errno() as isize;
             }
+            content::crowded(fs_of((*file).f_inode), (*file).f_inode, lower_dentry(dentry_of(file)), *pos, len as i64);
             let mut seen = went(fs_of((*file).f_inode));
             loop {
                 let ret = ret_len(real(file).map(|real| {
@@ -867,10 +896,9 @@ impl StackFileOps for DataFile {
                     c::rust_pavo_nap();
                 }
             }
-            // it's Reading only once it needn't wait: who it would wait for waits
-            // for readers
+            // it's Reading only once it needn't wait
             let map = || {
-                let _reading = Reading::start();
+                let _reading = Reading::of(inode);
                 // who moves what it's of has to see it before the kernel does
                 while let Some(o) = share::object(inode) {
                     let fs = fs_of(inode);
@@ -908,6 +936,9 @@ impl StackFileOps for DataFile {
             let _writing = Writing::lock(file);
             ret_to_result_void(c::file_remove_privs(file))?;
             content::cap(fs_of((*file).f_inode), (*file).f_inode, lower_dentry(dentry_of(file)), offset.saturating_add(len))?;
+            if mode & !(c::FALLOC_FL_KEEP_SIZE as i32) == 0 {
+                content::crowded(fs_of((*file).f_inode), (*file).f_inode, lower_dentry(dentry_of(file)), offset, len);
+            }
             let mut seen = went(fs_of((*file).f_inode));
             loop {
                 let ret = {
@@ -936,7 +967,7 @@ impl StackFileOps for DataFile {
                        flags: u32) -> isize
     {
         ret_len(unsafe {
-            write_range(file_in, file_out, true, |real_in, real_out| {
+            write_range(file_in, file_out, true, Some((pos_out, len as i64)), |real_in, real_out| {
                 // between RAM and below, only by the page
                 let across = (*(*real_in).f_inode).i_sb != (*(*real_out).f_inode).i_sb;
                 let flags = if across { c::COPY_FILE_SPLICE } else { flags };
@@ -956,7 +987,7 @@ impl StackFileOps for DataFile {
         let remap = if dedup { c::vfs_dedupe_file_range_one } else { c::vfs_clone_file_range };
         // a dedupe changes nothing that's in the file
         unsafe {
-            write_range(file_in, file_out, !dedup, |real_in, real_out| {
+            write_range(file_in, file_out, !dedup, None, |real_in, real_out| {
                 // blocks can't be shared between RAM and below: to who asks,
                 // that's one filesystem that can't, not two
                 if (*(*real_in).f_inode).i_sb != (*(*real_out).f_inode).i_sb {
@@ -969,12 +1000,13 @@ impl StackFileOps for DataFile {
 }
 
 /// @f, with the files below @file_in and @file_out, a write to the second -
-/// one that @modifies it, if that drops its setuid bits.
+/// one that @modifies it, if that drops its setuid bits, and takes memory for
+/// what's @written, a position and a length.
 ///
 /// # Safety
 /// Both are open files of ours - maybe of two mounts of it, as the VFS asks
 /// only that their ops are the same.
-unsafe fn write_range<R>(file_in: *mut c::file, file_out: *mut c::file, modifies: bool,
+unsafe fn write_range<R>(file_in: *mut c::file, file_out: *mut c::file, modifies: bool, written: Option<(i64, i64)>,
                          f: impl Fn(*mut c::file, *mut c::file) -> Result<R, Errno>) -> Result<R, Errno>
 {
     unsafe {
@@ -984,10 +1016,15 @@ unsafe fn write_range<R>(file_in: *mut c::file, file_out: *mut c::file, modifies
         }
         // it's not said how much, here
         content::cap(fs_of((*file_out).f_inode), (*file_out).f_inode, lower_dentry(dentry_of(file_out)), i64::MAX)?;
+        if let Some((pos, len)) = written {
+            // no more than there is to copy
+            let len = len.min(c::i_size_read((*file_in).f_inode));
+            content::crowded(fs_of((*file_out).f_inode), (*file_out).f_inode, lower_dentry(dentry_of(file_out)), pos, len);
+        }
         let mut seen = went(fs_of((*file_out).f_inode));
         loop {
             let ret = {
-                let _reading = Reading::start();
+                let _reading = Reading::of((*file_in).f_inode);
                 let (real_in, real_out) = (source(file_in)?, real(file_out)?);
                 let _mounter = as_mounter(file_out);
                 f(real_in, real_out)

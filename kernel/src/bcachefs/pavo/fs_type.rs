@@ -201,6 +201,9 @@ impl FsType for Pavo {
     }
 
     fn unmounting(sb: &SuperBlock<PavoFs>) {
+        if let Some(ram) = &sb.data().ram {
+            ram.leaves();
+        }
         if let Some(q) = &sb.data().queue {
             q.stop();
         }

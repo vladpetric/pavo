@@ -9,4 +9,8 @@ git-ignored files skip the log entirely.
 - `crates/pavo-probe`: checks a host's kernel for FUSE passthrough and
   measures the FUSE tax. Run `scripts/probe.sh` (needs passwordless sudo).
 
+**Ignored files that can't be made again**, such as a `.env`: PAVO keeps ignored files
+in RAM until it's unmounted, or memory runs short. After a crash they are as they
+were at the last unmount, even those that were fsynced. Keep a copy elsewhere.
+
 Licensed under either of Apache-2.0 or MIT, at your option.

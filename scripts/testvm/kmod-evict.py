@@ -51,7 +51,7 @@ try:
     for i in range(0, 30000, 97): assert get(f"{M}/s{i}.o") == b"s" * 100 + b"%d" % i
     # written faster than room can be made, it may be below itself
     assert get(M + "/big1.o") == big; gone = 30000 - sum(in_ram(f"{M}/s{i}.o") for i in range(30000))
-    assert gone > 1000, gone; print(f"{gone} of 30000 small files went for a large one", flush=True)
+    itself = not in_ram(M + "/big1.o"); assert gone > 1000 or itself, gone; print(f"{gone} of 30000 small files went for a large one{', which is below, too' if itself else ''}", flush=True)
     sh("find", M, "-name", "*.o", "-delete"); until(lambda: f"{info('Shmem') - base} MiB kept", lambda: info("Shmem") - base <= 3)
 
     # 160 MiB, then some of it used again, and then more than there's room for

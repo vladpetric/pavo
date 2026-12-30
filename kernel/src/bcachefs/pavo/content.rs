@@ -8,12 +8,13 @@
 //! belongs if it gets a name below after all.
 //!
 //! They are moved with our inode locked, which every write holds. Readers
-//! don't: they are in an SRCU read section, waited for before the pages in RAM
-//! are freed. A shared mapping that can be written is of the old file for good,
-//! so a file with one can't be moved.
+//! don't: they are counted in our inode, and the pages in RAM are freed when
+//! there are none. Nobody waits for that: a reader may want memory, which there
+//! may be none of till the worker frees some, of other files. A shared mapping that
+//! can be written is of the old file for good, so a file with one can't be moved.
 
 use core::ptr::{null_mut, NonNull};
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::*};
+use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, Ordering::*};
 
 use crate::c;
 use crate::os::lower::{self, no_idmap, Creating, LowerFile, LowerMnt, LowerRef};
@@ -21,7 +22,7 @@ use crate::os::posix_acl::{AclType, PosixAcl};
 use crate::util::alloc::{kbox_new, KBox, Vec};
 use crate::util::errno::{errptr_to_result, loff_to_result, ret_to_result_void, Errno};
 
-use super::inode::{content_slot, later_of, lower_inode, maps_of, refresh};
+use super::inode::{content_slot, later_of, lower_inode, maps_of, readers_of, refresh};
 use super::ram::{self, Home};
 use super::{lower_dentry, share, PavoFs};
 
@@ -90,18 +91,44 @@ impl Content {
 
 /// A read of a file's contents, which stay where they were found until it
 /// drops.
-pub(super) struct Reading(i32);
+pub(super) struct Reading<'a>(i32, Option<&'a AtomicU32>);
 
-impl Reading {
+impl<'a> Reading<'a> {
+    /// Of an object that the caller has a use of.
     pub(super) fn start() -> Self {
-        Reading(unsafe { c::rust_pavo_read_lock() })
+        Reading(unsafe { c::rust_pavo_read_lock() }, None)
+    }
+
+    /// Of what @inode has, its own or an object's.
+    ///
+    /// # Safety
+    /// @inode is ours, live for 'a.
+    pub(super) unsafe fn of(inode: *mut c::inode) -> Self {
+        let readers = unsafe { readers_of(inode) };
+        readers.fetch_add(1, SeqCst);
+        // before it looks where that is: being_read()'s other half
+        fence(SeqCst);
+        Reading(unsafe { c::rust_pavo_read_lock() }, Some(readers))
     }
 }
 
-impl Drop for Reading {
+impl Drop for Reading<'_> {
     fn drop(&mut self) {
         unsafe { c::rust_pavo_read_unlock(self.0) }
+        if let Some(readers) = self.1 {
+            readers.fetch_sub(1, Release);
+        }
     }
+}
+
+/// Whether somebody may be reading what @inode had before the caller changed
+/// where that is. Once it's false, nobody is, or will be.
+///
+/// # Safety
+/// @inode is ours, held.
+pub(super) unsafe fn being_read(inode: *mut c::inode) -> bool {
+    fence(SeqCst);
+    unsafe { readers_of(inode) }.load(Acquire) != 0
 }
 
 /// Keeps shared mappings that can be written to off a file that's being moved:
@@ -175,15 +202,15 @@ pub(super) unsafe fn deny_writers<'a>(inode: *mut c::inode, mapping: *mut c::add
     }
 }
 
-/// The contents of the file @inode, in RAM, moved below. EXDEV if a mapping
+/// The contents of the file @inode, in RAM, moved below: whether the RAM is free
+/// now, or is later, if somebody reads it. EXDEV if a mapping
 /// keeps them where they are; ENOSPC if there's no room there either.
 ///
 /// # Safety
 /// @inode is ours, held and locked, and @from what's below it, by its name in
-/// RAM. The caller isn't Reading; if it
-/// holds a lock that one who is may want, as mmap's is, it says it @cant_wait,
-/// and the RAM is freed later.
-pub(super) unsafe fn overflow(fs: &PavoFs, inode: *mut c::inode, from: *mut c::dentry, cant_wait: bool) -> Result<(), Errno> {
+/// RAM. If the caller holds a lock of a mapping's, it says it @cant_wait, and
+/// the RAM is freed later.
+pub(super) unsafe fn overflow(fs: &PavoFs, inode: *mut c::inode, from: *mut c::dentry, cant_wait: bool) -> Result<bool, Errno> {
     unsafe {
         let Some(ram) = &fs.ram else { return Err(Errno::ENOSPC) };
         if !content_slot(inode).load(Acquire).is_null() || !fs.in_ram(from) || (*inode).i_mode as u32 & c::S_IFMT != c::S_IFREG {
@@ -196,9 +223,9 @@ pub(super) unsafe fn overflow(fs: &PavoFs, inode: *mut c::inode, from: *mut c::d
         // one that's to settle is made where it will be
         let near = if later_of(inode).load(Acquire) == super::queue::TO_SETTLE { directory_of(inode) } else { None };
         let moved = copy(&ram.mnt, from, inode, &fs.lower, near.as_ref().map(|d| lower_dentry(d.as_ptr())).filter(|d| !fs.in_ram(*d))).and_then(|(old, new)| {
-            Ok((old, kbox_new(Content { file: new, was: AtomicPtr::new(null_mut()) })?))
+            Ok((old, kbox_new(Content { file: new, was: AtomicPtr::new(null_mut()) })?, share::new_left()?))
         });
-        let (old, new) = match moved {
+        let (old, new, left) = match moved {
             Ok(moved) => moved,
             Err(e) => {
                 c::rust_mapping_allow_writable(mapping);
@@ -216,27 +243,30 @@ pub(super) unsafe fn overflow(fs: &PavoFs, inode: *mut c::inode, from: *mut c::d
         content_slot(inode).store(KBox::into_raw(new), Release);
         drop(held);
         refresh(inode);
-        if !share::disown(inode, (*from).d_inode) {
-            return Ok(());
-        }
+        Ok(share::disown(inode, old, left, cant_wait))
+    }
+}
 
+/// The pages of @old, a file in RAM of @ram's that nobody reads any more, freed:
+/// whether they are.
+///
+/// # Safety
+/// It's what a file of ours had that has its data elsewhere now.
+pub(super) unsafe fn free_pages(ram: &ram::Ram, old: *mut c::file) -> bool {
+    unsafe {
+        // one that was written to for the first time, mostly
+        if (*(*old).f_inode).i_blocks == 0 {
+            return true;
+        }
         // One that only reads a mapping of it goes on seeing the old pages:
         // kept, then, till our inode goes
-        if cant_wait {
-            return Ok(());
+        if mapped((*(*old).f_inode).i_mapping) {
+            return false;
         }
-        // one that was written to for the first time, mostly
-        if (*(*from).d_inode).i_blocks == 0 {
-            return Ok(());
-        }
-        c::rust_pavo_synchronize();
-        if !mapped(mapping) {
-            let mode = c::FALLOC_FL_PUNCH_HOLE | c::FALLOC_FL_KEEP_SIZE;
-            let _mounter = ram.mnt.as_mounter();
-            // if it fails, they're freed later
-            c::vfs_fallocate(old.as_ptr(), mode as i32, 0, i64::MAX & !(c::PAGE_SIZE as i64 - 1));
-        }
-        Ok(())
+        let mode = c::FALLOC_FL_PUNCH_HOLE | c::FALLOC_FL_KEEP_SIZE;
+        let _mounter = ram.mnt.as_mounter();
+        // if it fails, they're freed later
+        c::vfs_fallocate(old, mode as i32, 0, i64::MAX & !(c::PAGE_SIZE as i64 - 1)) == 0
     }
 }
 
@@ -336,7 +366,8 @@ pub(super) unsafe fn copy(mnt: &LowerMnt, from: *mut c::dentry, ours: *mut c::in
 {
     unsafe {
         let _mounter = to.as_mounter();
-        // an object's data may be moved meanwhile, by another of its files
+        // an object's data may be moved meanwhile, by another of its files; its own
+        // isn't, as it's locked
         let _reading = Reading::start();
         let data = if ours.is_null() { None } else { share::object(ours) }.map_or(from, |o| o.dentry());
         let old = lower::open(mnt, data, c::O_RDWR | c::O_LARGEFILE | c::O_NOATIME)?;
@@ -510,8 +541,28 @@ pub(super) unsafe fn cap(fs: &PavoFs, inode: *mut c::inode, lower: *mut c::dentr
         loop {
             match overflow(fs, inode, lower, false) {
                 Err(e) if ram::is_full(e) && fs.queue.as_ref().is_some_and(|q| q.make_room(null_mut(), &mut seen)) => {}
-                r => return r,
+                r => return r.map(|_| ()),
             }
+        }
+    }
+}
+
+/// @inode, before @len bytes at @pos of it are written: its contents go below if
+/// memory goes faster than the worker makes room, as it moves nothing that's open to
+/// write to. So who writes goes on as fast as the disk does. One that can't go stays.
+/// It's looked at each MiB.
+///
+/// # Safety
+/// As grown()'s.
+pub(super) unsafe fn crowded(fs: &PavoFs, inode: *mut c::inode, lower: *mut c::dentry, pos: i64, len: i64) {
+    unsafe {
+        let end = pos.saturating_add(len);
+        if pos >> 20 == end >> 20 || !c::rust_pavo_behind(len as u64) {
+            return;
+        }
+        let size = (c::i_size_read(inode) as u64).max(end as u64);
+        if fs.in_ram(lower) && content_slot(inode).load(Acquire).is_null() && share::object(inode).is_none() && room(&fs.lower) > size + HOLES {
+            let _ = overflow(fs, inode, lower, false);
         }
     }
 }

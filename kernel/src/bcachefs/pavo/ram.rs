@@ -200,6 +200,19 @@ pub(super) struct Ram {
     pub(super) staged: Locked<Mutex, Option<super::spill::Staged>>,
     /// What tells of a change to what the table is made from
     touched: AtomicPtr<c::pavo_touched>,
+    /// The last field, for it to be after @mnt
+    leaves: Leaves,
+}
+
+/// Whether it's being unmounted, till it's dropped: then its memory is free soon.
+struct Leaves(AtomicBool);
+
+impl Drop for Leaves {
+    fn drop(&mut self) {
+        if *self.0.get_mut() {
+            unsafe { c::rust_pavo_leaves(false) }
+        }
+    }
 }
 
 struct Pinned(NonNull<c::inode>);
@@ -227,7 +240,16 @@ impl Ram {
             share,
             staged <- new_lock!(None, "pavofs staged"),
             touched: AtomicPtr::new(null_mut()),
+            leaves: Leaves(AtomicBool::new(false)),
         }? Errno))
+    }
+
+    /// It's being unmounted, from here on: nobody is killed for want of memory
+    /// while that gets on.
+    pub(super) fn leaves(&self) {
+        if !self.leaves.0.swap(true, Relaxed) {
+            unsafe { c::rust_pavo_leaves(true) }
+        }
     }
 
     /// Told of, from here on, as the mount @dev's: until quiet().
@@ -398,7 +420,10 @@ impl Ram {
         loop {
             // iput() can't be under the lock: it evicts
             let Some(p) = self.pinned.lock().pop() else { return };
-            unsafe { c::iput(p.0.as_ptr()) }
+            unsafe {
+                c::iput(p.0.as_ptr());
+                c::rust_pavo_got_on()
+            }
         }
     }
 
@@ -742,6 +767,7 @@ pub(super) unsafe fn names(mnt: &LowerMnt, dir: *mut c::dentry) -> Result<Vec<En
         let all = unsafe { &mut *ctx.cast::<Names>() };
         let name = unsafe { core::slice::from_raw_parts(name.cast::<u8>(), len as usize) };
         all.some = true;
+        unsafe { c::rust_pavo_still_looks() };
         if name == b"." || name == b".." {
             return true;
         }
