@@ -31,6 +31,8 @@ esac
 # what mount.pavofs told systemd of it
 unit=$(systemd-escape -p --suffix=mount "$(realpath "$at")" 2> /dev/null)
 if umount -i "$@" "$at"; then
+    # the next one with this number may have a table of its own
+    rm -f "/run/pavofs/$(echo "$dev" | tr : -).auto"
     [ -z "$unit" ] || rm -rf "/run/systemd/system/$unit.d/pavofs.conf"
     exit 0
 else rc=$?; fi

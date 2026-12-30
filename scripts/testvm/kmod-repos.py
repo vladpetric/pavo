@@ -96,6 +96,16 @@ try:
     for p, d in was.items(): assert get(L + p[len(M):]) == d, p
     print("after an unmount ok", flush=True)
 
+    # a mount with rules of its own keeps them, whatever had its number before; a slow
+    # systemctl makes mount.pavofs take its time
+    os.mkdir(top + "/bin"); put(top + "/bin/systemctl", b'#!/bin/sh\nsleep 1.5\nexec "$REAL" "$@"\n'); os.chmod(top + "/bin/systemctl", 0o755); real, path = shutil.which("systemctl"), os.environ["PATH"]
+    marks = [f"/run/pavofs/0-{n}.auto" for n in range(1, 500)]
+    try:
+        [put(m, b"") for m in marks]; os.environ.update(REAL=real, PATH=f"{top}/bin:{path}"); put(top + "/own", b"@one/\n*.own\n"); pavo("rules=" + top + "/own"); os.environ["PATH"] = path; time.sleep(1.5); assert is_kept("one", "N.own") and not is_kept("one", "N.o"), "another's rules"; unmount()
+    finally: os.environ["PATH"] = path; [os.unlink(m) for m in marks if os.path.exists(m)]
+    pavo(); assert is_kept("one", "N.o"); mark = "/run/pavofs/0-%d.auto" % os.minor(os.stat(M).st_dev); assert os.path.exists(mark); unmount(); assert not os.path.exists(mark), "a mark that's left"
+    print("rules of its own ok", flush=True)
+
     # at random, by some at once; and then a crash
     end = time.time() + seconds; rounds = files = lost = 0
     while time.time() < end:

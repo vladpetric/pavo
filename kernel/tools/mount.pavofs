@@ -102,18 +102,19 @@ def main():
     if "remount" not in given:
         fcntl.flock(unmounting, fcntl.LOCK_EX)
     r = subprocess.run(["mount", "-i", "-t", "pavofs", *flags, *(["-o", ",".join(opts)] if opts else []), source, at], check=False)
-    unmounting.close()
     if path:
         os.unlink(path)
     if r.returncode == 0 and not given & {"remount", "bind", "move"}:
-        tell_systemd(next((o.split("=", 1)[1] for o in opts if o.startswith("lowerdir=")), source), at)
         dev = os.stat(at).st_dev
         auto = f"{RUN}/{os.major(dev)}-{os.minor(dev)}.auto"
-        # pavo-rules sees to it if there's this. The number may have been another's
+        # pavo-rules sees to it if there's this. The number may have been another's:
+        # it doesn't look till we let go of the lock
         if path:
             open(auto, "w").close()
         elif os.path.exists(auto):
             os.unlink(auto)
+        unmounting.close()
+        tell_systemd(next((o.split("=", 1)[1] for o in opts if o.startswith("lowerdir=")), source), at)
     sys.exit(r.returncode)
 
 

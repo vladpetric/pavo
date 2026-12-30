@@ -165,15 +165,17 @@ def main():
         for dev, count in now.items():
             m = mounts[dev]
             at = mountpoint(dev)
+            auto = f"{RUN}/{dev.replace(':', '-')}.auto"
             # one with a table of its own is its owner's to look after
-            if not at or not os.path.exists(f"{RUN}/{dev.replace(':', '-')}.auto"):
+            if not at or not os.path.exists(auto):
                 continue
             outside = m.due()
             if m.count != count or m.paths or m.retry and time.monotonic() >= m.retry or outside:
                 # before the table is made: a change meanwhile is another
                 m.count = count
                 fcntl.flock(updating, fcntl.LOCK_EX)
-                if mountpoint(dev) == at:
+                # it may have been a new one, which mount.pavofs wasn't done with
+                if mountpoint(dev) == at and os.path.exists(auto):
                     m.update(at, outside)
                 fcntl.flock(updating, fcntl.LOCK_UN)
         poll.poll(1000)
