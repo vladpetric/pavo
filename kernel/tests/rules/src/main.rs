@@ -17,9 +17,9 @@ use std::process::{Command, Stdio};
 
 fn parse(text: &[u8]) -> (Vec<rules::Rule>, Vec<u32>, Vec<rules::Group>) {
     assert!(text.len() <= TEXT_MAX);
-    let (mut pos, mut rules) = (0, vec![]);
+    let (mut pos, mut repo, mut rules) = (0, 0, vec![]);
     while pos < text.len() {
-        rules.extend(parse_line(text, &mut pos));
+        rules.extend(parse_line(text, &mut pos, &mut repo, rules.len()));
     }
     let mut order = vec![0; rules.len()];
     rules::sort(text, &rules, &mut order);
@@ -150,6 +150,7 @@ fn main() {
     std::fs::remove_dir_all(&dir).unwrap();
     tracked();
     deep();
+    repos();
     println!("{asked} paths, {ignored} ignored, {wrong} wrong");
     std::process::exit((wrong != 0 || ignored * 10 < asked) as i32);
 }
@@ -180,5 +181,31 @@ fn tracked() {
         ("index.lock", false, true), (".pavo/x.o", false, false), ("a/.pavo/x.o", false, true), ("", true, false),
     ] {
         assert_eq!(is_ignored(t, path.as_bytes(), is_dir), want, "{path}");
+    }
+}
+
+/// Repositories in a tree, and in each other: each has its own rules only.
+fn repos() {
+    let t = b"*.o\nvendor/\n/in/x\n=kept.o\n@in/\n*.a\n/x.b\nout/\n=t.a\n=out/k\n@in/deep/er/\n!*.a\n*.c\n@vendor/we[ird/dep/\n*.o\n";
+    for (path, is_dir, want) in [
+        ("a.o", false, true), ("kept.o", false, false), ("in", true, false), ("in/a.o", false, false), ("in/x", false, false),
+        ("in/a.a", false, true), ("in/s/a.a", false, true), ("in/x.b", false, true), ("x.b", false, false), ("a.a", false, false),
+        ("in/t.a", false, false), ("in/s/t.a", false, true), ("in/out", true, false), ("in/out/k", false, false), ("in/out/l", false, true),
+        ("in/deep", true, false), ("in/deep/a.a", false, true), ("in/deep/er", true, false), ("in/deep/er/a.a", false, false),
+        ("in/deep/er/a.c", false, true), ("in/a.c", false, false), ("vendor", true, false), ("vendor/a", false, true),
+        ("vendor/we[ird", true, false), ("vendor/we[ird/a", false, true), ("vendor/we[ird/dep", true, false),
+        ("vendor/we[ird/dep/a", false, false), ("vendor/we[ird/dep/a.o", false, true), ("vendor/we[ird/dep/.git/a.o", false, false),
+        ("in-/a.o", false, true), ("in-/a.a", false, false), ("i", true, false), ("vendor/we", true, true),
+    ] {
+        assert_eq!(is_ignored(t, path.as_bytes(), is_dir), want, "{path}");
+    }
+    // moved, with what's in them
+    let mut t: Vec<u8> = vec![];
+    rules::moved(b"*.o\n@a/\n*.a\n@a/b/\n*.b\n@ab/\n*.c\n@a\n*.d\n", b"a", b"x/y", |p| Ok::<_, ()>(t.extend(p))).unwrap();
+    assert_eq!(t, b"*.o\n@x/y/\n*.a\n@x/y/b/\n*.b\n@ab/\n*.c\n@x/y\n*.d\n");
+    // the root's no repository; and one there says so by itself
+    for (t, path, want) in [("@a/\n*.o\n", "x.o", false), ("@a/\n*.o\n", "a/x.o", true), ("@a/\n*.o\n@\n*.c\n", "x.c", true),
+                            ("@a/\n*.o\n@\n*.c\n", "a/x.c", false), ("\\@a\n", "@a", true), ("@a\n*.o\n", "a/b/x.o", true)] {
+        assert_eq!(is_ignored(t.as_bytes(), path.as_bytes(), false), want, "{path} by {t:?}");
     }
 }

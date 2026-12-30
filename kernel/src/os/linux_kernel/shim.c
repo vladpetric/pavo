@@ -1967,6 +1967,12 @@ int pavo_logtest(const char *args)
  * how often there's been a change to what its table of ignored names is made from.
  * It polls as sysfs's files do: EPOLLPRI, for what's changed since a read. A file in
  * /proc of our own would have pollers wait on what goes with the module.
+ *
+ * /sys/fs/pavofs/changes: what has changed, the last so many, numbered from 1 for all
+ * mounts. A pread(2) at N is of those after the Nth, as many as fit a page, each with
+ * a NUL at its end: "NUMBER MAJOR:MINOR PATH", relative to the mount. A path that's a
+ * directory's is of all that's in it; none, of everything. If the first isn't N + 1,
+ * those between are lost.
  */
 struct pavo_touched {
 	struct list_head list;
@@ -1976,6 +1982,14 @@ struct pavo_touched {
 static LIST_HEAD(pavo_mounts);
 static DEFINE_MUTEX(pavo_mounts_lock);
 static struct kobject *pavo_kobj;
+
+#define PAVO_CHANGES	256
+static struct pavo_change {
+	dev_t dev;
+	char *path;
+} pavo_changes[PAVO_CHANGES];
+static u64 pavo_changes_nr;
+static DEFINE_SPINLOCK(pavo_changes_lock);
 
 static void pavo_told(void)
 {
@@ -2008,10 +2022,24 @@ void rust_pavo_touched_free(struct pavo_touched *t)
 	pavo_told();
 }
 
-void rust_pavo_touch(struct pavo_touched *t)
+/* @path, @len of it: NULL is everything */
+void rust_pavo_touch(struct pavo_touched *t, const char *path, size_t len)
 {
+	struct pavo_change *c;
+	char *old, *new = NULL;
+
 	if (!t)
 		return;
+	/* one that wouldn't fit a page, with its number, is everything too */
+	if (path && len < PAGE_SIZE - 64)
+		new = kmemdup_nul(path, len, GFP_NOFS);
+	spin_lock(&pavo_changes_lock);
+	c = &pavo_changes[++pavo_changes_nr % PAVO_CHANGES];
+	old = c->path;
+	c->path = new;
+	c->dev = t->dev;
+	spin_unlock(&pavo_changes_lock);
+	kfree(old);
 	atomic64_inc(&t->count);
 	pavo_told();
 }
@@ -2027,25 +2055,41 @@ static bool pavo_named(struct dentry *d, const char *name, unsigned int len)
 }
 #define PAVO_NAMED(d, name) pavo_named(d, name, sizeof(name) - 1)
 
-/* Whether @dentry is a .gitignore, or one of the files in .git that say too */
+bool rust_pavo_is_git(struct dentry *dentry)
+{
+	return READ_ONCE(dentry->d_name.len) == 4 && PAVO_NAMED(dentry, ".git");
+}
+
+/*
+ * Whether @dentry is a .gitignore, or a .git, or one of the files in one that say
+ * too: a submodule's and a linked work tree's are further down in another's
+ */
 bool rust_pavo_makes_rules(struct dentry *dentry)
 {
 	unsigned int len = READ_ONCE(dentry->d_name.len);
-	struct dentry *dir, *up;
+	struct dentry *at, *up;
 	bool is;
 
 	/* nearly nothing is */
-	if (len != 10 && len != 5 && len != 6 && len != 7)
+	if (len != 10 && (len < 4 || len > 7))
 		return false;
-	if (PAVO_NAMED(dentry, ".gitignore"))
+	if (PAVO_NAMED(dentry, ".gitignore") || rust_pavo_is_git(dentry))
 		return true;
-	if (!PAVO_NAMED(dentry, "index") && !PAVO_NAMED(dentry, "config") && !PAVO_NAMED(dentry, "exclude"))
-		return false;
-	dir = dget_parent(dentry);
-	up = dget_parent(dir);
-	is = PAVO_NAMED(dir, ".git") || (PAVO_NAMED(dir, "info") && PAVO_NAMED(up, ".git"));
-	dput(up);
-	dput(dir);
+	at = dget_parent(dentry);
+	if (PAVO_NAMED(dentry, "HEAD")) {
+		is = rust_pavo_is_git(at);
+		dput(at);
+		return is;
+	}
+	is = PAVO_NAMED(dentry, "index") || PAVO_NAMED(dentry, "config") ||
+	     (PAVO_NAMED(dentry, "exclude") && PAVO_NAMED(at, "info"));
+	while (is && !IS_ROOT(at) && !rust_pavo_is_git(at)) {
+		up = dget_parent(at);
+		dput(at);
+		at = up;
+	}
+	is = is && !IS_ROOT(at);
+	dput(at);
 	return is;
 }
 
@@ -2062,6 +2106,29 @@ static ssize_t mounts_show(struct kobject *kobj, struct kobj_attribute *attr, ch
 	return len;
 }
 static struct kobj_attribute pavo_mounts_attr = __ATTR_RO(mounts);
+
+static ssize_t changes_read(struct file *file, struct kobject *kobj, const struct bin_attribute *attr,
+			    char *buf, loff_t after, size_t size)
+{
+	size_t len = 0;
+	u64 nr;
+
+	spin_lock(&pavo_changes_lock);
+	nr = after;
+	if (pavo_changes_nr > PAVO_CHANGES && nr < pavo_changes_nr - PAVO_CHANGES)
+		nr = pavo_changes_nr - PAVO_CHANGES;
+	while (nr < pavo_changes_nr) {
+		struct pavo_change *c = &pavo_changes[++nr % PAVO_CHANGES];
+		int n = snprintf(buf + len, size - len, "%llu %u:%u %s", nr, MAJOR(c->dev), MINOR(c->dev), c->path ?: "");
+
+		if (n >= size - len)
+			break;
+		len += n + 1;
+	}
+	spin_unlock(&pavo_changes_lock);
+	return len;
+}
+static const struct bin_attribute pavo_changes_attr = __BIN_ATTR(changes, 0400, changes_read, NULL, 0);
 
 #ifdef CONFIG_BCACHEFS_TESTS
 static ssize_t logtest_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t len)
@@ -2085,6 +2152,8 @@ int rust_pavo_sysfs_make(void)
 	if (!pavo_kobj)
 		return -ENOMEM;
 	ret = sysfs_create_file(pavo_kobj, &pavo_mounts_attr.attr);
+	if (!ret)
+		ret = sysfs_create_bin_file(pavo_kobj, &pavo_changes_attr);
 #ifdef CONFIG_BCACHEFS_TESTS
 	if (!ret)
 		ret = sysfs_create_file(pavo_kobj, &pavo_logtest_attr.attr);
@@ -2100,4 +2169,6 @@ void rust_pavo_sysfs_remove(void)
 {
 	kobject_put(pavo_kobj);
 	pavo_kobj = NULL;
+	for (int i = 0; i < PAVO_CHANGES; i++)
+		kfree(pavo_changes[i].path);
 }

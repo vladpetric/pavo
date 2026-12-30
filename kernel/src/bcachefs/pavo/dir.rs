@@ -199,6 +199,7 @@ unsafe fn remove(dir: *mut c::inode, dentry: *mut c::dentry, is_dir: bool) -> Re
                     ram::remove_dir(fs, inode)?;
                     if q.remove(dentry, true).is_ok() {
                         gone(dir, inode);
+                        touched(fs, dentry);
                         return Ok(());
                     }
                     q.emptied(inode, true)?;
@@ -260,26 +261,27 @@ unsafe fn move_name(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentry, flags
         // What's below a directory changes class with it, so nothing may be
         // made there meanwhile
         let exchange = flags & c::RENAME_EXCHANGE != 0;
-        let (shared, alone);
+        let (mut shared, mut alone) = (None, None);
+        // the table that's right once a directory with repositories in it has moved
+        let mut then = None;
         let table: &Table = if is_dir || exchange && onto_dir {
-            alone = {
-                let mut table = ram.table.write();
-                let number = table.number();
-                table.renumber(number);
-                table
-            };
+            let alone = alone.insert(ram.table.write());
+            let number = alone.number();
+            alone.renumber(number);
             for (d, to) in [(old, new), (new, old)] {
                 let moves = d == old || exchange;
+                if moves && !exchange && !fs.in_ram(lower_dentry(d)) {
+                    then = alone.moved(PathBuf::new()?.path(d)?, PathBuf::new()?.path(to)?)?;
+                }
                 if moves && ram::is_dir(d) && !fs.in_ram(lower_dentry(d)) &&
-                    ram.declassifies(&alone, lower_dentry(d), PathBuf::new()?.path(to)?, |dir, name| to_settle(sb_of((*old).d_inode), dir, name))?
+                    ram.declassifies(then.as_ref().unwrap_or(alone), lower_dentry(d), PathBuf::new()?.path(to)?, |dir, name| to_settle(sb_of((*old).d_inode), dir, name))?
                 {
                     return Err(Errno::EXDEV);
                 }
             }
-            &alone
+            alone
         } else {
-            shared = ram.table.read();
-            &shared
+            shared.insert(ram.table.read())
         };
 
         let at = fs.home_of((*old).d_parent, from)?;
@@ -332,6 +334,9 @@ unsafe fn move_name(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentry, flags
         }
         // the VFS has looked: there was nothing, if there mustn't be
         lower::rename(at.mnt, at.dir, from, to.dir, name_of(new), flags & !c::RENAME_NOREPLACE)?;
+        if let (Some(alone), Some(then)) = (&mut alone, then) {
+            **alone = then;
+        }
         moved(old, new, flags);
         Ok(())
     }
@@ -465,16 +470,20 @@ impl StackInodeOps for DirOps {
                     }
                 }
             }
-            // by both names it has had
-            touched(fs, old);
+            // by both names it has had, or both have, once it's done
+            let tells = fs.ram.as_ref().is_some_and(|ram| ram.tells(old) || flags & c::RENAME_EXCHANGE != 0 && ram.tells(new));
+            let mut buf = if tells { PathBuf::new().ok() } else { None };
+            let was = buf.as_mut().and_then(|b| b.path(old).ok());
             let ret = move_name(fs, old, new, flags);
             // one that's in RAM still has an ignored name now, and stays
             if ret.is_ok() && later_of((*old).d_inode).load(Acquire) == TO_SETTLE {
                 later_of((*old).d_inode).store(0, Release);
             }
-            touched(fs, old);
-            if let Some(ram) = &fs.ram && ram::is_dir(old) && !fs.in_ram(lower_dentry(old)) {
-                ram.touch_all()
+            if let Some(ram) = &fs.ram && ret.is_ok() && (tells || ram.tells(old)) {
+                if tells {
+                    ram.touch_path(was);
+                }
+                ram.touch_path(PathBuf::new().as_mut().ok().and_then(|b| b.path(old).ok()));
             }
             refresh(old_dir);
             refresh(new_dir);

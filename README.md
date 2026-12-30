@@ -13,4 +13,7 @@ git-ignored files skip the log entirely.
 in RAM until it's unmounted, or memory runs short. After a crash they are as they
 were at the last unmount, even those that were fsynced. Keep a copy elsewhere.
 
+**What to mount:** a git repository, or a directory with any number of them in it. Each has
+its own rules for what's ignored, and what's in none of them is all on disk.
+
 Licensed under either of Apache-2.0 or MIT, at your option.

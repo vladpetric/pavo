@@ -445,11 +445,12 @@ impl<T: FsType> NewSuper<T> {
     /// a stack as there may be.
     ///
     /// SB_NOSEC as well, if @lower has it: a file's setuid bits and
-    /// capabilities change only through this superblock.
+    /// capabilities change only through this superblock. @behind: something may be
+    /// here that isn't in @lower yet, so sync(2) has to ask.
     ///
     /// # Safety
     /// @lower is live, and held for as long as this superblock is.
-    pub unsafe fn stack_on(&self, lower: *mut c::super_block) -> Result {
+    pub unsafe fn stack_on(&self, lower: *mut c::super_block, behind: bool) -> Result {
         let sb = self.raw();
         unsafe {
             if (*lower).s_stack_depth >= c::FILESYSTEM_MAX_STACK_DEPTH as i32 {
@@ -466,7 +467,7 @@ impl<T: FsType> NewSuper<T> {
             (*sb).s_flags  |= (*lower).s_flags & (c::SB_POSIXACL as c_ulong | c::SB_NOSEC as c_ulong);
             // the umask is @lower's to apply, which knows a default ACL; and
             // sync(2) gets to @lower by itself
-            (*sb).s_iflags |= (c::SB_I_NOUMASK | c::SB_I_SKIP_SYNC) as c_ulong;
+            (*sb).s_iflags |= (c::SB_I_NOUMASK | if behind { 0 } else { c::SB_I_SKIP_SYNC }) as c_ulong;
         }
         Ok(())
     }

@@ -177,7 +177,7 @@ impl FsType for Pavo {
             super::spill::clean(&fs.lower)?;
         }
         // SAFETY: the superblock's own LowerMnt holds the one below
-        if unsafe { sb.stack_on(fs.lower.sb()) }.is_err() {
+        if unsafe { sb.stack_on(fs.lower.sb(), fs.queue.is_some()) }.is_err() {
             return Err(fc.invalf(format_args!("too many filesystems stacked on each other")));
         }
         sb.set_magic(MAGIC as _);

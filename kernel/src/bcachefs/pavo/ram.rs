@@ -37,7 +37,7 @@ use crate::util::alloc::{kbox_new, kbox_pin_init, KBox, KVmalloc, Vec};
 use crate::util::errno::{errptr_to_result, ret_to_result_void, Errno};
 
 use super::inode::{class_of, content_slot, groups_of, pin_of, ram_dir_slot};
-use super::rules::{groups, parse_line, sort, Dir, Found, Group, Rule, Rules, TEXT_MAX};
+use super::rules::{groups, moved, parse_line, sort, Dir, Found, Group, Rule, Rules, TEXT_MAX};
 use super::{lower_dentry, PavoFs};
 
 /// In the inode number of what's in RAM: the two filesystems number theirs
@@ -80,14 +80,31 @@ impl Table {
             unsafe { core::slice::from_raw_parts(buf.0.cast(), len as usize) }
         };
 
-        let mut t = Table { number: 1, text: Vec::with_capacity_in(bytes.len(), KVmalloc)?, rules: Vec::new_in(KVmalloc),
-                            order: Vec::new_in(KVmalloc), groups: Vec::new_in(KVmalloc) };
+        let mut text = Vec::with_capacity_in(bytes.len(), KVmalloc)?;
         for b in bytes {
-            t.text.push(*b)?;
+            text.push(*b)?;
         }
-        let mut pos = 0;
+        Table::parse(text)
+    }
+
+    /// This one, once the directory @from is @to: None if no repository moves with
+    /// it. All other rules stay with the names they are for.
+    pub(super) fn moved(&self, from: &[u8], to: &[u8]) -> Result<Option<Table>, Errno> {
+        if !self.rules().has_repo(from) {
+            return Ok(None);
+        }
+        let mut text = Vec::with_capacity_in(self.text.len(), KVmalloc)?;
+        moved(&self.text, from, to, |piece| piece.iter().try_for_each(|b| text.push(*b)))?;
+        let mut t = Table::parse(text)?;
+        t.renumber(self.number);
+        Ok(Some(t))
+    }
+
+    fn parse(text: Vec<u8, KVmalloc>) -> Result<Table, Errno> {
+        let mut t = Table { number: 1, text, rules: Vec::new_in(KVmalloc), order: Vec::new_in(KVmalloc), groups: Vec::new_in(KVmalloc) };
+        let (mut pos, mut repo) = (0, 0);
         while pos < t.text.len() {
-            if let Some(r) = parse_line(&t.text, &mut pos) {
+            if let Some(r) = parse_line(&t.text, &mut pos, &mut repo, t.rules.len()) {
                 t.rules.push(r)?;
             }
         }
@@ -200,6 +217,9 @@ pub(super) struct Ram {
     pub(super) staged: Locked<Mutex, Option<super::spill::Staged>>,
     /// What tells of a change to what the table is made from
     touched: AtomicPtr<c::pavo_touched>,
+    /// A .git has been made in RAM, in a directory that's ignored till there's a
+    /// table that knows of it
+    git_in_ram: AtomicBool,
     /// The last field, for it to be after @mnt
     leaves: Leaves,
 }
@@ -240,6 +260,7 @@ impl Ram {
             share,
             staged <- new_lock!(None, "pavofs staged"),
             touched: AtomicPtr::new(null_mut()),
+            git_in_ram: AtomicBool::new(false),
             leaves: Leaves(AtomicBool::new(false)),
         }? Errno))
     }
@@ -270,14 +291,31 @@ impl Ram {
     pub(super) unsafe fn touch(&self, dentry: *mut c::dentry) {
         unsafe {
             if c::rust_pavo_makes_rules(dentry) {
-                self.touch_all()
+                if c::rust_pavo_is_git(dentry) && self.mnt.has(lower_dentry(dentry)) {
+                    self.git_in_ram.store(true, Relaxed);
+                }
+                self.touch_path(PathBuf::new().as_mut().ok().and_then(|b| b.path(dentry).ok()))
             }
         }
     }
 
-    /// Names moved with their directory, any of which may be one of those.
-    pub(super) fn touch_all(&self) {
-        unsafe { c::rust_pavo_touch(self.touched.load(Acquire)) }
+    /// What's at @path has changed, and what's in it: all, if that's None.
+    pub(super) fn touch_path(&self, path: Option<&[u8]>) {
+        let (at, len) = path.map_or((core::ptr::null(), 0), |p| (p.as_ptr(), p.len()));
+        unsafe { c::rust_pavo_touch(self.touched.load(Acquire), at.cast(), len) }
+    }
+
+    /// Whether @dentry given another name may be another table: it's one that touch()
+    /// tells of, or a directory with such in it. One in RAM has none that count: but
+    /// a repository made in one is there till a table says that it is one.
+    ///
+    /// # Safety
+    /// @dentry is ours, held.
+    pub(super) unsafe fn tells(&self, dentry: *mut c::dentry) -> bool {
+        unsafe {
+            c::rust_pavo_makes_rules(dentry) ||
+                is_dir(dentry) && (self.git_in_ram.load(Relaxed) || !self.mnt.has(lower_dentry(dentry)))
+        }
     }
 
     /// @dir's RamDir, made if it has none.

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""/sbin/mount.pavofs: mount(8) runs it for a PAVO mount. Of a git work tree, it
-makes the table of ignored names, if no rules= is given; and sees to it that
-pavo-rules is running, which keeps the table up to date, before it mounts: with a
-table that stays as it is, a file that git cares about could be only in RAM.
-    mount -t pavofs WORKTREE MOUNTPOINT [-o size=...]
+"""/sbin/mount.pavofs: mount(8) runs it for a PAVO mount. If no rules= is given,
+it makes the table of ignored names, of the git repositories in the directory,
+which may be one itself; and sees to it that pavo-rules is running, which keeps
+the table up to date, before it mounts: with a table that stays as it is, a file
+that git cares about could be only in RAM.
+    mount -t pavofs DIRECTORY MOUNTPOINT [-o size=...]
 With norules, everything is on the disk below. A link to this file will do:
 pavo-rules and ignore-rules.py are looked for where it is."""
 import fcntl
@@ -56,13 +57,13 @@ def main():
     given = {o.split("=")[0] for o in opts}
     if not given & {"remount", "rules", "norules", "bind", "move"}:
         lower = next((o.split("=", 1)[1] for o in opts if o.startswith("lowerdir=")), source)
-        if not os.path.exists(os.path.join(lower, ".git")):
-            sys.exit(f"mount.pavofs: {lower} isn't the top of a git work tree: say rules=TABLE, or norules")
+        if not os.path.isdir(lower):
+            sys.exit(f"mount.pavofs: {lower} isn't a directory")
         os.makedirs(RUN, mode=0o755, exist_ok=True)
         watch()
         table = subprocess.run([beside("pavo-rules"), beside("ignore-rules.py"), "--table", lower], stdout=subprocess.PIPE, check=False)
         if table.returncode:
-            sys.exit("mount.pavofs: not mounted: git doesn't say what's ignored")
+            sys.exit("mount.pavofs: not mounted: there's no saying what's ignored")
         path = f"{RUN}/mount-{os.getpid()}.rules"
         with open(path, "wb") as f:
             f.write(table.stdout)

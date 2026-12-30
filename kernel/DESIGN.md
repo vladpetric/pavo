@@ -274,9 +274,10 @@ the disk has no room for: the remount fails then, with EBUSY, though the new tab
 in force; another tries again.
 
 `/sys/fs/pavofs/mounts` counts, for each mount, the changes to a .gitignore, or to .git's
-index, config or info/exclude, and polls as files in sysfs do. `kernel/tools/pavo-rules`
-waits for them, one for all mounts, makes the table as the work tree's owner, and
-remounts: a file is below 0.1 s after the change, for a small tree. `mount.pavofs`
+index, config or info/exclude, and polls as files in sysfs do. `/sys/fs/pavofs/changes` says
+what has changed. `kernel/tools/pavo-rules`
+waits for them, one for all mounts, reads again what has, has git run as each repository's
+owner, and remounts: a file is below 0.1 s after the change, for a small tree. `mount.pavofs`
 (for `/sbin`, with it and `ignore-rules.py` beside) makes the first table, and doesn't
 mount without a `pavo-rules` running; `umount.pavofs` waits for one that's at work,
 as the mount is busy then. A crash within that 0.1 s, or an fsync(2) of the file in
@@ -284,6 +285,38 @@ it, is not covered.
 
 Tests: `kmod-reclass.py`: each kind of file, open and mapped, files and directories
 changed at random while tables come, and crashes after.
+
+### Repositories in a directory
+
+What's mounted may be a git repository, or have any number in it, side by side and in
+each other: submodules, linked work trees, a clone in a directory that another ignores.
+What's in none is all on disk. `ignore-rules.py` looks for them, and the table has a part
+for each: `@PATH/`, and then its patterns and tracked files, relative to it. What's in a
+repository is matched with its own part only, as git does; and neither it nor a directory
+it's in is ignored, whatever the ones around it say. Without that, `vendor/` ignored by
+one had the work in a clone at `vendor/dep` in RAM only, and a crash lost it.
+
+- Where there's a .git, there's a repository. If git doesn't say what's ignored in it,
+  as while it's being made, or if it's owned by another, nothing is.
+- What a repository tracks isn't ignored either if it's within another one that would.
+- **They come and go.** A .git made, removed or renamed, or a directory's rename, is told
+  of as a .gitignore is, with its path, so that only what's there is looked through again. The
+  last 256 changes are kept; who has missed some looks through everything. A
+  repository made in a directory that's ignored is in RAM till it's known to be one,
+  some 0.1 s.
+- **A rename** of a directory with repositories in it takes their parts along, in the
+  module, under the table's lock: so what they have in RAM goes too, and nothing is
+  copied. It was EXDEV, and mv(1) copied all of it. For a directory with a .gitignore in
+  it, but no .git, it still is, if something ignored by that is in RAM.
+- A name with a newline in it can't be in a table: a repository with one that matters has
+  nothing ignored.
+
+`scripts/rules-repos.py` compares tables of random trees with git, and those made by
+changes with those made anew. `kmod-repos.py` has them come, go and move in a mount, and
+crashes it.
+
+With `later`, sync(2) didn't wait for what isn't below yet, only syncfs(2) did: found by
+that test, as its crash is after one. It does now.
 
 ### Big builds
 

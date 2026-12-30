@@ -1,27 +1,32 @@
 #!/usr/bin/env python3
 """Keeps the tables of ignored names of PAVO mounts up to date, of those that
-mount.pavofs has made one for: when a
-.gitignore changes, or git's index, config or info/exclude, it makes the table
+mount.pavofs has made one for: when a .gitignore changes, or a repository's
+index, config or info/exclude, or one comes, goes, or moves, it makes the table
 again and gives it to the mount, which moves what isn't ignored any more out of
 RAM. As root; one is enough.
     pavo-rules IGNORE-RULES [-v]            IGNORE-RULES: what makes a table, ignore-rules.py
     pavo-rules IGNORE-RULES --table TREE    only that: the table for TREE, printed
-The module says in /sys/fs/pavofs/mounts that something has changed. git reads the
-work tree as its owner: what's in it could have git run any program. What git
-reads outside of the mount - the index of a linked work tree, the user's
-excludes - is looked at once a second."""
+The module says in /sys/fs/pavofs/mounts that something has changed, and in
+/sys/fs/pavofs/changes what. What git reads outside of the mount - the index of a
+linked work tree, the user's excludes - is looked at once a second."""
 import fcntl
+import importlib.machinery
+import importlib.util
 import os
-import pwd
 import select
 import subprocess
 import sys
 import time
 
 MOUNTS = "/sys/fs/pavofs/mounts"
+CHANGES = "/sys/fs/pavofs/changes"
 RUN = "/run/pavofs"
-maker = os.path.abspath(sys.argv[1])
 verbose = "-v" in sys.argv[2:]
+
+loader = importlib.machinery.SourceFileLoader("ignore_rules", os.path.abspath(sys.argv[1]))
+sys.dont_write_bytecode = True
+ignore_rules = importlib.util.module_from_spec(importlib.util.spec_from_loader("ignore_rules", loader))
+loader.exec_module(ignore_rules)
 
 
 def log(*a):
@@ -42,46 +47,39 @@ def mountpoint(dev):
 
 class Mount:
     def __init__(self, dev):
-        self.dev, self.count, self.table, self.outside, self.retry = dev, None, None, {}, 0.0
+        self.dev, self.count, self.table, self.retry = dev, None, None, 0.0
+        self.tree = None        # what's known of the repositories in it
+        self.paths = set()      # what's changed since that was
+        self.outside = {}       # a repository: files of its outside, or awaited, and how they were
+        self.said = {}
 
-    def as_owner(self, at, *cmd):
-        s = os.stat(at)
-        try:
-            home = pwd.getpwuid(s.st_uid).pw_dir
-        except KeyError:
-            home = "/"
-        # it's only read: nor may git refresh the index, which would be a change
-        env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": home, "GIT_OPTIONAL_LOCKS": "0"}
-        return subprocess.run(cmd, stdout=subprocess.PIPE, check=True, user=s.st_uid, group=s.st_gid,
-                              extra_groups=[], env=env, cwd="/").stdout
+    def due(self):
+        """The repositories of which what the module can't tell of has changed."""
+        now = {p: ignore_rules.stamp(p) for p in {p for reads in self.outside.values() for p in reads}}
+        return {at for at, reads in self.outside.items() if any(now[p] != was for p, was in reads.items())}
 
-    def look_outside(self, at):
-        def stamp(p):
-            try:
-                s = os.stat(p)
-                return s.st_ino, s.st_size, s.st_mtime_ns
-            except OSError:
-                return None
-        return {p: stamp(p) for p in self.outside} if at else {}
+    def look_outside(self):
+        top = os.path.realpath(self.tree.top) + b"/"
+        self.outside = {r.at: {p: was for p, was in r.reads.items() if r.wrong or not os.path.realpath(p).startswith(top)}
+                        for r in self.tree.repos.values()}
 
-    def files_outside(self, at):
-        def git(*a):
-            try:
-                return os.fsdecode(self.as_owner(at, "git", "-C", at, *a)).rstrip("\n")
-            except subprocess.CalledProcessError:
-                return ""
-        found = [git("rev-parse", "--git-path", "index"), git("rev-parse", "--git-path", "info/exclude"),
-                 git("config", "--type=path", "core.excludesFile")]
-        paths = [os.path.join(at, p) for p in found if p]
-        return [p for p in paths if not os.path.realpath(p).startswith(os.path.realpath(at) + "/")]
-
-    def update(self, at):
+    def update(self, at, outside):
         """The mount's table is what it should be, or this is tried again."""
+        paths, self.paths = self.paths, set()
         try:
-            self.outside = dict.fromkeys(self.files_outside(at))
-            self.outside = self.look_outside(at)
-            table = self.as_owner(at, maker, at)
+            if self.tree is None or b"" in paths:
+                self.tree = ignore_rules.Tree(at)
+            else:
+                self.tree.changed(paths)
+                self.tree.refresh([r for r in self.tree.repos.values() if r.at in outside])
+            self.look_outside()
+            wrong = {r.at: r.wrong for r in self.tree.repos.values() if r.wrong}
+            for where in wrong.keys() - self.said.keys():
+                log(at, os.fsdecode(where) or ".", "has nothing ignored:", wrong[where])
+            self.said = wrong
+            table = self.tree.table()
             if table == self.table:
+                self.retry = 0.0
                 return
             path = f"{RUN}/{self.dev.replace(':', '-')}.rules"
             with open(path, "wb") as f:
@@ -97,13 +95,41 @@ class Mount:
             # a file may be in use in a way that keeps it in RAM; or git at work
             if not self.retry:
                 log(at, "not up to date:", e)
+            if not isinstance(e, RuntimeError):
+                self.tree = None
             self.table, self.retry = None, time.monotonic() + 1
+
+
+class Changes:
+    """What the module says of each mount."""
+    def __init__(self):
+        self.fd, self.last = os.open(CHANGES, os.O_RDONLY), None
+
+    def __del__(self):
+        os.close(self.fd)
+
+    def read(self, mounts):
+        first = self.last is None
+        self.last = self.last or 0
+        while said := os.pread(self.fd, 4096, self.last):
+            for line in said.split(b"\0")[:-1]:
+                nr, dev, path = line.split(b" ", 2)
+                if int(nr) != self.last + 1 and not first:
+                    # too many at once: any of them
+                    for m in mounts.values():
+                        m.paths.add(b"")
+                self.last = int(nr)
+                if m := mounts.get(dev.decode()):
+                    m.paths.add(path)
 
 
 def main():
     if sys.argv[2:3] == ["--table"]:
-        at = os.path.abspath(sys.argv[3])
-        sys.stdout.buffer.write(Mount(None).as_owner(at, maker, at))
+        tree = ignore_rules.Tree(sys.argv[3])
+        for r in tree.repos.values():
+            if r.wrong:
+                log(os.fsdecode(tree.path(r.at)), "has nothing ignored:", r.wrong)
+        sys.stdout.buffer.write(tree.table())
         return
     # one is enough: the next one waits for this one's end, and is there then
     os.makedirs(RUN, mode=0o755, exist_ok=True)
@@ -113,42 +139,44 @@ def main():
     # umount.pavofs waits for it, or the mount would be busy; and then has it, so
     # that there's no update in the middle of an unmount
     updating = open(RUN + "/updating", "a")
-    said = None
+    said = changes = None
     log("watching")
     while True:
         try:
             if not said:
                 said = open(MOUNTS, "rb", buffering=0)
+                changes = Changes()
                 poll = select.poll()
                 poll.register(said, select.POLLPRI)
             said.seek(0)
             now = dict(l.split() for l in said.read(1 << 20).decode().splitlines())
+            for dev in set(mounts) - set(now):
+                del mounts[dev]
+            for dev in set(now) - set(mounts):
+                mounts[dev] = Mount(dev)
+            # after the counts: what's told of later is in the next ones
+            changes.read(mounts)
         except OSError:
             # the module isn't loaded, or is another one
-            said = None
+            said = changes = None
             mounts.clear()
             time.sleep(1)
             continue
-        for dev in set(mounts) - set(now):
-            del mounts[dev]
         for dev, count in now.items():
-            m = mounts.setdefault(dev, Mount(dev))
+            m = mounts[dev]
             at = mountpoint(dev)
             # one with a table of its own is its owner's to look after
             if not at or not os.path.exists(f"{RUN}/{dev.replace(':', '-')}.auto"):
                 continue
-            due = m.retry and time.monotonic() >= m.retry
-            if m.count != count or due or m.look_outside(at) != m.outside:
+            outside = m.due()
+            if m.count != count or m.paths or m.retry and time.monotonic() >= m.retry or outside:
                 # before the table is made: a change meanwhile is another
                 m.count = count
                 fcntl.flock(updating, fcntl.LOCK_EX)
                 if mountpoint(dev) == at:
-                    m.update(at)
+                    m.update(at, outside)
                 fcntl.flock(updating, fcntl.LOCK_UN)
         poll.poll(1000)
 
 
-try:
-    main()
-except KeyboardInterrupt:
-    pass
+main()

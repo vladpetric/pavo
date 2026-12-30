@@ -9,14 +9,22 @@
 //!   are written to be so by whoever makes the table.
 //! - `=PATH`: a file git tracks. It isn't ignored, whatever matches it, and
 //!   nor are the directories it's in; what else is in those may be.
+//! - `@PATH/`: a git repository is there. The lines after it, to the next such,
+//!   are its own, relative to it; those before the first are of one at the
+//!   root. What's in a repository is matched with its lines only, so not with
+//!   those of one that it's in; and it isn't ignored itself, nor are the
+//!   directories it's in. What's in none is matched with nothing.
 //!
-//! A pattern that begins with a "=" is written "\=".
+//! A pattern that begins with a "=" is written "\=", and with a "@" "\@".
 
 /// A line of the table.
 #[derive(Clone, Copy)]
 pub(super) struct Rule {
     start:    u32,
     len:      u32,
+    /// The repository it's of: the number of its line's rule, one more, or 0 for
+    /// the root's
+    repo:     u32,
     /// Its first bytes that aren't wildcards: what it matches begins so
     literal:  u32,
     /// Of those, up to the last slash: the directory all that it matches is in
@@ -38,6 +46,8 @@ pub(super) struct Rule {
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Tracked,
+    /// Not a pattern, but where a repository is
+    Repo,
     /// No wildcards
     Exact,
     /// A "*", then none
@@ -49,18 +59,28 @@ enum Kind {
 pub(super) const TEXT_MAX: usize = 16 << 20;
 
 /// The rule on the line at @pos of @text, None if there's none on it; @pos is
-/// moved to the next.
-pub(super) fn parse_line(text: &[u8], pos: &mut usize) -> Option<Rule> {
+/// moved to the next. @repo is the one its line is in, 0 at first, and @number how
+/// many there have been.
+pub(super) fn parse_line(text: &[u8], pos: &mut usize, repo: &mut u32, number: usize) -> Option<Rule> {
     let mut start = *pos;
     let mut end = start + text[start..].iter().position(|c| *c == b'\n').unwrap_or(text.len() - start);
     *pos = end + 1;
 
     let rule = |start: usize, end: usize, kind| Rule {
-        start: start as u32, len: (end - start) as u32, literal: 0, dir: 0, tail: 0, kind, negated: false, dir_only: false, path: true,
+        start: start as u32, len: (end - start) as u32, repo: *repo, literal: 0, dir: 0, tail: 0, kind, negated: false, dir_only: false, path: true,
         first: 0, last: 0,
     };
     if start < end && text[start] == b'=' {
         return (start + 1 < end).then(|| rule(start + 1, end, Kind::Tracked));
+    }
+    if start < end && text[start] == b'@' {
+        if text[end - 1] == b'/' {
+            end -= 1;
+        }
+        let at = rule(start + 1, end.max(start + 1), Kind::Repo);
+        // one at the root begins the root's lines again
+        *repo = if at.len == 0 { 0 } else { number as u32 + 1 };
+        return (at.len != 0).then_some(at);
     }
 
     if start < end && text[end - 1] == b'\r' {
@@ -112,15 +132,32 @@ pub(super) fn parse_line(text: &[u8], pos: &mut usize) -> Option<Rule> {
     Some(Rule { literal: literal as u32, dir: dir as u32, tail: tail as u32, negated, dir_only, path, first, last, ..rule(start, end, kind) })
 }
 
+/// @text, a table, as it is once the directory @from is @to: the repositories in it,
+/// or that it is, are there. A piece at a time, to @f.
+pub(super) fn moved<E>(text: &[u8], from: &[u8], to: &[u8], mut f: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+    for line in text.split_inclusive(|c| *c == b'\n') {
+        match line.strip_prefix(b"@").and_then(|at| at.strip_prefix(from)) {
+            Some(rest) if matches!(rest.first(), None | Some(b'/' | b'\n')) => {
+                f(b"@")?;
+                f(to)?;
+                f(rest)?;
+            }
+            _ => f(line)?,
+        }
+    }
+    Ok(())
+}
+
 /// @order, as long as @rules, made the order that a table finds them in: by
-/// directory, and in one, the last first. A tree has a thousand rules, and a
-/// path few that could be its. What's tracked is after all that.
+/// repository, then by directory, and in one, the last first. A tree has a thousand
+/// rules, and a path few that could be its. After all that is what's tracked, by
+/// repository and path; and then the repositories, by path.
 pub(super) fn sort(text: &[u8], rules: &[Rule], order: &mut [u32]) {
     for (i, o) in order.iter_mut().enumerate() {
         *o = i as u32;
     }
     heapsort(order, |a, b| {
-        let key = |i: u32| (rules[i as usize].kind == Kind::Tracked, rules[i as usize].dir(text));
+        let key = |i: u32| rules[i as usize].key(text);
         key(*a).cmp(&key(*b)).then(b.cmp(a)).is_lt()
     });
 }
@@ -152,6 +189,19 @@ pub(super) fn heapsort<T>(v: &mut [T], less: impl Fn(&T, &T) -> bool) {
 }
 
 impl Rule {
+    /// What it's sorted by.
+    fn key<'a>(&self, text: &'a [u8]) -> (u8, u32, &'a [u8]) {
+        match self.kind {
+            Kind::Repo    => (2, 0, self.whole(text)),
+            Kind::Tracked => (1, self.repo, self.whole(text)),
+            _             => (0, self.repo, self.dir(text)),
+        }
+    }
+
+    fn whole<'a>(&self, text: &'a [u8]) -> &'a [u8] {
+        &text[self.start as usize..][..self.len as usize]
+    }
+
     fn dir<'a>(&self, text: &'a [u8]) -> &'a [u8] {
         &text[self.start as usize..][..self.dir as usize]
     }
@@ -174,7 +224,7 @@ fn without_trailing_spaces(line: &[u8]) -> usize {
     end
 }
 
-/// The rules of one directory: from @first in the order, @count.
+/// The rules of one directory of a repository: from @first in the order, @count.
 #[derive(Clone, Copy)]
 pub(super) struct Group {
     first: u32,
@@ -183,8 +233,8 @@ pub(super) struct Group {
 
 /// @f called with each group of @order, which sort() has made, in that order.
 pub(super) fn groups<E>(text: &[u8], rules: &[Rule], order: &[u32], mut f: impl FnMut(Group) -> Result<(), E>) -> Result<(), E> {
-    let live = order.partition_point(|i| rules[*i as usize].kind != Kind::Tracked);
-    let dir = |at: usize| rules[order[at] as usize].dir(text);
+    let live = order.partition_point(|i| rules[*i as usize].key(text).0 == 0);
+    let dir = |at: usize| rules[order[at] as usize].key(text);
     let mut first = 0;
     for at in 1..=live {
         if at == live || dir(at) != dir(first) {
@@ -231,14 +281,53 @@ impl Rules<'_> {
         &self.text[r.start as usize..][..r.len as usize][r.tail as usize..]
     }
 
+    /// The rule whose key() is or comes first after @key, in the order; its place
+    /// there.
+    fn from(&self, key: (u8, u32, &[u8])) -> usize {
+        self.order.partition_point(|i| self.rules[*i as usize].key(self.text) < key)
+    }
+
+    fn at(&self, place: usize) -> Option<&Rule> {
+        self.order.get(place).map(|i| &self.rules[*i as usize])
+    }
+
+    /// The repository at the directory @path, if one is.
+    fn repo_at(&self, path: &[u8]) -> Option<u32> {
+        let place = self.from((2, 0, path));
+        self.at(place).filter(|r| r.kind == Kind::Repo && r.whole(self.text) == path).map(|_| self.order[place] + 1)
+    }
+
+    /// The repository that what's in the directory @dir is in, and where paths in
+    /// it begin: the innermost one, or the root's.
+    fn repo_of(&self, dir: &[u8]) -> (u32, usize) {
+        // most tables have none
+        if self.order.last().is_none_or(|i| self.rules[*i as usize].kind != Kind::Repo) {
+            return (0, 0);
+        }
+        let mut end = dir.len();
+        while end != 0 {
+            if let Some(repo) = self.repo_at(&dir[..end]) {
+                return (repo, end + 1);
+            }
+            end = dir[..end].iter().rposition(|c| *c == b'/').unwrap_or(0);
+        }
+        (0, 0)
+    }
+
     /// Those that names in the directory @dir are matched with. None if there are
     /// more than fit.
     pub(super) fn found(&self, dir: &[u8]) -> Option<Found> {
+        let (repo, base) = self.repo_of(dir);
+        self.found_in(repo, dir.get(base..).unwrap_or_default())
+    }
+
+    /// found(), of @dir in @repo, relative to that.
+    fn found_in(&self, repo: u32, dir: &[u8]) -> Option<Found> {
         let mut found = Found::default();
         let mut n = 0;
         let mut add = |is: &dyn Fn(&[u8]) -> core::cmp::Ordering| -> Option<()> {
-            let dir_of = |g: &Group| self.rules[self.order[g.first as usize] as usize].dir(self.text);
-            if let Ok(g) = self.groups.binary_search_by(|g| is(dir_of(g))) {
+            let of = |g: &Group| &self.rules[self.order[g.first as usize] as usize];
+            if let Ok(g) = self.groups.binary_search_by(|g| of(g).repo.cmp(&repo).then_with(|| is(of(g).dir(self.text)))) {
                 *found.get_mut(n)? = g as u32 + 1;
                 n += 1;
             }
@@ -258,7 +347,7 @@ impl Rules<'_> {
 
     /// Whether what's at @path is ignored: relative to the root, with no
     /// slash at either end. All that's in an ignored directory is, but what's
-    /// tracked. git's own directory never is, nor PAVO's.
+    /// tracked, or in a repository there. git's own directory never is, nor PAVO's.
     #[allow(dead_code)] // the test's: the module remembers what dir() says
     pub(super) fn ignored(&self, path: &[u8], is_dir: bool) -> bool {
         let dir = path.iter().rposition(|c| *c == b'/').map_or(&path[..0], |slash| &path[..slash]);
@@ -273,21 +362,32 @@ impl Rules<'_> {
         if dir == Dir::Never || name.is_empty() || never(name, start == 0) {
             return false;
         }
-        (dir == Dir::Ignored || self.excluded(found, path, name, is_dir)) && !self.tracked(path)
+        // no rules on the way: nor did any say that the directory is
+        if found.is_some_and(|f| f[0] == 0) {
+            return false;
+        }
+        let (repo, base) = self.repo_of(&path[..start.saturating_sub(1)]);
+        let inside = &path[base..];
+        (dir == Dir::Ignored || self.excluded(repo, found, inside, name, is_dir)) && !self.tracked(repo, inside) && !self.has_repo(path)
     }
 
     /// What the directory @path says of what's in it.
     pub(super) fn dir(&self, path: &[u8]) -> Dir {
         let mut all = Dir::Mixed;
-        let mut start = 0;
+        let (mut start, mut repo, mut base) = (0, 0, 0);
         while start < path.len() {
             let end = path[start..].iter().position(|c| *c == b'/').map_or(path.len(), |n| start + n);
             let name = &path[start..end];
             if never(name, start == 0) {
                 return Dir::Never;
             }
-            if all == Dir::Mixed && self.excluded(self.found(&path[..start.saturating_sub(1)]).as_ref(), &path[..end], name, true) {
-                all = Dir::Ignored;
+            if let Some(inner) = self.repo_at(&path[..end]) {
+                (all, repo, base) = (Dir::Mixed, inner, end + 1);
+            } else if all == Dir::Mixed {
+                let found = self.found_in(repo, path[base..start].strip_suffix(b"/").unwrap_or_default());
+                if self.excluded(repo, found.as_ref(), &path[base..end], name, true) {
+                    all = Dir::Ignored;
+                }
             }
             start = end + 1;
         }
@@ -295,15 +395,17 @@ impl Rules<'_> {
     }
 
     /// By a pattern that matches @path itself, whose last component is @name:
-    /// the last one that does says. @found: its directory's, or all.
-    fn excluded(&self, found: Option<&Found>, path: &[u8], name: &[u8], is_dir: bool) -> bool {
+    /// the last one that does says. @path is relative to its @repo. @found: its
+    /// directory's, or all.
+    fn excluded(&self, repo: u32, found: Option<&Found>, path: &[u8], name: &[u8], is_dir: bool) -> bool {
         let mut last: Option<u32> = None;
         match found {
             Some(found) => for g in found.iter().take_while(|g| **g != 0) {
                 self.last_in(&self.groups[*g as usize - 1], path, name, is_dir, &mut last);
             },
             None => for g in self.groups {
-                if path.starts_with(self.rules[self.order[g.first as usize] as usize].dir(self.text)) {
+                let first = &self.rules[self.order[g.first as usize] as usize];
+                if first.repo == repo && path.starts_with(first.dir(self.text)) {
                     self.last_in(g, path, name, is_dir, &mut last);
                 }
             },
@@ -345,12 +447,30 @@ impl Rules<'_> {
         }
     }
 
-    /// Whether git tracks @path, or something in it.
-    fn tracked(&self, path: &[u8]) -> bool {
-        self.rules.iter().any(|r| {
-            r.kind == Kind::Tracked && self.pattern(r).strip_prefix(path)
-                .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
-        })
+    /// Whether git tracks @path of @repo, or something in it.
+    fn tracked(&self, repo: u32, path: &[u8]) -> bool {
+        self.any((1, repo, path))
+    }
+
+    /// Whether @path is a repository, or there's one in it.
+    pub(super) fn has_repo(&self, path: &[u8]) -> bool {
+        self.any((2, 0, path))
+    }
+
+    /// Whether there's a rule for @key's path, or for one in it.
+    fn any(&self, key: (u8, u32, &[u8])) -> bool {
+        let (class, repo, path) = key;
+        let is = |place: usize, rest: &dyn Fn(&[u8]) -> bool| self.at(place).map(|r| r.key(self.text))
+            .is_some_and(|(c, n, p)| c == class && n == repo && p.strip_prefix(path).is_some_and(rest));
+        if is(self.from(key), &|rest| rest.is_empty()) {
+            return true;
+        }
+        // "PATH/" is after "PATH-"
+        let inside = self.order.partition_point(|i| {
+            let (c, n, p) = self.rules[*i as usize].key(self.text);
+            (c, n).cmp(&(class, repo)).then_with(|| p.iter().cmp(path.iter().chain(b"/"))).is_lt()
+        });
+        is(inside, &|rest| rest.first() == Some(&b'/'))
     }
 }
 

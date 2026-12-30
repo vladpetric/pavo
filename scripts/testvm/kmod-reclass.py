@@ -111,7 +111,7 @@ try:
     # by itself
     git = lambda *a: sh("git", "-C", M, "-c", "user.name=x", "-c", "user.email=x@x", *a, stdout=subprocess.DEVNULL)
     sh("git", "init", "-q", L); put(L + "/.gitignore", b"*.dat\nout/\n"); sh("git", "-C", L, "add", "."); subprocess.run(["systemctl", "stop", "pavo-rules"], stderr=subprocess.DEVNULL)
-    assert subprocess.run([tools + "/mount.pavofs", top, M], stderr=subprocess.DEVNULL).returncode, "mounted, and no work tree"
+    assert subprocess.run([tools + "/mount.pavofs", top + "/rules", M], stderr=subprocess.DEVNULL).returncode, "mounted, and no directory"
     # as mount(8) would by its name; and it starts pavo-rules
     sh(tools + "/mount.pavofs", L, M, "-o", "size=64M"); watch = True; took = []
     def soon(what, *ps):

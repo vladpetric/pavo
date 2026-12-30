@@ -29,7 +29,8 @@ impl SuperOps for PavoFs {
         inode.evict()
     }
 
-    /// syncfs(2)'s: sync(2) goes to the filesystem below by itself.
+    /// syncfs(2)'s; and sync(2)'s if there's a queue: else that goes to the filesystem
+    /// below by itself.
     fn sync_fs(&self, _sb: &SuperBlock<Self>, wait: i32) -> Result<(), Errno> {
         if wait == 0 {
             return Ok(());
