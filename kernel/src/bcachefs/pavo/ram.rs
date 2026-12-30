@@ -220,6 +220,9 @@ pub(super) struct Ram {
     /// A .git has been made in RAM, in a directory that's ignored till there's a
     /// table that knows of it
     git_in_ram: AtomicBool,
+    /// A directory has been moved below, and keeps the number that it had here: a
+    /// listing below says another
+    pub(super) dir_moved: AtomicBool,
     /// The last field, for it to be after @mnt
     leaves: Leaves,
 }
@@ -261,6 +264,7 @@ impl Ram {
             staged <- new_lock!(None, "pavofs staged"),
             touched: AtomicPtr::new(null_mut()),
             git_in_ram: AtomicBool::new(false),
+            dir_moved: AtomicBool::new(false),
             leaves: Leaves(AtomicBool::new(false)),
         }? Errno))
     }

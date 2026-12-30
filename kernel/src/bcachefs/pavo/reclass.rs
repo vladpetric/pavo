@@ -14,6 +14,7 @@
 //! names, and what there's no room for.
 
 use core::ptr::NonNull;
+use core::sync::atomic::Ordering::*;
 
 use crate::c;
 use crate::os::lower::{self, Creating, LowerRef};
@@ -76,9 +77,12 @@ pub(super) fn resettle(sb: &SuperBlock<PavoFs>, ram: &Ram) -> Result<usize, Errn
 
     let (mut moved, mut failed, mut why) = (0usize, 0usize, None);
     while let Some(dir) = left.pop() {
-        let entries = match unsafe { ram_dir(dir.0.as_ptr()) } {
-            Some(d) => unsafe { names(&ram.mnt, d.dentry())? },
-            None    => continue,
+        let Some(d) = (unsafe { ram_dir(dir.0.as_ptr()) }) else { continue };
+        // one that's removed meanwhile had nothing left in it, whatever fails for that
+        let removed = || unsafe { (*(*d.dentry()).d_inode).i_flags } & c::S_DEAD != 0;
+        let entries = match unsafe { names(&ram.mnt, d.dentry()) } {
+            Err(_) if removed() => continue,
+            r => r?,
         };
         for e in entries.iter() {
             match unsafe { one(sb, fs, ram, dir.0.as_ptr(), &e.name) } {
@@ -89,6 +93,7 @@ pub(super) fn resettle(sb: &SuperBlock<PavoFs>, ram: &Ram) -> Result<usize, Errn
                         left.push(made)?;
                     }
                 }
+                Err(_) if removed() => break,
                 Err(e) => {
                     failed += 1;
                     why.get_or_insert(e);
@@ -195,7 +200,11 @@ unsafe fn directory(fs: &PavoFs, ram: &Ram, parent: *mut c::dentry, d: *mut c::d
         }
         // the RamDir holds what was below, for who reads it without a lock
         let old = super::inode::lower_inode(inode);
-        rebase(inode, new.inode(), false);
+        // It keeps its number, as who walks it may look twice whether it's the same:
+        // nothing else gets that, as the RamDir holds what had it, and our inode
+        // stays in memory for as long
+        ram.dir_moved.store(true, Release);
+        rebase(inode, new.inode(), true);
         c::iput(old);
         drop(super::dir::replace(d, new));
         ram.inherited(inode);

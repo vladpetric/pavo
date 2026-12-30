@@ -4,7 +4,7 @@ out of RAM (pavo/reclass.rs), and is on disk when the remount is done, by a
 crash then; and pavo-rules sees to it when a .gitignore or the index changes.
 Stops at the first failure.
     kmod-reclass.py [SECONDS] [TOOLS]          TOOLS: kernel/tools; KMOD_FS=xfs: over that"""
-import fcntl, mmap, os, random, shutil, stat, struct, subprocess, sys, tempfile, threading, time
+import ctypes, fcntl, mmap, os, random, shutil, stat, struct, subprocess, sys, tempfile, threading, time, traceback
 
 here = os.path.dirname(os.path.abspath(__file__)); seconds = float(sys.argv[1]) if len(sys.argv) > 1 else 30
 tools = sys.argv[2] if len(sys.argv) > 2 else here
@@ -18,6 +18,8 @@ def put(p, d, mode="wb"):
     with open(p, mode) as f: f.write(d)
 def get(p):
     with open(p, "rb") as f: return f.read()
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
 later = open("/sys/module/bcachefs/parameters/pavo_later").read() == "Y\n" if os.path.exists("/sys/module/bcachefs/parameters/pavo_later") else False
 def below(p):
     if later and os.path.ismount(M): sh("sync", "-f", M)
@@ -25,6 +27,20 @@ def below(p):
 def fresh(fs="ext4"):
     sh("truncate", "-s", "2G", top + "/img"); sh("mkfs." + fs, "-q", top + "/img"); sh("mount", "-o", "loop", top + "/img", L)
 def pavo(*o): sh("mount", "-t", "pavofs", "-o", ",".join([f"rules={top}/rules", *o]), L, M)
+def some_names(fd, size=1 << 16):
+    """What one getdents64(2) says: names, numbers, and where to go on after each."""
+    buf = ctypes.create_string_buffer(size); n = libc.syscall(217, fd, buf, size); at = 0; got = []
+    if n < 0: raise OSError(ctypes.get_errno(), "getdents64")
+    while at < n:
+        ino, off, size, _ = struct.unpack_from("<QqHB", buf, at); got.append((buf.raw[at + 19:at + size].split(b"\0")[0].decode(), ino, off)); at += size
+    return got
+def all_names(fd, size=1 << 16):
+    got = []
+    while some := some_names(fd, size): got += some
+    return got
+def dot_numbers(fd):
+    """Of . and .., which Python's listings leave out."""
+    return {n: ino for n, ino, _ in all_names(fd) if n in (".", "..")}
 def crash():
     """The disk as it is now, and no more: ext4's EXT4_IOC_SHUTDOWN, without its log."""
     fd = os.open(L, os.O_RDONLY); fcntl.ioctl(fd, 0x8004587D, struct.pack("I", 2)); os.close(fd)
@@ -57,6 +73,55 @@ try:
     os.rename(M + "/out/deep/er", M + "/er"); assert get(M + "/er/x.tmp") == b"x"; os.rename(M + "/er", M + "/out/deep/er")
     os.fsync(writer.fileno()); view.close(); writer.close(); reader.close(); gone.close(); os.close(d); print("each kind ok", flush=True)
     crash(); assert get(L + "/big.o") == big and get(L + "/out/one") == b"one" and get(L + "/w.o") == b"before,after" and not below("out/deep/er/x.tmp"); print("after a crash ok", flush=True)
+
+    # a directory has its number still, by whatever way it's asked for: rm and find look twice
+    def numbers(top_):
+        got = {}
+        for p, ds, _ in os.walk(top_):
+            for e in os.scandir(p): got.setdefault(e.path, set()).update({e.inode(), e.stat(follow_symlinks=False).st_ino} if e.is_dir() else ())
+            fd = os.open(p, os.O_RDONLY); dots = dot_numbers(fd); got.setdefault(p, set()).update({dots["."], os.fstat(fd).st_ino, os.stat(p).st_ino}); os.close(fd)
+            if p != top_: got[os.path.dirname(p)].add(dots[".."])
+        return {p: n for p, n in got.items() if n}
+    rules("out/\n"); pavo(); os.makedirs(M + "/out/i/j/k"); os.mkdir(M + "/out/i/l"); put(M + "/out/i/j/f", b"f"); held = os.open(M + "/out/i/j", os.O_RDONLY)
+    first = numbers(M + "/out"); assert all(len(n) == 1 for n in first.values()), first; rules("*.tmp\n"); remount(); assert below("out/i/j/k")
+    assert numbers(M + "/out") == first, (first, numbers(M + "/out")); assert {os.fstat(held).st_ino} == first[M + "/out/i/j"]; os.close(held)
+    # not only while their names are in memory, and those beside them have theirs
+    os.makedirs(M + "/plain/p"); put("/proc/sys/vm/drop_caches", b"2"); assert numbers(M + "/out") == first; all_ = numbers(M); assert all(len(n) == 1 for n in all_.values()), all_
+    assert len({min(n) for n in all_.values()}) == len(all_)
+    os.rename(M + "/out/i/j", M + "/j"); assert numbers(M + "/j")[M + "/j"] == first[M + "/out/i/j"]; os.rename(M + "/j", M + "/out/i/j")
+    print("numbers of directories ok", flush=True)
+
+    # one that's read in parts says each name once, whatever moves meanwhile: all of it,
+    # with the directory, or some of what's in it; from any place it has said, too
+    for d, before, after in (("big1", "big1/\n", "#\n"), ("big2", "*.o\n", "#\n"), ("big3", "*.o\n*.t\n", "*.t\n")):
+        for size in (1024, 4096, 32768):
+            rules(before); remount(); os.mkdir(f"{M}/{d}"); names = {f"{k}-{'n' * (k % 90)}.{'otc'[k % 3]}" for k in range(3000)}; [put(f"{M}/{d}/{n}", b"") for n in names]; names |= {".", ".."}
+            fd = os.open(f"{M}/{d}", os.O_RDONLY); got = some_names(fd, size); assert len(got) < 3000; rules(after); remount(); got += (rest := all_names(fd, size))
+            said = [n for n, _, _ in got]; assert len(said) == len(set(said)) and set(said) == names, (d, size, len(said), len(set(said) - names), len(names - set(said)))
+            k = len(rest) // 2; libc.syscall(8, fd, ctypes.c_long(rest[k][2]), 0); assert all_names(fd, size) == rest[k + 1:]; assert not some_names(fd, size)
+            os.lseek(fd, 0, os.SEEK_SET); assert {n for n, _, _ in all_names(fd, size)} == names
+            # and it can be emptied as it's read, from the start and in the middle of it
+            os.lseek(fd, 0, os.SEEK_SET); left = set(names)
+            while some := some_names(fd, size): [os.unlink(n, dir_fd=fd) for n, _, _ in some if n[0] != "."]; left -= {n for n, _, _ in some}
+            os.close(fd); assert not left; os.rmdir(f"{M}/{d}")
+    print("listings in parts ok", flush=True)
+
+    # directories removed while they're moved, which stops nothing else from it: a table again and
+    # again, that looks at each that was
+    broke = []; done = threading.Event()
+    def meanwhile():
+        try:
+            while not done.is_set(): remount()
+        except BaseException as e: broke.append(e)
+    def removes(a):
+        try: shutil.rmtree(a)
+        except BaseException as e: broke.append((e.__traceback__.tb_frame.f_code.co_name, traceback.format_exc()[-700:], os.path.lexists(e.filename or "/none")))
+    for i in range(40):
+        rules("out/\n"); remount(); shutil.rmtree(M + "/out"); [os.makedirs(f"{M}/out/{a}/{b}/c") for a in range(12) for b in range(12)]; rules("*.tmp\n"); done.clear()
+        os.makedirs(M + "/plain/out/x"); put(M + "/plain/out/x/f", b"kept"); t = threading.Thread(target=meanwhile); t.start(); time.sleep(r.random() * .01)
+        rs = [threading.Thread(target=removes, args=(f"{M}/out/{a}",)) for a in range(12)]; [x.start() for x in rs]; [x.join() for x in rs]; done.set(); t.join(); assert not broke, (i, broke)
+        remount(); assert below("plain/out/x/f"); shutil.rmtree(M + "/plain/out")
+    sh("umount", M); print("removed meanwhile ok", flush=True)
 
     # what can't be moved is said, and is moved when it can be
     rules("*.o\nout/\n"); pavo(); put(M + "/m.o", b"m" * 5000); fd = os.open(M + "/m.o", os.O_RDWR); view = mmap.mmap(fd, 5000); os.close(fd); put(M + "/n.o", b"n")

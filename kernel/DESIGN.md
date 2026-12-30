@@ -136,6 +136,10 @@ tmpfs brings the page cache, swap, and a size limit.
 - **Lookup** asks that one, then below. A name is never in both: making it in one
   has found it in neither. So there are no whiteouts, and readdir is one listing
   after the other, the second's positions with the top bit set.
+  One that has something in RAM is read at once, though, and what the reader has no
+  room for is kept for it: a file may move below between two reads, and would be
+  said twice or not at all. Up to some 800 names that costs nothing, and half a
+  microsecond each if there are more.
 - **A directory's rename** that would leave files in RAM under a name that isn't
   ignored, or a directory's from one layer to the other, is EXDEV: mv copies.
 - **Rename** within a layer is that layer's. From the lower layer to an ignored
@@ -275,6 +279,10 @@ returns (`reclass.rs`). A file moves as a rename to such a name moves it, and wh
 it open notices nothing; a directory in RAM gets one below in its place, and becomes
 the part of that one that's in RAM. What's ignored only now stays below.
 
+A directory keeps its number then, till the unmount: rm(1), find(1) and Python's
+rmtree() look at one twice, before and after they open it, and give up on another.
+So listings look numbers up once one was moved. A file gets a new one.
+
 Not moved are a file that's mapped to be written to, one with several names, and what
 the disk has no room for: the remount fails then, with EBUSY, though the new table is
 in force; another tries again.
@@ -290,7 +298,7 @@ as the mount is busy then. A crash within that 0.1 s, or an fsync(2) of the file
 it, is not covered.
 
 Tests: `kmod-reclass.py`: each kind of file, open and mapped, files and directories
-changed at random while tables come, and crashes after.
+changed at random while tables come, directories' numbers, and them removed meanwhile, and crashes after.
 
 ### Repositories in a directory
 
@@ -368,6 +376,12 @@ as in a clean build after another, or if a mount with nothing worth keeping coul
 say so. Rounds of one filesystem differ by up to 2% themselves, so the times are the same.
 What was built is too, but for 2 to 6 lines of the list of installed files' hashes, on
 ext4 as well: the build isn't reproducible.
+
+With four threads that save (2026-12-30, 3 rounds of GCC, 2 of the others, the times of
+the builds as before, ext4's within 1%), the unmount takes 1.6 s, 3.4 for LLVM and 13.5
+for KDE. By a profile of KDE's, of 10.6 s to save, about 2.5 are the kernel's, that drops
+all cached names of a mount that's made read-only, and 3 are the one thread that finds
+the files and makes their directories; and 3.4 more are the unmount's own, to free them.
 
 ### Open
 

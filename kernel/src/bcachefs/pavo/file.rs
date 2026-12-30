@@ -24,7 +24,8 @@ use cstruct_macros::vtable;
 
 use crate::c;
 use crate::os::lower::{self, AsMounter, LowerFile, LowerMnt};
-use crate::util::alloc::{kbox_new, KBox, Vec};
+use crate::os::super_block::SuperBlock;
+use crate::util::alloc::{kbox_new, KBox, KVmalloc, Vec};
 use crate::posix::mode::umode_t;
 use crate::types::CStatic;
 use crate::util::errno::{Errno, errptr_to_result, loff_to_result, ret_to_result_void};
@@ -32,7 +33,7 @@ use crate::util::ffi::{c_char, c_long, c_void};
 use crate::util::os_str::{OsStr, OsStrExt};
 
 use super::content::{self, content, content_inode, Reading};
-use super::inode::{later_of, maps_of, refresh};
+use super::inode::{later_of, maps_of, refresh, PavoInode};
 use super::queue::{went, TO_SETTLE};
 use super::ram::{self, ram_dir};
 use super::{fs_of, lower_dentry, share};
@@ -64,6 +65,8 @@ struct Open {
     moved: AtomicPtr<c::file>,
     /// A directory's RamDir, once a listing has got to it
     ram:   Option<LowerFile>,
+    /// What a listing of one has yet to say
+    rest:  Option<Rest>,
 }
 
 impl Drop for Open {
@@ -75,7 +78,7 @@ impl Drop for Open {
 }
 
 fn new_open(real: Real) -> Result<KBox<Open>, Errno> {
-    Ok(kbox_new(Open { real, moved: AtomicPtr::new(core::ptr::null_mut()), ram: None })?)
+    Ok(kbox_new(Open { real, moved: AtomicPtr::new(core::ptr::null_mut()), ram: None, rest: None })?)
 }
 
 /// @file, being opened, has @real below it from here.
@@ -467,45 +470,171 @@ impl StackFileOps for DirFile {
         unsafe {
             let real = real(file)?;
             let fs = fs_of((*file).f_inode);
+            if (*ctx).pos & (REST_POS | 1 << 61) == REST_POS {
+                if let Some(rest) = &(*(*file).private_data.cast::<Open>()).rest {
+                    rest.tell(ctx);
+                }
+                return Ok(());
+            }
             if (*ctx).pos == 0 && fs.queue.as_ref().is_some_and(|q| !q.before_listing((*file).f_inode)) {
                 return Err(Errno::ENOENT);
             }
             let _mounter = as_mounter(file);
             let below = lower_dentry(crate::os::file::File::from_raw(file).dentry());
             let (in_ram, part) = (fs.in_ram(below), ram_dir((*file).f_inode));
-            if !in_ram && part.is_none() && (*ctx).pos >= 0 && fs.queue.is_none() {
+            // what it says is a name's number may not be
+            let others = fs.queue.is_some() || fs.ram.as_ref().is_some_and(|ram| ram.dir_moved.load(Acquire));
+            if !in_ram && part.is_none() && (*ctx).pos >= 0 && !others {
                 // iterate_dir() starts from its file's position, and leaves
                 // where it got to in both
                 (*real).f_pos = (*ctx).pos;
                 return ret_to_result_void(c::iterate_dir(real, ctx));
             }
 
-            if (*ctx).pos >= 0 {
-                // its end is when it has no more to say
-                loop {
-                    let (full, some) = if fs.queue.is_some() && !in_ram {
-                        Batch::run(file, ctx, real)?
-                    } else {
-                        let l = Listing::run(file, ctx, real, in_ram, 0)?;
-                        (l.full, l.some)
-                    };
-                    if full || in_ram {
-                        return Ok(());
-                    }
-                    if !some {
-                        break;
-                    }
-                }
-                (*ctx).pos = RAM_POS | FIRST_POS;
+            // Files may move from RAM to where they are below between two reads of it, and
+            // it too: then what's read next would say some again, or leave some out. So
+            // all is had at once: what the reader has no room for is kept for it
+            if (*ctx).pos != 0 || !in_ram && part.is_none() {
+                return list(file, ctx, real, others);
             }
-            let (Some(ram), Some(part)) = (&fs.ram, part) else { return Ok(()) };
             let open = &mut *(*file).private_data.cast::<Open>();
-            // another one, if it was removed and made again
-            if !open.ram.as_ref().is_some_and(|f| crate::os::file::File::from_raw(f.as_ptr()).dentry() == part.dentry()) {
-                open.ram = Some(lower::open(&ram.mnt, part.dentry(), c::O_RDONLY | c::O_DIRECTORY)?);
+            open.rest = None;
+            let mut told = Told { ctx: core::mem::zeroed(), to: ctx, n: 0, full: false };
+            told.ctx.actor = Some(Told::add);
+            told.ctx.count = (*ctx).count;
+            told.ctx.dt_flags_mask = (*ctx).dt_flags_mask;
+            let ret = list(file, (&raw mut told).cast(), real, others);
+            (*ctx).pos = told.ctx.pos;
+            ret?;
+            if told.full {
+                let mut all = Rest { ctx: core::mem::zeroed(), names: Vec::new(), each: Vec::new(), err: None };
+                all.ctx.actor = Some(Rest::add);
+                all.ctx.count = i32::MAX;
+                all.ctx.dt_flags_mask = (*ctx).dt_flags_mask;
+                let ret = list(file, (&raw mut all).cast(), real, others);
+                if ret.is_err() || all.err.is_some() {
+                    // no memory for it: from where it is, then
+                    return Ok(());
+                }
+                open.rest = Some(all);
             }
-            let real = open.ram.as_ref().expect("opened").as_ptr();
-            Listing::run(file, ctx, real, true, RAM_POS).map(|_| ())
+            // or its end
+            (*ctx).pos = REST_POS | told.n;
+            Ok(())
+        }
+    }
+}
+
+/// The directory @file listed from @ctx's position on, as it is now: @real is what's
+/// below it. @others if the numbers that has aren't all those of ours.
+///
+/// # Safety
+/// iterate_shared()'s @file; the caller is the mounter.
+unsafe fn list(file: *mut c::file, ctx: *mut c::dir_context, real: *mut c::file, others: bool) -> Result<(), Errno> {
+    unsafe {
+        let fs = fs_of((*file).f_inode);
+        let in_ram = fs.in_ram(lower_dentry(crate::os::file::File::from_raw(file).dentry()));
+        if (*ctx).pos >= 0 {
+            // its end is when it has no more to say
+            loop {
+                let (full, some) = if others && !in_ram {
+                    Batch::run(file, ctx, real)?
+                } else {
+                    let l = Listing::run(file, ctx, real, in_ram, 0)?;
+                    (l.full, l.some)
+                };
+                if full || in_ram {
+                    return Ok(());
+                }
+                if !some {
+                    break;
+                }
+            }
+            (*ctx).pos = RAM_POS | FIRST_POS;
+        }
+        let (Some(ram), Some(part)) = (&fs.ram, ram_dir((*file).f_inode)) else { return Ok(()) };
+        let open = &mut *(*file).private_data.cast::<Open>();
+        // another one, if it was removed and made again
+        if !open.ram.as_ref().is_some_and(|f| crate::os::file::File::from_raw(f.as_ptr()).dentry() == part.dentry()) {
+            open.ram = Some(lower::open(&ram.mnt, part.dentry(), c::O_RDONLY | c::O_DIRECTORY)?);
+        }
+        let real = open.ram.as_ref().expect("opened").as_ptr();
+        Listing::run(file, ctx, real, true, RAM_POS).map(|_| ())
+    }
+}
+
+/// A listing passed on, and how much of it was taken.
+#[repr(C)]
+struct Told {
+    ctx:  c::dir_context,
+    to:   *mut c::dir_context,
+    n:    i64,
+    full: bool,
+}
+
+impl Told {
+    unsafe extern "C" fn add(ctx: *mut c::dir_context, name: *const c_char, len: i32, pos: i64, ino: u64, ty: u32)
+        -> bool
+    {
+        // SAFETY: the head of one
+        unsafe {
+            let t = &mut *ctx.cast::<Told>();
+            (*t.to).pos = pos;
+            t.full = !(*t.to).actor.expect("a dir_context's actor")(t.to, name, len, pos, ino, ty);
+            t.n += !t.full as i64;
+            !t.full
+        }
+    }
+}
+
+/// All of a directory as it was when it was begun to be read, for a reader that takes
+/// it in parts.
+#[repr(C)]
+struct Rest {
+    ctx:   c::dir_context,
+    /// One after the other
+    names: Vec<u8, KVmalloc>,
+    each:  Vec<Kept, KVmalloc>,
+    err:   Option<Errno>,
+}
+
+struct Kept {
+    at:  usize,
+    len: usize,
+    ino: u64,
+    ty:  u32,
+}
+
+impl Rest {
+    unsafe extern "C" fn add(ctx: *mut c::dir_context, name: *const c_char, len: i32, _pos: i64, ino: u64, ty: u32)
+        -> bool
+    {
+        // SAFETY: the head of one
+        unsafe {
+            let all = &mut *ctx.cast::<Rest>();
+            let name = core::slice::from_raw_parts(name.cast::<u8>(), len as usize);
+            let at = all.names.len();
+            let added = name.iter().try_for_each(|c| all.names.push(*c)).and_then(|()| all.each.push(Kept { at, len: name.len(), ino, ty }));
+            all.err = added.err().map(Errno::from);
+            all.err.is_none()
+        }
+    }
+
+    /// What there is from @to's position on.
+    ///
+    /// # Safety
+    /// @to is a reader's.
+    unsafe fn tell(&self, to: *mut c::dir_context) {
+        unsafe {
+            let actor = (*to).actor.expect("a dir_context's actor");
+            let from = ((*to).pos & !REST_POS) as usize;
+            for (i, k) in self.each.iter().enumerate().skip(from) {
+                (*to).pos = REST_POS | i as i64;
+                if !actor(to, self.names[k.at..].as_ptr().cast(), k.len as i32, (*to).pos, k.ino, k.ty) {
+                    return;
+                }
+            }
+            (*to).pos = REST_POS | self.each.len().max(from) as i64;
         }
     }
 }
@@ -517,6 +646,8 @@ const SPARE: u64 = 16 << 20;
 /// negative, but for the few that are errors.
 const RAM_POS: i64 = i64::MIN;
 const POS: i64 = i64::MAX;
+/// Or in what's kept of it, a number then.
+const REST_POS: i64 = RAM_POS | 1 << 62;
 /// Where tmpfs's own names start, after "." and "..".
 const FIRST_POS: i64 = 2;
 
@@ -581,9 +712,10 @@ impl Listing {
     }
 }
 
-/// Some names of a directory below, with a queue: a file that was in it has the
-/// number that it had in RAM, and to know it takes a lookup, which can't be had
-/// while the directory below is being listed.
+/// Some names of a directory below, with a queue, or once a directory was moved: a
+/// file that was in the queue has the number that it had in RAM, and so has that
+/// directory, and to know it takes a lookup, which can't be had while the directory
+/// below is being listed.
 #[repr(C)]
 struct Batch {
     ctx:   c::dir_context,
@@ -631,7 +763,7 @@ impl Batch {
                 let name = &b.names[at..at + l.len];
                 at += l.len;
                 let ino = match name {
-                    b"." => l.ino,
+                    b"." => (*(*dentry).d_inode).i_ino as u64,
                     b".." => (*(*(*dentry).d_parent).d_inode).i_ino as u64,
                     _ => number(dentry, name, l),
                 };
@@ -679,7 +811,8 @@ impl Batch {
 /// @dir is held, and locked shared; the caller is the mounter.
 unsafe fn number(dir: *mut c::dentry, name: &[u8], l: &Listed) -> u64 {
     unsafe {
-        if l.ty != c::DT_REG && l.ty != c::DT_UNKNOWN {
+        let fs = fs_of((*dir).d_inode);
+        if l.ty != c::DT_REG && l.ty != c::DT_DIR && l.ty != c::DT_UNKNOWN {
             return l.ino;
         }
         let known = c::rust_pavo_cached_ino(dir, name.as_ptr().cast(), name.len() as u32);
@@ -689,6 +822,13 @@ unsafe fn number(dir: *mut c::dentry, name: &[u8], l: &Listed) -> u64 {
         // one that fails is said to be what it's below: stat(2) says why
         let below = lower::LowerRef::lookup(lower_dentry(dir), &crate::os::dentry::qstr(OsStr::from_bytes(name)));
         let Some(inode) = below.as_ref().ok().map(|b| b.inode()).filter(|i| !i.is_null()) else { return l.ino };
+        // a moved one is in memory, if its name isn't
+        if let Some(ours) = PavoInode::find(SuperBlock::from_raw((*(*dir).d_inode).i_sb), inode) {
+            return (*core::ptr::from_ref(&*ours).cast::<c::inode>()).i_ino as u64;
+        }
+        if fs.queue.is_none() {
+            return l.ino;
+        }
         match c::rust_pavo_ino(inode, core::ptr::null_mut()) {
             0    => l.ino,
             kept => kept,
