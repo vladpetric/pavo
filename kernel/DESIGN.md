@@ -463,6 +463,8 @@ gone below. What it took, each found by a run without it:
 - It writes a file from the pages it's in, by direct I/O, where the filesystem
   can: a copy in the page cache takes memory that there isn't, and ext4's
   writeback of a file's start, waiting for some, has the writer of its end wait.
+  So each small file is a write of its own, which ext4 would have merged: with 2 GB
+  left, 8 GB of 64 KiB files take 20.7 s to write, and 16.8 on ext4.
 - It's a realtime thread while it makes room, which can have half of what the
   kernel keeps back: ext4 takes memory for its maps of free blocks. PF_MEMALLOC,
   for all of it, isn't for filesystems: they ask for some with __GFP_NOFAIL.
