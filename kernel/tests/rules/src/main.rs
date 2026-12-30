@@ -7,6 +7,8 @@
 //! or, which of the paths on stdin, NUL after each and a "/" at a directory's
 //! end, a table ignores:
 //!     rules-check --table TABLE
+//! or a table once the directory FROM is TO:
+//!     rules-check --moved TABLE FROM TO
 
 #[path = "../../../src/bcachefs/pavo/rules.rs"]
 mod rules;
@@ -31,6 +33,15 @@ fn parse(text: &[u8]) -> (Vec<rules::Rule>, Vec<u32>, Vec<rules::Group>) {
 fn is_ignored(text: &[u8], path: &[u8], is_dir: bool) -> bool {
     let (rules, order, groups) = parse(text);
     Rules { text, rules: &rules, order: &order, groups: &groups }.ignored(path, is_dir)
+}
+
+fn move_dir(text: &[u8], from: &[u8], to: &[u8]) -> (Vec<u8>, bool) {
+    let (rules, order, groups) = parse(text);
+    let base = Rules { text, rules: &rules, order: &order, groups: &groups }.base_of_both(from, to);
+    let mut t = vec![];
+    let other = rules::moved(text, from, to, base, |p| Ok::<_, ()>(t.extend(p))).unwrap();
+    assert!(other || t == text);
+    (t, other)
 }
 
 struct Rng(u64);
@@ -94,6 +105,12 @@ fn main() {
                 std::io::stdout().write_all(&[p, b"\0"].concat()).unwrap();
             }
         }
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("--moved") {
+        let arg = |n| std::os::unix::ffi::OsStringExt::into_vec(std::env::args_os().nth(n).expect("TABLE FROM TO"));
+        let (table, from, to) = (std::fs::read(std::env::args().nth(2).unwrap()).unwrap(), arg(3), arg(4));
+        std::io::stdout().write_all(&move_dir(&table, &from, &to).0).unwrap();
         return;
     }
     let arg = |n, d| std::env::args().nth(n).map_or(d, |s: String| s.parse().expect("a number"));
@@ -200,9 +217,20 @@ fn repos() {
         assert_eq!(is_ignored(t, path.as_bytes(), is_dir), want, "{path}");
     }
     // moved, with what's in them
-    let mut t: Vec<u8> = vec![];
-    rules::moved(b"*.o\n@a/\n*.a\n@a/b/\n*.b\n@ab/\n*.c\n@a\n*.d\n", b"a", b"x/y", |p| Ok::<_, ()>(t.extend(p))).unwrap();
-    assert_eq!(t, b"*.o\n@x/y/\n*.a\n@x/y/b/\n*.b\n@ab/\n*.c\n@x/y\n*.d\n");
+    for (t, from, to, want) in [
+        ("*.o\n@a/\n*.a\n@a/b/\n*.b\n@ab/\n*.c\n@a\n*.d\n", "a", "x/y", "*.o\n@x/y/\n*.a\n@x/y/b/\n*.b\n@ab/\n*.c\n@x/y\n*.d\n"),
+        // and .gitignore files: the last then, and in the place of what was there
+        ("/a/x\n#/a/\n/a/x\n!/a/**/y\n#/a/b/\n/a/b/**/z\n#/ab/\n/ab/**/t\n#/c/\n/c/**/u\n=a/x\n", "a", "c",
+         "/a/x\n#/ab/\n/ab/**/t\n=a/x\n#/c/\n/c/x\n!/c/**/y\n#/c/b/\n/c/b/**/z\n"),
+        ("#/a*/\n/a\\*/x", "a*", "[b", "\n#/[b/\n/\\[b/x"),
+        // of its repository, not of another, nor in another
+        ("#/a/\n/a/x\n@r/\n#/a/\n/a/x\n@r/s/\n#/a/\n/a/x\n", "r/a", "r/b", "#/a/\n/a/x\n@r/\n#/b/\n/b/x\n@r/s/\n#/a/\n/a/x\n"),
+        ("@r/\n#/a/\n/a/x\n@r/s/\n*.o\n", "r/a", "r/s/a", "@r/\n#/a/\n/a/x\n@r/s/\n*.o\n"),
+        ("*.o\n#/a-b/\n/a-b/x\n# /a/\n", "a", "c", "*.o\n#/a-b/\n/a-b/x\n# /a/\n"),
+    ] {
+        let (is, other) = move_dir(t.as_bytes(), from.as_bytes(), to.as_bytes());
+        assert_eq!((String::from_utf8(is).unwrap().as_str(), other), (want, t != want), "{from} to {to} in {t:?}");
+    }
     // the root's no repository; and one there says so by itself
     for (t, path, want) in [("@a/\n*.o\n", "x.o", false), ("@a/\n*.o\n", "a/x.o", true), ("@a/\n*.o\n@\n*.c\n", "x.c", true),
                             ("@a/\n*.o\n@\n*.c\n", "a/x.c", false), ("\\@a\n", "@a", true), ("@a\n*.o\n", "a/b/x.o", true)] {

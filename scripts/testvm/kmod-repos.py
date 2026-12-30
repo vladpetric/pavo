@@ -4,7 +4,7 @@ side by side and in each other, is mounted, and each has its own rules; what one
 tracks is there after a crash, whatever those around it ignore. And they come, go
 and move while it's mounted. Stops at the first failure.
     kmod-repos.py [SECONDS] [TOOLS]          TOOLS: kernel/tools"""
-import fcntl, os, random, shutil, struct, subprocess, sys, tempfile, threading, time
+import errno, fcntl, os, random, shutil, struct, subprocess, sys, tempfile, threading, time
 
 here = os.path.dirname(os.path.abspath(__file__)); seconds = float(sys.argv[1]) if len(sys.argv) > 1 else 30
 tools = sys.argv[2] if len(sys.argv) > 2 else here; slow = float(os.environ.get("KMOD_SLOW", 1))
@@ -84,6 +84,24 @@ try:
     os.makedirs(M + "/deep/er"); os.rename(M + "/third", M + "/deep/er/r"); assert is_kept("deep/er/r", "N.c"); os.rename(M + "/deep", M + "/deeper"); assert is_kept("deeper/er/r", "N.c"); os.rename(M + "/deeper/er/r", M + "/second")
     put(M + "/second/e/.gitignore", b"*.q\n"); soon("one in a directory", lambda: is_kept("second/e", "N.q")); os.rename(M + "/second/e", M + "/second/g"); soon("that directory's rename", lambda: is_kept("second/g", "N.q"))
     os.mkdir(M + "/second/e"); assert not is_kept("second/e", "N.q")
+    # with what's in RAM by its rules: by rename(2), by git, to where others are weaker, and in place of an empty one that had some
+    G = M + "/second"; put(G + "/g/in/made.q", b"made"); put(G + "/g/src", b"s"); assert not below("second/g/in/made.q"); git(G, "add", "g"); at = "g"
+    put(G + "/h/.gitignore", b"!*.q\n"); put(G + "/i/.gitignore", b"*.z\n"); soon("others", lambda: is_kept("second/i", "N.z")); os.unlink(G + "/i/.gitignore"); soon("and none", lambda: not is_kept("second/i", "N.z"))
+    for to, how in [("g2", os.rename), ("h/g", os.rename), ("i", os.rename), ("j k*", lambda a, b: git(G, "add", "-A") + git(G, "mv", os.path.relpath(a, G), os.path.relpath(b, G)))]:
+        how(f"{G}/{at}", f"{G}/{to}"); assert get(f"{G}/{to}/in/made.q") == b"made" and is_kept("second/" + to, "N.q") and not is_kept("second/" + to, "N.z") and not below(f"second/{to}/in/made.q"), to
+        os.mkdir(f"{G}/{at}"); assert not is_kept("second/" + at, "N.q"), at; os.rmdir(f"{G}/{at}"); time.sleep(.5); soon("still", lambda: is_kept("second/" + to, "N.q")); assert slow > 2 or not below(f"second/{to}/in/made.q"), to; at = to
+    # while a table is being made, which would be too old: few get in, and those only have more written
+    late = 0
+    for k in range(30):
+        put(f"{G}/i/.gitignore", b"*.z%d\n" % k); time.sleep(r.random() * .1); os.rename(f"{G}/{at}", f"{G}/l{k}"); at = f"l{k}"; time.sleep(.4)
+        late += below(f"second/{at}/in/made.q"); os.unlink(f"{G}/{at}/in/made.q"); soon("still", lambda: is_kept("second/" + at, "N.q")); put(f"{G}/{at}/in/made.q", b"made")
+    assert late <= 3 or slow > 2, late; print(f"{late} of 30 written below for a rename while a table was made", flush=True)
+    # not by a rule that's for the name, nor to a name that no table can have
+    def refused(a, b):
+        try: os.rename(a, b)
+        except OSError as e: return e.errno == errno.EXDEV
+    put(G + "/.gitignore", b"*.c\n/p/o\n"); soon("one for a name", lambda: is_kept("second/p/o", "N")); put(G + "/p/o/x", b"made"); assert refused(G + "/p", G + "/q") and get(G + "/p/o/x") == b"made" and refused(G, M + "/new\n*") and get(G + "/p/o/x") == b"made"
+    put(G + "/.gitignore", b"*.c\n")
     # what the outer one tracks is, if the inner one ignores it
     put(M + "/one/was/t.log", b"tracked"); git(M + "/one", "add", "was/t.log"); put(M + "/one/was/.gitignore", b"*.log\n"); git(M + "/one/was", "init", "-q"); soon("one in what's tracked", lambda: is_kept("one/was", "N.log"))
     os.unlink(M + "/one/was/t.log"); put(M + "/one/was/t.log", b"again"); assert below("one/was/t.log")

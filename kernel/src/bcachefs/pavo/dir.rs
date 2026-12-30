@@ -262,7 +262,7 @@ unsafe fn move_name(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentry, flags
         // made there meanwhile
         let exchange = flags & c::RENAME_EXCHANGE != 0;
         let (mut shared, mut alone) = (None, None);
-        // the table that's right once a directory with repositories in it has moved
+        // the table that's right once a directory with rules in it has moved
         let mut then = None;
         let table: &Table = if is_dir || exchange && onto_dir {
             let alone = alone.insert(ram.table.write());

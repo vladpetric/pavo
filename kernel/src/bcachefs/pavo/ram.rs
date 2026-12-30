@@ -88,13 +88,18 @@ impl Table {
     }
 
     /// This one, once the directory @from is @to: None if no repository moves with
-    /// it. All other rules stay with the names they are for.
+    /// it, nor a .gitignore. All other rules stay with the names they are for. EXDEV if
+    /// a table can't say it.
     pub(super) fn moved(&self, from: &[u8], to: &[u8]) -> Result<Option<Table>, Errno> {
-        if !self.rules().has_repo(from) {
+        let base = self.rules().base_of_both(from, to);
+        if !moved(&self.text, from, to, base, |_| Ok::<_, Errno>(()))? {
             return Ok(None);
         }
+        if to.contains(&b'\n') {
+            return Err(Errno::EXDEV);
+        }
         let mut text = Vec::with_capacity_in(self.text.len(), KVmalloc)?;
-        moved(&self.text, from, to, |piece| piece.iter().try_for_each(|b| text.push(*b)))?;
+        moved(&self.text, from, to, base, |piece| piece.iter().try_for_each(|b| text.push(*b)))?;
         let mut t = Table::parse(text)?;
         t.renumber(self.number);
         Ok(Some(t))

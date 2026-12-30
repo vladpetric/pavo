@@ -14,6 +14,9 @@
 //!   root. What's in a repository is matched with its lines only, so not with
 //!   those of one that it's in; and it isn't ignored itself, nor are the
 //!   directories it's in. What's in none is matched with nothing.
+//! - `#/DIR/`: the lines after it, to the next such, or a `=` or `@`, are those of
+//!   the .gitignore in DIR of that repository, and go with it if it's renamed. All
+//!   else that begins with a `#` says nothing.
 //!
 //! A pattern that begins with a "=" is written "\=", and with a "@" "\@".
 
@@ -132,20 +135,117 @@ pub(super) fn parse_line(text: &[u8], pos: &mut usize, repo: &mut u32, number: u
     Some(Rule { literal: literal as u32, dir: dir as u32, tail: tail as u32, negated, dir_only, path, first, last, ..rule(start, end, kind) })
 }
 
+/// What's after @dir in @path, if that is it or in it: nothing, or from a slash
+/// or a line's end on.
+fn after<'a>(path: &'a [u8], dir: &[u8]) -> Option<&'a [u8]> {
+    path.strip_prefix(dir).filter(|rest| matches!(rest.first(), None | Some(b'/' | b'\n')))
+}
+
+/// Whether @c in a name is a wildcard in a pattern, if there's no "\" before it.
+fn is_wild(c: u8) -> bool {
+    matches!(c, b'*' | b'?' | b'[' | b'\\')
+}
+
+/// What's after @dir, a name, in @pattern, which has it escaped.
+fn after_escaped<'a>(mut pattern: &'a [u8], dir: &[u8]) -> Option<&'a [u8]> {
+    for c in dir {
+        if is_wild(*c) {
+            pattern = pattern.strip_prefix(b"\\")?;
+        }
+        pattern = pattern.strip_prefix(core::slice::from_ref(c))?;
+    }
+    Some(pattern)
+}
+
 /// @text, a table, as it is once the directory @from is @to: the repositories in it,
-/// or that it is, are there. A piece at a time, to @f.
-pub(super) fn moved<E>(text: &[u8], from: &[u8], to: &[u8], mut f: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
-    for line in text.split_inclusive(|c| *c == b'\n') {
-        match line.strip_prefix(b"@").and_then(|at| at.strip_prefix(from)) {
-            Some(rest) if matches!(rest.first(), None | Some(b'/' | b'\n')) => {
-                f(b"@")?;
-                f(to)?;
+/// or that it is, are there; and so are the rules of the .gitignore files in it, if
+/// both are in one repository, whose paths begin at @base. Those are its last then, as
+/// they're of the innermost directories that they are for. A piece at a time, to @f.
+/// Whether that's another table.
+pub(super) fn moved<E>(text: &[u8], from: &[u8], to: &[u8], base: Option<usize>, mut f: impl FnMut(&[u8]) -> Result<(), E>)
+    -> Result<bool, E>
+{
+    #[derive(PartialEq)]
+    enum Of { Others, Moved, Gone }
+
+    let mut other = false;
+    let mut left = text;
+    while !left.is_empty() {
+        // of one repository
+        let next = left.windows(2).position(|c| c == b"\n@").map_or(left.len(), |at| at + 1);
+        let (mut lines, rest) = left.split_at(next);
+        left = rest;
+        let mut repo: &[u8] = b"";
+        if let Some(at) = lines.strip_prefix(b"@") {
+            let end = at.iter().position(|c| *c == b'\n').map_or(at.len(), |end| end + 1);
+            repo = at[..end].strip_suffix(b"\n").unwrap_or(&at[..end]);
+            repo = repo.strip_suffix(b"/").unwrap_or(repo);
+            f(b"@")?;
+            match after(&at[..end], from) {
+                Some(rest) => {
+                    other = true;
+                    f(to)?;
+                    f(rest)?;
+                }
+                None => f(&at[..end])?,
+            }
+            lines = &at[end..];
+        }
+
+        let base = base.filter(|base| *repo == from[..base.saturating_sub(1)]);
+        let Some((from, to)) = base.map(|base| (&from[base..], &to[base..])) else {
+            f(lines)?;
+            continue;
+        };
+        let mut any = false;
+        for moving in [false, true] {
+            if moving && !any {
+                break;
+            }
+            if moving && !lines.ends_with(b"\n") {
+                f(b"\n")?;
+            }
+            let mut of = Of::Others;
+            for line in lines.split_inclusive(|c| *c == b'\n') {
+                let dir = line.strip_prefix(b"#/");
+                if let Some(dir) = dir {
+                    // what was at @to is gone, if its rules aren't yet
+                    of = if after(dir, from).is_some() { Of::Moved } else if after(dir, to).is_some() { Of::Gone } else { Of::Others };
+                    any |= of == Of::Moved;
+                    other |= of != Of::Others;
+                } else if line[0] == b'=' {
+                    of = Of::Others;
+                }
+                if !moving && of == Of::Others {
+                    f(line)?;
+                }
+                if !moving || of != Of::Moved {
+                    continue;
+                }
+                if let Some(rest) = dir.and_then(|dir| after(dir, from)) {
+                    f(b"#/")?;
+                    f(to)?;
+                    f(rest)?;
+                    continue;
+                }
+                let (not, pattern) = line.split_at(line.starts_with(b"!") as usize);
+                let Some(rest) = pattern.strip_prefix(b"/").and_then(|p| after_escaped(p, from)) else {
+                    f(line)?;
+                    continue;
+                };
+                f(not)?;
+                f(b"/")?;
+                for c in to {
+                    if is_wild(*c) {
+                        f(b"\\")?;
+                    }
+                    f(core::slice::from_ref(c))?;
+                }
                 f(rest)?;
             }
-            _ => f(line)?,
         }
     }
-    Ok(())
+    Ok(other)
 }
 
 /// @order, as long as @rules, made the order that a table finds them in: by
@@ -312,6 +412,13 @@ impl Rules<'_> {
             end = dir[..end].iter().rposition(|c| *c == b'/').unwrap_or(0);
         }
         (0, 0)
+    }
+
+    /// Where paths begin in the repository that both @from and @to are in, or that
+    /// what's at them is: None if that's not the same one.
+    pub(super) fn base_of_both(&self, from: &[u8], to: &[u8]) -> Option<usize> {
+        let of = |path: &[u8]| self.repo_of(&path[..path.iter().rposition(|c| *c == b'/').unwrap_or(0)]);
+        (of(from).0 == of(to).0).then(|| of(from).1)
     }
 
     /// Those that names in the directory @dir are matched with. None if there are

@@ -191,13 +191,15 @@ class Tree:
             excludes = os.path.join(self.path(repo.at), excludes)
             repo.reads[excludes] = stamp(excludes)
             # weakest first, and a directory's before those below it
-            out = [at_root(l, b"") for p in (excludes, exclude) for l in lines_of(p) or []]
+            out = [l for l in (at_root(l, b"") for p in (excludes, exclude) for l in lines_of(p) or []) if not l.startswith(b"#")]
             for where in sorted(repo.ignores, key=lambda d: d.split(b"/") if d else []):
-                out += [at_root(l, where) for l in repo.ignores[where]]
+                lines = [l for l in (at_root(l, where) for l in repo.ignores[where]) if l and not l.startswith(b"#")]
+                # whose they are, for a rename of it to take them along
+                out += [b"#/" + where + b"/"] * bool(where and lines) + lines
             tracked = [p for p in self.git(repo, "ls-files", "-z", "-i", "-c", "--exclude-standard").split(b"\0") if p]
             if any(b"\n" in p for p in tracked) or any(b"\n" in d for d in repo.ignores):
                 raise ValueError("a name has a newline in it")
-            repo.rules = b"".join(l + b"\n" for l in out if l and not l.startswith(b"#")) + b"".join(b"=" + p + b"\n" for p in tracked)
+            repo.rules = b"".join(l + b"\n" for l in out if l) + b"".join(b"=" + p + b"\n" for p in tracked)
         except (OSError, ValueError, subprocess.CalledProcessError) as e:
             repo.wrong = (e.stderr.decode(errors="replace").strip() if isinstance(e, subprocess.CalledProcessError) else "") or str(e)
 

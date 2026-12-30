@@ -320,8 +320,15 @@ one had the work in a clone at `vendor/dep` in RAM only, and a crash lost it.
   some 0.1 s.
 - **A rename** of a directory with repositories in it takes their parts along, in the
   module, under the table's lock: so what they have in RAM goes too, and nothing is
-  copied. It was EXDEV, and mv(1) copied all of it. For a directory with a .gitignore in
-  it, but no .git, it still is, if something ignored by that is in RAM.
+  copied. It was EXDEV, and mv(1) copied all of it.
+- **So do a .gitignore's rules** with a directory that it's in, or in one of that, if it
+  stays in its repository: a table says whose rules are whose, by a comment before them.
+  They're the last ones then, as git goes by the innermost. git mv failed without that,
+  as it doesn't copy. If what's in RAM is ignored by a rule further up that has the
+  directory's name in it, it's EXDEV still, and so is a new name with a newline.
+- `pavo-rules` may be making a table while a directory is renamed. That one has its rules
+  where they were, and what's in RAM by them would go below, which costs a write and no
+  more. So it looks for renames once more just before it gives a table to the mount.
 - A name with a newline in it can't be in a table: a repository with one that matters has
   nothing ignored.
 
@@ -577,7 +584,8 @@ it set aside, and PAVO's worker couldn't have it. Ext4 alone does with as much t
 Booted with `kho=off`, so with none set aside, nobody was killed in 3 rounds of 3, and
 the build from before these changes still had it killed. The save took 15 to 30 minutes
 there, and the kernel logs that its task is blocked meanwhile: it waits while the worker
-makes room.
+makes room. That's the debug kernel: on the normal one the same test's unmount, of
+12.8 GB, takes 17 to 21 s, and nothing is logged.
 
 A large file that's written through a mapping stays in RAM while it's mapped,
 unless it had more than 64 MiB of holes when it got its size, as a linker's has.

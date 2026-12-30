@@ -52,6 +52,7 @@ class Mount:
         self.paths = set()      # what's changed since that was
         self.outside = {}       # a repository: files of its outside, or awaited, and how they were
         self.said = {}
+        self.again = 0          # how often in a row a table was too old once made
 
     def due(self):
         """The repositories of which what the module can't tell of has changed."""
@@ -63,8 +64,13 @@ class Mount:
         self.outside = {r.at: {p: was for p, was in r.reads.items() if r.wrong or not os.path.realpath(p).startswith(top)}
                         for r in self.tree.repos.values()}
 
-    def update(self, at, outside):
-        """The mount's table is what it should be, or this is tried again."""
+    def renamed(self):
+        """Whether a directory has been, as far as is told of since the last update."""
+        return any(p and b".git" not in (parts := p.split(b"/")) and parts[-1] != b".gitignore" for p in self.paths)
+
+    def update(self, at, outside, look):
+        """The mount's table is what it should be, or this is tried again. LOOK reads
+        what's told of meanwhile."""
         paths, self.paths = self.paths, set()
         try:
             if self.tree is None or b"" in paths:
@@ -81,6 +87,13 @@ class Mount:
             if table == self.table:
                 self.retry = 0.0
                 return
+            # The module has taken a directory's rules along with it, and this table
+            # would have them where they were: what's in RAM by them would go below
+            look()
+            if self.renamed() and self.again < 3:
+                self.again += 1
+                return
+            self.again = 0
             path = f"{RUN}/{self.dev.replace(':', '-')}.rules"
             with open(path, "wb") as f:
                 f.write(table)
@@ -176,7 +189,7 @@ def main():
                 fcntl.flock(updating, fcntl.LOCK_EX)
                 # it may have been a new one, which mount.pavofs wasn't done with
                 if mountpoint(dev) == at and os.path.exists(auto):
-                    m.update(at, outside)
+                    m.update(at, outside, lambda: changes.read(mounts))
                 fcntl.flock(updating, fcntl.LOCK_UN)
         poll.poll(1000)
 

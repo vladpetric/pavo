@@ -52,7 +52,7 @@ def step():
         if not to.startswith(d + "/") and not os.path.lexists(to): os.rename(d, to); return [rel(d), rel(to)]
     return []
 
-asked = ignored = tables = nested = 0
+asked = ignored = tables = nested = moves = differ = 0
 try:
     for n in range(rounds):
         os.mkdir(T)
@@ -63,6 +63,14 @@ try:
             ps = [p for _ in range(r.randrange(1, 4)) for p in step()]; tree.changed({os.fsencode("" if p == "." else p) for p in ps})
             got, want = tree.table(), ir.Tree(T).table(); tables += 1
             assert got == want, (n, k, ps, got.decode(), want.decode())
+            # a directory's rename in one repository: the module does with the table it has
+            d = r.choice(dirs()); to = f"{r.choice(dirs())}/{r.choice(names)}{r.randrange(100)}"; R = own(os.path.dirname(d))
+            if d == T or not R or not is_repo(R) or own(os.path.dirname(to)) != R or to.startswith(d + "/") or os.path.lexists(to) or any(os.path.lexists(p + "/.git") for p, _, _ in os.walk(d)): continue
+            a, b = os.path.relpath(d, T), os.path.relpath(to, T); open(home + "/was", "wb").write(got); open(home + "/moved", "wb").write(subprocess.run([check, "--moved", home + "/was", a, b], capture_output=True, check=True).stdout)
+            os.rename(d, to); tree.changed({os.fsencode(a), os.fsencode(b)}); open(home + "/now", "wb").write(tree.table())
+            asks = "".join(f"{b}/{p}{e}\0" for p in ("", *(os.path.relpath(p, to) + "/" for p, _, _ in os.walk(to))) for e in ("a", "a/", "out/", "x y/", "b/x.c", *(n + e for n in ("keep", "a") for e in exts))).encode()
+            says = [subprocess.run([check, "--table", f"{home}/{t}"], input=asks, capture_output=True, check=True).stdout for t in ("moved", "now", "was")]
+            assert says[0] == says[1], (n, k, a, b, open(home + "/was").read(), open(home + "/moved").read(), open(home + "/now").read()); moves += 1; differ += says[1] != says[2]
         # by git, in each file's own repository; one that isn't yet has nothing ignored
         fs, table = files(), T + ".table"; ds = [d for d in dirs() if d != T]; open(table, "wb").write(tree.table()); wants = {}; tracked = set()
         for R in {own(d) for d in dirs()} - {None}:
@@ -81,5 +89,5 @@ try:
         want = {p for p in wants if p not in kept}
         assert ours == want, (n, "only ours", sorted(ours - want), "only git's", sorted(want - ours), open(table).read())
         asked += len(fs + ds); ignored += len(want); shutil.rmtree(T)
-    print(f"{asked} paths, {ignored} ignored; {nested} repositories in others; {tables} tables by changes: ok")
+    print(f"{asked} paths, {ignored} ignored; {nested} repositories in others; {tables} tables by changes; {moves} renames, {differ} with rules that went along: ok")
 finally: shutil.rmtree(home, ignore_errors=True)
