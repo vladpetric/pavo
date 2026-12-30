@@ -54,6 +54,38 @@ for size in 2G 4M; do
     refused busy umount "$M"; echo y > "$M/out/b"; want=$(state "$M")
     exec 7> "$M/out/open"; refused busy umount "$M"; echo z >&7; exec 7>&-; want=$(state "$M")
     umount -l "$M"; kill $s; wait $s 2> /dev/null || true; same "$L" "after umount -l"
-    rm /sbin/umount.pavofs; umount "$L"; e2fsck -fn "$D/img" > "$D/fsck" 2>&1 || { cat "$D/fsck"; exit 1; }
+    rm /sbin/umount.pavofs
+
+    # killed while it saves many: nothing has changed, and it can again
+    start; python3 - "$M/out/many" <<'PY'
+import os, sys
+for d in range(20):
+    os.makedirs(f"{sys.argv[1]}/{d}")
+    for i in range(1000):
+        with open(f"{sys.argv[1]}/{d}/{i}", "wb") as f: f.write(b"%d %d " % (d, i) * (i % 700))
+PY
+    want=$(state "$M")
+    mount -i -o remount,ro "$M" & s=$! # the helper would go on without its parent
+    until [[ -e $L/.pavo/spill ]] || ! kill -0 $s 2> /dev/null; do :; done
+    kill -9 $s 2> /dev/null || true; rc=0; wait $s 2> /dev/null || rc=$?
+    [[ $rc = 137 ]] || { echo "killed too late: $rc" >&2; exit 1; }
+    [[ ! -e $L/.pavo ]]; echo w > "$M/out/many/w"; rm "$M/out/many/w"; touch -d @1 "$M/out/many"; want=$(state "$M")
+    umount "$M"; same "$L" "saved after one that was killed"; rm -r "$L/out"
+
+    # the disk full in the middle of files, in an unmount that can't be refused:
+    # some are lost, and those there are whole. Without delayed allocation, with
+    # which ext4 itself leaves zeros in files then
+    umount "$L"; mount -o loop,nodelalloc "$D/img" "$L"; start
+    mkdir -p "$M/out/deep"; for i in {1..40}; do head -c $((3000000 + i)) /dev/urandom | tee "$M/src/part$i.o" > "$M/out/deep/$i"; done
+    sums=$(cd "$M"; sha256sum src/part*.o out/deep/*)
+    fallocate -l $(($(df --output=avail -B1 "$L" | tail -1) - (50 << 20))) "$L/ballast"
+    umount -i "$M"; [[ ! -e $L/.pavo ]]; there=0
+    while read -r sum file; do
+        [[ -e $L/$file ]] || continue
+        there=$((there + 1)); [[ $(sha256sum < "$L/$file") == "$sum "* ]] || { echo "$file: part of it, on a full disk" >&2; exit 1; }
+    done <<< "$sums"
+    # with little RAM they're below already, but for their names
+    [[ $there -gt 0 && ( $there -lt 80 || $size = 4M ) ]] || { echo "$there of 80 there, on a full disk" >&2; exit 1; }
+    umount "$L"; e2fsck -fn "$D/img" > "$D/fsck" 2>&1 || { cat "$D/fsck"; exit 1; }
     echo "size=$size ok"
 done

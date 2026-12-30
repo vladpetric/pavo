@@ -700,10 +700,104 @@ static bool pavo_is_worker(void)
 	return pavo_worker && current == pavo_worker->task;
 }
 
+/* pavo/spill.rs's: several threads at what one waits for */
+struct pavo_hand {
+	struct work_struct	work;
+	void			(*fn)(void *);
+	void			*arg;
+	struct task_struct	*whose;
+};
+
+static void pavo_hand_work(struct work_struct *work)
+{
+	struct pavo_hand *h = container_of(work, struct pavo_hand, work);
+
+	h->fn(h->arg);
+}
+
+/* Who the current task works for: itself, or who waits for it */
+static struct task_struct *pavo_whose(void)
+{
+	struct work_struct *work = current_work();
+
+	return work && work->func == pavo_hand_work ? container_of(work, struct pavo_hand, work)->whose : current;
+}
+
+/*
+ * @fn called by the current task, and by up to @most others meanwhile: it returns
+ * when there's nothing left to be done. One that hasn't begun by then never does,
+ * so it isn't waited for: without memory there may be no thread for it.
+ */
+void rust_pavo_hands(void (*fn)(void *), void *arg, unsigned int most)
+{
+	unsigned int n = min(most, num_online_cpus()), i;
+	struct pavo_hand *hands = NULL;
+
+	n = n ? n - 1 : 0;
+	if (n)
+		hands = kcalloc(n, sizeof(*hands), GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN);
+	for (i = 0; hands && i < n; i++) {
+		hands[i].fn = fn;
+		hands[i].arg = arg;
+		hands[i].whose = current;
+		INIT_WORK(&hands[i].work, pavo_hand_work);
+		queue_work(system_dfl_wq, &hands[i].work);
+	}
+	fn(arg);
+	for (i = 0; hands && i < n; i++)
+		cancel_work_sync(&hands[i].work);
+	kfree(hands);
+}
+
+/* What's to be written on @sb given to the disk by another thread, when it's asked to */
+struct pavo_writer {
+	struct work_struct	work;
+	struct super_block	*sb;
+};
+
+static void pavo_writer_work(struct work_struct *work)
+{
+	/* it waits till the disk has been given it */
+	try_to_writeback_inodes_sb(container_of(work, struct pavo_writer, work)->sb, WB_REASON_SYNC);
+}
+
+/* NULL if there's no memory. @sb stays till it's freed. */
+struct pavo_writer *rust_pavo_writer_new(struct super_block *sb)
+{
+	struct pavo_writer *w = kzalloc(sizeof(*w), GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN);
+
+	if (w) {
+		w->sb = sb;
+		INIT_WORK(&w->work, pavo_writer_work);
+	}
+	return w;
+}
+
+void rust_pavo_writer_go(struct pavo_writer *w)
+{
+	if (w)
+		queue_work(system_dfl_wq, &w->work);
+}
+
+/* Waits for what it has begun */
+void rust_pavo_writer_free(struct pavo_writer *w)
+{
+	if (!w)
+		return;
+	cancel_work_sync(&w->work);
+	kfree(w);
+}
+
+/* Whether who waits for this has been killed */
+bool rust_pavo_killed(void)
+{
+	return fatal_signal_pending(pavo_whose());
+}
+
 /* It's the worker, or who keeps it from its work: there's no room till they get on */
 static bool pavo_is_first(void)
 {
-	return pavo_is_worker() || READ_ONCE(pavo_holder) == current;
+	return pavo_is_worker() || READ_ONCE(pavo_holder) == pavo_whose();
 }
 
 /*

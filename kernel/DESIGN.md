@@ -157,7 +157,12 @@ tmpfs brings the page cache, swap, and a size limit.
   walk through the tmpfs, so that a file costs nothing until then.
 - **Unmount** copies what is in RAM to `.pavo/spill`, syncs, and renames each
   name into place, so that a crash meanwhile leaves no half file. `nospill`
-  skips it.
+  skips it. Four threads copy, a directory's files at a time, while another has
+  those before written: with one, and all written in the end, 100,000 files of
+  3.2 GB took 6.0 s to save, and now 1.9 (VM 2, 3 rounds; more threads are no
+  faster). No thread is waited for that hasn't begun, as without memory it may
+  not; and if there's little, the worker is let go on before the writes are
+  waited for, as they may need what it frees.
 - **An unmount can't fail**, so files that the disk has no room for would be
   lost. A remount read-only can: it does all of that but the renames, or fails
   and changes nothing, and the unmount after it only renames. `umount.pavofs`
@@ -219,7 +224,8 @@ Tests: `kernel/tests/rules` (the table against `git check-ignore`),
 `kmod-ram.sh`, `kmod-spill.sh`, `kmod-pjd.sh none|ram|mixed`, `kmod-race.py`, and
 `kmod-spill-crash.sh`: 100 crashes in an unmount, no file damaged, which without
 the sync some are within 13; `kmod-open.py` (files opened with none below, and
-ACLs), `kmod-mapped.py` (mapped while moved), `kmod-overflow.py`, `kmod-save.sh` (an unmount with no room below).
+ACLs), `kmod-mapped.py` (mapped while moved), `kmod-overflow.py`, `kmod-save.sh` (an unmount with
+no room below, or for half a file, and a save that's killed).
 
 ## Step 2, measured
 

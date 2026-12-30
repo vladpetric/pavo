@@ -545,6 +545,36 @@ pub fn on_worker<F: Fn() + Sync>(f: F) {
     unsafe { c::rust_call_on_worker(Some(call::<F>), core::ptr::from_ref(&f).cast_mut().cast()) }
 }
 
+/// Has what's written on a filesystem given to its disk, by a thread of its own: it
+/// waits for that when it's dropped, and not before.
+pub struct Writer<'a>(*mut c::pavo_writer, PhantomData<&'a LowerMnt>);
+
+impl<'a> Writer<'a> {
+    pub fn new(mnt: &'a LowerMnt) -> Self {
+        Writer(unsafe { c::rust_pavo_writer_new(mnt.sb()) }, PhantomData)
+    }
+
+    /// What there is now, unless it's at it.
+    pub fn go(&self) {
+        unsafe { c::rust_pavo_writer_go(self.0) }
+    }
+}
+
+impl Drop for Writer<'_> {
+    fn drop(&mut self) {
+        unsafe { c::rust_pavo_writer_free(self.0) }
+    }
+}
+
+/// @f, run by this thread and by up to @most others at once, till all of them
+/// have returned. Each takes its share of what there is to do.
+pub fn many_hands<F: Fn() + Sync>(most: usize, f: F) {
+    unsafe extern "C" fn call<F: Fn()>(f: *mut core::ffi::c_void) {
+        unsafe { (*f.cast::<F>())() }
+    }
+    unsafe { c::rust_pavo_hands(Some(call::<F>), core::ptr::from_ref(&f).cast_mut().cast(), most as u32) }
+}
+
 // ── Names ────────────────────────────────────────────────────────────────
 
 /// A name about to be made in a directory below, which is locked: negative,

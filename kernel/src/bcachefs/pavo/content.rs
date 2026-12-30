@@ -366,17 +366,30 @@ pub(super) unsafe fn copy(mnt: &LowerMnt, from: *mut c::dentry, ours: *mut c::in
 {
     unsafe {
         let _mounter = to.as_mounter();
+        let new = lower::tmpfile_in(to, near.unwrap_or(to.root()))?;
+        Ok((copy_to(mnt, from, ours, to, &new)?, new))
+    }
+}
+
+/// copy(), to @new, a file on @to that nobody else uses and has nothing in it:
+/// what was read, open.
+///
+/// # Safety
+/// copy()'s; the caller has the mounter's credentials.
+pub(super) unsafe fn copy_to(mnt: &LowerMnt, from: *mut c::dentry, ours: *mut c::inode, to: &LowerMnt, new: &LowerFile)
+    -> Result<LowerFile, Errno>
+{
+    unsafe {
         // an object's data may be moved meanwhile, by another of its files; its own
         // isn't, as it's locked
         let _reading = Reading::start();
         let data = if ours.is_null() { None } else { share::object(ours) }.map_or(from, |o| o.dentry());
         let old = lower::open(mnt, data, c::O_RDWR | c::O_LARGEFILE | c::O_NOATIME)?;
-        let new = lower::tmpfile_in(to, near.unwrap_or(to.root()))?;
 
         let size = c::i_size_read((*from).d_inode);
         copy_data(old.as_ptr(), new.as_ptr(), size)?;
         copy_meta(from, to, crate::os::file::File::from_raw(new.as_ptr()).dentry(), Some(size))?;
-        Ok((old, new))
+        Ok(old)
     }
 }
 
@@ -411,7 +424,7 @@ pub(super) unsafe fn copy_data(old: *mut c::file, new: *mut c::file, size: i64) 
                 }
                 pos += n as i64;
                 c::rust_pavo_got_on();
-                if c::rust_fatal_signal_pending() {
+                if c::rust_pavo_killed() {
                     return Err(Errno::EINTR);
                 }
             }

@@ -15,21 +15,40 @@
 //! does. umount.pavofs does so.
 
 use core::ptr::NonNull;
-use core::sync::atomic::Ordering::*;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering::*};
 
 use crate::c;
 use crate::os::dentry::qstr;
-use crate::os::lower::{self, Creating, LowerMnt, LowerRef};
+use crate::os::lower::{self, Creating, LowerMnt, LowerRef, Writer};
 use crate::os::super_block::SuperBlock;
 use crate::posix::mode::umode_t;
 use crate::util::alloc::Vec;
-use crate::util::errno::Errno;
+use crate::util::errno::{errptr_to_result, Errno};
 use crate::util::os_str::{OsStr, OsStrExt};
 
 use super::content::{self, copy_meta};
 use super::inode::{content_slot, PavoInode};
 use super::ram::{names, warn, Name, Ram};
 use super::{share, PavoFs};
+
+/// Files are copied by several threads at once, as one is slower than most disks:
+/// this many files at a time, or bytes, and by this many
+const BATCH: usize = 2048;
+const BATCH_BYTES: i64 = 512 << 20;
+const HANDS: usize = 4;
+/// Of one directory, those that one of them takes at a time
+const RUN: usize = 128;
+
+/// A file to be copied: @from to @dir as @to
+struct File {
+    from: LowerRef,
+    dir:  LowerRef,
+    to:   Vec<u8>,
+    /// The job that it's all of, not just part of a tree
+    job:  Option<usize>,
+    /// The copy, held, or an error: what c::ERR_PTR makes of it
+    made: AtomicPtr<c::dentry>,
+}
 
 struct Spill<'a> {
     sb:    &'a SuperBlock<PavoFs>,
@@ -40,9 +59,17 @@ struct Spill<'a> {
     /// Directories copied, whose times what's put in them changes: outer ones
     /// first
     dirs:  Vec<(LowerRef, LowerRef)>,
+    /// Files to copy, of @bytes
+    files: Vec<File>,
+    bytes: i64,
+    jobs:  Vec<Job>,
+    /// None once it's to be waited for
+    writer: Option<Writer<'a>>,
     failed: usize,
     /// The first's reason
     why:    Option<Errno>,
+    /// A file that couldn't be copied couldn't be removed either
+    half:   AtomicBool,
     /// To give up when there's little memory, for room to be made
     yields: bool,
     /// That's what it did
@@ -52,9 +79,12 @@ struct Spill<'a> {
 /// What's in RAM, copied to .pavo/spill, and on disk: only the names are left
 /// to be given.
 pub(super) struct Staged {
-    /// The directory below, the stage, what's in it, and its name-to-be
-    jobs: Vec<(NonNull<c::dentry>, LowerRef, LowerRef, Vec<u8>)>,
+    /// The directory below, the stage, what's in it, unless that failed, and its
+    /// name-to-be
+    jobs: Vec<Job>,
 }
+
+type Job = (NonNull<c::dentry>, LowerRef, Option<LowerRef>, Vec<u8>);
 
 // SAFETY: dentries, held by it or by the inodes that the Ram keeps
 unsafe impl Send for Staged {}
@@ -97,6 +127,7 @@ pub(super) fn save(sb: &SuperBlock<PavoFs>, ram: &Ram) -> Result<(), Errno> {
         s.yields = yields;
         let staged = s.copy(ram).and_then(|staged| s.why.map_or(Ok(staged), Err));
         let gave_up = s.gave_up;
+        let writer = s.writer.take();
         // the first copies of linked files, held
         drop(s);
         match staged {
@@ -117,6 +148,8 @@ pub(super) fn save(sb: &SuperBlock<PavoFs>, ram: &Ram) -> Result<(), Errno> {
         drop(paused);
         let made = share::make_way();
         drop(share::pause());
+        // it may have needed that room
+        drop(writer);
         undo(sb, ram);
         made?;
         paused = share::pause();
@@ -154,7 +187,11 @@ pub(super) fn clean(lower: &LowerMnt) -> Result<(), Errno> {
 
 impl<'a> Spill<'a> {
     fn new(sb: &'a SuperBlock<PavoFs>, ram: &'a Ram) -> Self {
-        Spill { sb, ram: &ram.mnt, lower: &sb.data().lower, links: Vec::new(), dirs: Vec::new(), failed: 0, why: None, yields: false, gave_up: false }
+        let lower = &sb.data().lower;
+        Spill {
+            sb, ram: &ram.mnt, lower, links: Vec::new(), dirs: Vec::new(), files: Vec::new(), bytes: 0, jobs: Vec::new(),
+            writer: Some(Writer::new(lower)), failed: 0, why: None, half: AtomicBool::new(false), yields: false, gave_up: false,
+        }
     }
 
     fn fail(&mut self, e: Errno) {
@@ -163,16 +200,17 @@ impl<'a> Spill<'a> {
     }
 
     /// EAGAIN if it's to give up, or has: from then on it takes no memory,
-    /// which there's none of till the worker is let go on.
+    /// which there's none of till the worker is let go on. EINTR if it's killed.
     fn go_on(&mut self) -> Result<(), Errno> {
+        if unsafe { c::rust_pavo_killed() } {
+            return Err(Errno::EINTR);
+        }
         self.gave_up = self.gave_up || self.yields && unsafe { c::rust_pavo_wanted() };
         if self.gave_up { Err(Errno::EAGAIN) } else { Ok(()) }
     }
 
     /// All of it copied, and synced.
     fn copy(&mut self, ram: &Ram) -> Result<Staged, Errno> {
-        // our inodes hold both dentries of each till release()
-        let mut jobs: Vec<(NonNull<c::dentry>, LowerRef, LowerRef, Vec<u8>)> = Vec::new();
         let mut stage = None;
         for (dir, below) in ram.dirs()?.iter() {
             self.go_on()?;
@@ -183,30 +221,85 @@ impl<'a> Spill<'a> {
                     None => stage.insert(self.stage()?),
                 };
                 let mut tmp = Name::new();
-                tmp.number("", jobs.len() as u64)?;
+                tmp.number("", self.jobs.len() as u64)?;
                 let copied = unsafe {
                     LowerRef::cached(dir.as_ptr(), &name(&e.name)).and_then(|from| from.ok_or(Errno::ENOENT))
-                        .and_then(|from| self.tree(from, stage, tmp.as_os_str().as_bytes()))
+                        .and_then(|from| self.tree(from, stage, tmp.as_os_str().as_bytes(), self.jobs.len()))
                 };
                 match copied {
                     Ok(new) => {
                         let stage = unsafe { LowerRef::get(stage.as_ptr()) };
-                        jobs.push((*below, stage, new, e.name))?
+                        // our inodes hold both dentries of each till release()
+                        self.jobs.push((*below, stage, new, e.name))?
                     }
                     Err(e) => self.fail(e),
                 }
+                self.copy_files(false)?;
             }
         }
+        self.copy_files(true)?;
 
         while let Some((from, new)) = self.dirs.pop() {
             if let Err(e) = unsafe { copy_meta(from.as_ptr(), self.lower, new.as_ptr(), None) } {
                 self.fail(e);
             }
         }
+        if self.half.load(Relaxed) {
+            return Err(self.why.unwrap_or(Errno::EIO));
+        }
         if stage.is_some() {
             self.lower.sync()?;
         }
-        Ok(Staged { jobs })
+        Ok(Staged { jobs: core::mem::take(&mut self.jobs) })
+    }
+
+    /// The files that have been put off copied, if there are enough of them, or
+    /// @all. An error if that's the end of it: else what fails is left out.
+    fn copy_files(&mut self, all: bool) -> Result<(), Errno> {
+        if self.files.is_empty() || !all && self.files.len() < BATCH && self.bytes < BATCH_BYTES {
+            return Ok(());
+        }
+        let files = core::mem::take(&mut self.files);
+        self.bytes = 0;
+        let next = AtomicUsize::new(0);
+        let gave_up = AtomicBool::new(false);
+        let (yields, sb, ram, lower, half) = (self.yields, self.sb, self.ram, self.lower, &self.half);
+        lower::many_hands(HANDS, || {
+            let _mounter = lower.as_mounter();
+            // those of one directory, as making a file locks it
+            let run = |at: usize| {
+                let dir = files.get(at)?.dir.as_ptr();
+                Some(at + files[at..].iter().take(RUN).take_while(|f| f.dir.as_ptr() == dir).count())
+            };
+            while let Ok(at) = next.fetch_update(Relaxed, Relaxed, run) {
+                for f in &files[at..run(at).unwrap_or(at)] {
+                    if unsafe { c::rust_pavo_killed() } {
+                        return;
+                    }
+                    if gave_up.load(Relaxed) || yields && unsafe { c::rust_pavo_wanted() } {
+                        gave_up.store(true, Relaxed);
+                        return;
+                    }
+                    let made = unsafe { copy_file(sb, ram, lower, f, half) }.map_or_else(|e| e.err_ptr(), LowerRef::into_raw);
+                    f.made.store(made, Release);
+                }
+            }
+        });
+        for f in files {
+            let Some(made) = NonNull::new(f.made.load(Acquire)) else { continue };
+            match (errptr_to_result(made).map(|d| unsafe { LowerRef::adopt(d) }), f.job) {
+                (Ok(made), Some(job)) => self.jobs[job].2 = Some(made),
+                (Ok(_), None) => {}
+                (Err(e), _)   => self.fail(e),
+            }
+        }
+        self.gave_up |= gave_up.load(Relaxed);
+        self.go_on()?;
+        // while others are copied: or all would wait for the disk in the end
+        if !all {
+            self.writer.iter().for_each(Writer::go);
+        }
+        Ok(())
     }
 
     /// The memory of all that copy() has copied: it's on disk, and only its names
@@ -253,6 +346,7 @@ impl<'a> Spill<'a> {
             times.push((*below, lower::later(mtime(below), mtime(dir))))?;
         }
         for (below, stage, new, to) in staged.jobs.iter() {
+            let Some(new) = new else { continue };
             let moved = unsafe {
                 lower::rename(self.lower, stage.as_ptr(), new.as_ptr(), below.as_ptr(), &name(to), c::RENAME_NOREPLACE)
             };
@@ -284,14 +378,14 @@ impl<'a> Spill<'a> {
         }
     }
 
-    /// @from, with all that's in it, copied to @dir as @to. What fails in it
-    /// is left out.
-    unsafe fn tree(&mut self, from: LowerRef, dir: &LowerRef, to: &[u8]) -> Result<LowerRef, Errno> {
+    /// @from, with all that's in it, copied to @dir as @to, for @job; None if it's a
+    /// file, which comes later. What fails in it is left out.
+    unsafe fn tree(&mut self, from: LowerRef, dir: &LowerRef, to: &[u8], job: usize) -> Result<Option<LowerRef>, Errno> {
         unsafe {
-            let top = self.one(&from, dir, to)?;
-            if !is_dir(&from) {
-                return Ok(top);
-            }
+            let top = match self.one(&from, dir, to, Some(job))? {
+                Some(top) if is_dir(&from) => top,
+                top => return Ok(top),
+            };
             let mut left: Vec<(LowerRef, LowerRef)> = Vec::new();
             left.push((from, LowerRef::get(top.as_ptr())))?;
             while let Some((from, new)) = left.pop() {
@@ -299,21 +393,23 @@ impl<'a> Spill<'a> {
                 for e in names(self.ram, from.as_ptr())? {
                     self.go_on()?;
                     let Some(child) = LowerRef::cached(from.as_ptr(), &name(&e.name))? else { continue };
-                    match self.one(&child, &new, &e.name) {
-                        Ok(made) if e.is_dir => left.push((child, made))?,
+                    match self.one(&child, &new, &e.name, None) {
+                        Ok(Some(made)) if e.is_dir => left.push((child, made))?,
                         Ok(_)  => {}
                         Err(e) => self.fail(e),
                     }
+                    self.copy_files(false)?;
                 }
                 self.dirs.push((from, new))?;
             }
-            Ok(top)
+            Ok(Some(top))
         }
     }
 
     /// @from copied to @dir as @to: of a directory, only itself, its owner,
-    /// mode and times left for later.
-    unsafe fn one(&mut self, from: &LowerRef, dir: &LowerRef, to: &[u8]) -> Result<LowerRef, Errno> {
+    /// mode and times left for later. None if it's put off: a file, that is all of
+    /// @job if there's one.
+    unsafe fn one(&mut self, from: &LowerRef, dir: &LowerRef, to: &[u8], job: Option<usize>) -> Result<Option<LowerRef>, Errno> {
         unsafe {
             let inode = NonNull::new(from.inode()).ok_or(Errno::ENOENT)?;
             let mode = (*inode.as_ptr()).i_mode;
@@ -322,11 +418,11 @@ impl<'a> Spill<'a> {
 
             if linked {
                 if let Some((_, first)) = self.links.iter().find(|(i, _)| *i == inode) {
-                    return start()?.link(first.as_ptr());
+                    return start()?.link(first.as_ptr()).map(Some);
                 }
             }
             let new = match mode as u32 & c::S_IFMT {
-                c::S_IFDIR => return start()?.mkdir(umode_t(0o700)),
+                c::S_IFDIR => return start()?.mkdir(umode_t(0o700)).map(Some),
                 c::S_IFREG => {
                     let ours = PavoInode::find(self.sb, inode.as_ptr());
                     let moved = ours.as_ref().and_then(|i| {
@@ -339,6 +435,16 @@ impl<'a> Spill<'a> {
                         Some(moved) => {
                             share::own_locked(raw, from.as_ptr())?;
                             start()?.link(moved.dentry())?
+                        }
+                        // its other names need it
+                        None if !linked => {
+                            let dir = LowerRef::get(dir.as_ptr());
+                            let from = LowerRef::get(from.as_ptr());
+                            let mut name: Vec<u8> = Vec::from_elem(0, to.len())?;
+                            name.copy_from_slice(to);
+                            self.bytes += c::i_size_read(inode.as_ptr());
+                            self.files.push(File { from, dir, to: name, job, made: AtomicPtr::new(core::ptr::null_mut()) })?;
+                            return Ok(None);
                         }
                         None => {
                             let (old, file) = content::copy(self.ram, from.as_ptr(), raw, self.lower, None)?;
@@ -363,8 +469,38 @@ impl<'a> Spill<'a> {
             if linked {
                 self.links.push((inode, LowerRef::get(new.as_ptr())))?;
             }
-            Ok(new)
+            Ok(Some(new))
         }
+    }
+}
+
+/// @f copied. Nobody sees it by its name before it's all there: so it has it from
+/// the start, which costs less than a file without one does. If it fails it's removed
+/// again, but for @half of one that can't be.
+///
+/// # Safety
+/// Nobody changes what it's of, and the caller has the mounter's credentials.
+unsafe fn copy_file(sb: &SuperBlock<PavoFs>, ram: &LowerMnt, lower: &LowerMnt, f: &File, half: &AtomicBool)
+    -> Result<LowerRef, Errno>
+{
+    unsafe {
+        let ours = PavoInode::find(sb, f.from.inode());
+        let raw = ours.as_ref().map_or(core::ptr::null_mut(), |i| core::ptr::from_ref(&**i).cast_mut().cast());
+        let made = Creating::start(lower, f.dir.as_ptr(), &name(&f.to))?.create(umode_t(c::S_IFREG as u16 | 0o600))?;
+        let copied = lower::open(lower, made.as_ptr(), c::O_RDWR | c::O_LARGEFILE | c::O_NOATIME).and_then(|new| {
+            let old = content::copy_to(ram, f.from.as_ptr(), raw, lower, &new);
+            // it may be removed again before the mount has returned
+            new.close();
+            old.map(|old| old.close())
+        });
+        if let Err(e) = copied {
+            // or half of it would be given its name with the others
+            if lower::remove(lower, f.dir.as_ptr(), made.as_ptr(), false).is_err() {
+                half.store(true, Relaxed);
+            }
+            return Err(e);
+        }
+        Ok(made)
     }
 }
 
