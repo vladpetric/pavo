@@ -28,7 +28,11 @@ case ,$(findmnt -nro FS-OPTIONS -M "$at"), in *,ro,*) ;; *)
            exit 32 ;;
     esac
 esac
-umount -i "$@" "$at" && exit 0
-rc=$?
+# what mount.pavofs told systemd of it
+unit=$(systemd-escape -p --suffix=mount "$(realpath "$at")" 2> /dev/null)
+if umount -i "$@" "$at"; then
+    [ -z "$unit" ] || rm -rf "/run/systemd/system/$unit.d/pavofs.conf"
+    exit 0
+else rc=$?; fi
 mount -i -o remount,rw "$at"
 exit $rc

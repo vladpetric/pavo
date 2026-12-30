@@ -570,6 +570,16 @@ With 128 MiB the build took 16.7, to ext4's 16.2 in the same rounds. The copy to
 replaced, and writes it out when it's closed; and each move waited for readers
 of RAM that the file had none of.
 
+### Shutdown
+
+systemd gives an unmount 90 seconds, then stops it, and what it had saved is undone. The
+last unmount of a shutdown saves again, but that's given up too if it takes long: with a
+slow disk, all 120,000 files that were in RAM were lost. So `mount.pavofs` tells systemd,
+of each mount, not to stop its unmount, to have users' programs end before it, and to
+unmount what's below after it. A shutdown takes as long as the save does, and systemd
+shows what it waits for. A mount made otherwise, or without systemd, has none of that.
+`kmod-shutdown.sh` reboots the VM on such a disk.
+
 ### What's left when the module goes
 
 Nothing drops a Rust static when a module is unloaded, so what the sharing table had

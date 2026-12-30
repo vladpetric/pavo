@@ -45,6 +45,30 @@ def watch():
         time.sleep(.01)
 
 
+def tell_systemd(lower, at):
+    """At shutdown it kills an unmount after 90 seconds, and what's in RAM may take
+    longer to be written below. So for this one there's no limit; it's after the
+    users' programs have ended, which may be using it; and before LOWER's."""
+    if not os.path.isdir("/run/systemd/system"):
+        return
+    unit = subprocess.run(["systemd-escape", "-p", "--suffix=mount", os.path.realpath(at)], stdout=subprocess.PIPE, text=True, check=False).stdout.strip()
+    if not unit:
+        return
+    quoted = os.path.realpath(lower).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    text = f'# mount.pavofs made this\n[Unit]\nBefore=user.slice\nRequiresMountsFor="{quoted}"\n[Mount]\nTimeoutSec=infinity\n'
+    d = f"/run/systemd/system/{unit}.d"
+    try:
+        with open(d + "/pavofs.conf", encoding="utf-8", errors="surrogateescape") as f:
+            if f.read() == text:
+                return
+    except OSError:
+        pass
+    os.makedirs(d, mode=0o755, exist_ok=True)
+    with open(d + "/pavofs.conf", "w", encoding="utf-8", errors="surrogateescape") as f:
+        f.write(text)
+    subprocess.run(["systemctl", "daemon-reload"], check=False)
+
+
 def main():
     source, at, rest = sys.argv[1], sys.argv[2], sys.argv[3:]
     opts, flags = [], []
@@ -82,6 +106,7 @@ def main():
     if path:
         os.unlink(path)
     if r.returncode == 0 and not given & {"remount", "bind", "move"}:
+        tell_systemd(next((o.split("=", 1)[1] for o in opts if o.startswith("lowerdir=")), source), at)
         dev = os.stat(at).st_dev
         auto = f"{RUN}/{os.major(dev)}-{os.minor(dev)}.auto"
         # pavo-rules sees to it if there's this. The number may have been another's
