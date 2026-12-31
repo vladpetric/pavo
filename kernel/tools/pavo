@@ -1,0 +1,165 @@
+#!/usr/bin/python3 -I
+"""PAVO for who isn't root, but in the group pavo:
+    pavo mount DIRECTORY MOUNTPOINT     both have to be yours
+    pavo umount MOUNTPOINT              one that you mounted so
+It runs itself again by sudo, which install.sh lets the group do with this file and
+no other. As root it trusts nothing that it's given: a directory is opened as the
+user, and what's checked, mounted and unmounted is what was opened, whatever has
+the name by then. What the user's files say, the user's own processes read."""
+import ctypes
+import errno
+import grp
+import importlib.machinery
+import importlib.util
+import os
+import pwd
+import stat
+import subprocess
+import sys
+import time
+
+BELOW = ("ext4", "xfs", "btrfs", "zfs")
+here = os.path.dirname(os.path.realpath(__file__))
+
+
+def fail(why):
+    sys.exit(f"pavo: {why}")
+
+
+def load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    sys.dont_write_bytecode = True
+    loader.exec_module(module)
+    return module
+
+
+def opened(path, user, what):
+    """The directory PATH, as USER can get to it: a descriptor, and its real name."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    os.setgroups(os.getgrouplist(user.pw_name, user.pw_gid))
+    libc.setfsgid(user.pw_gid)
+    libc.setfsuid(user.pw_uid)
+    try:
+        if libc.setfsuid(-1) != user.pw_uid:
+            fail("can't look as you")
+        fd = os.open(path, os.O_PATH | os.O_DIRECTORY)
+    except OSError as e:
+        fail(f"{path}: {e.strerror}")
+    finally:
+        libc.setfsuid(0)
+        libc.setfsgid(0)
+        os.setgroups([])
+    if os.fstat(fd).st_uid != user.pw_uid:
+        fail(f"{path}: {what} has to be yours")
+    name = os.readlink(f"/proc/self/fd/{fd}")
+    # it's written to files that have lines
+    if not name.isprintable() or not name.startswith("/"):
+        fail(f"{what}: not with such a name")
+    return fd, name
+
+
+def mount_of(fd):
+    """What the directory FD is in: its filesystem's type, and the mount's options."""
+    with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as f:
+        number = next(l.split()[1] for l in f if l.startswith("mnt_id:"))
+    with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
+        for l in f:
+            w = l.split()
+            if w[0] == number:
+                return w[w.index("-") + 1], w[5].split(",")
+    return fail("it isn't mounted any more")
+
+
+def mount(user, source, at):
+    helper = load("mount_pavofs", os.path.join(here, "mount.pavofs"))
+    below, source = opened(source, user, "the directory")
+    onto, at = opened(at, user, "the mountpoint")
+    kind, options = mount_of(below)
+    if kind not in BELOW:
+        fail(f"{source} is on {kind}: it has to be on one of {', '.join(BELOW)}")
+    if "ro" in options:
+        fail(f"{source} is read-only")
+    if mount_of(onto)[0] == "pavofs":
+        fail(f"{at} is in a PAVO mount already")
+    if os.listdir(f"/proc/self/fd/{onto}"):
+        fail(f"{at} isn't empty")
+    helper.watch()
+    path = helper.table(source, user.pw_uid)
+    flags = ["nosuid", "nodev"] + [o for o in ("noexec",) if o in options]
+    with helper.unmounting():
+        try:
+            r = subprocess.run(["mount", "-i", "-c", "-t", "pavofs", "-o", ",".join([*flags, f"lowerdir=/proc/self/fd/{below}", "rules=" + path]),
+                                source, f"/proc/self/fd/{onto}"], pass_fds=(below, onto), check=False)
+        finally:
+            os.unlink(path)
+        if r.returncode:
+            sys.exit(r.returncode)
+        # what's there now is the mount, and it's still the user's directory
+        at = os.readlink(f"/proc/self/fd/{onto}")
+        parent = os.open(f"/proc/self/fd/{onto}/..", os.O_PATH)
+        top = os.open(os.path.basename(at), os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+        s = os.fstat(top)
+        if mount_of(top)[0] != "pavofs" or s.st_uid != user.pw_uid:
+            fail(f"{at} was moved while it was being mounted: root has to unmount it")
+        helper.mounted(s.st_dev, True, user.pw_uid)
+        os.close(top)
+    if at.isprintable():
+        helper.tell_systemd(source, at)
+
+
+def umount(user, at):
+    helper = load("mount_pavofs", os.path.join(here, "mount.pavofs"))
+    top, at = opened(at, user, "the mount")
+    dev = os.fstat(top).st_dev
+    if mount_of(top)[0] != "pavofs":
+        fail(f"{at}: nothing of PAVO's is mounted there")
+    if helper.owner(dev) != user.pw_uid:
+        fail(f"{at}: you haven't mounted it")
+    # by its parent, held, and a name that nobody can give to another while it's
+    # mounted on. A descriptor of the mount itself would keep it busy
+    parent = os.open(f"/proc/self/fd/{top}/..", os.O_PATH | os.O_DIRECTORY)
+    path = f"/proc/self/fd/{parent}/{os.path.basename(at)}"
+    if not os.path.basename(at) or os.lstat(path).st_dev != dev or os.fstat(parent).st_dev == dev:
+        fail(f"{at} is being moved")
+    os.close(top)
+    with helper.unmounting(60):
+        # what's in RAM is saved, or nothing is unmounted
+        tries = 0
+        while why := helper.reconfigure(path, dev, ro=True):
+            tries += 1
+            if "busy" not in why or tries >= 100:
+                fail(f"{at}: " + ("it's in use" if "busy" in why else f"not unmounted, as the ignored files in RAM can't be saved. {why}"))
+            time.sleep(.1)
+        libc = ctypes.CDLL(None, use_errno=True)
+        while libc.umount2(os.fsencode(path), 8):   # UMOUNT_NOFOLLOW
+            e = ctypes.get_errno()
+            tries += 1
+            if tries >= 100 or e != errno.EBUSY:
+                helper.reconfigure(path, dev, ro=False)
+                fail(f"{at}: " + ("it's in use" if e == errno.EBUSY else os.strerror(e)))
+            time.sleep(.1)
+        helper.unmounted(dev, at)
+
+
+def main():
+    a = sys.argv[1:]
+    if (a[:1], len(a)) not in ((["mount"], 3), (["umount"], 2)):
+        sys.exit("usage: pavo mount DIRECTORY MOUNTPOINT\n       pavo umount MOUNTPOINT")
+    if os.geteuid() != 0:
+        me = os.path.realpath(__file__)
+        r = subprocess.run(["sudo", "-n", "--", me, *a], check=False)
+        if r.returncode and "pavo" not in [grp.getgrgid(g).gr_name for g in os.getgrouplist(pwd.getpwuid(os.getuid()).pw_name, os.getgid())]:
+            print("pavo: you have to be in the group pavo: sudo gpasswd -a $USER pavo", file=sys.stderr)
+        sys.exit(r.returncode)
+    # sudo says who, and nobody else can
+    if not os.environ.get("SUDO_UID", "").isdecimal() or os.environ["SUDO_UID"] == "0":
+        fail("it's for who isn't root: root has mount -t pavofs, and umount")
+    user = pwd.getpwuid(int(os.environ["SUDO_UID"]))
+    os.environ.clear()
+    os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    os.umask(0o077)
+    mount(user, *a[1:]) if a[0] == "mount" else umount(user, a[1])
+
+
+main()

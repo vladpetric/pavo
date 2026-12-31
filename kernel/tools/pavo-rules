@@ -6,14 +6,18 @@ again and gives it to the mount, which moves what isn't ignored any more out of
 RAM. As root; one is enough.
     pavo-rules IGNORE-RULES [-v]            IGNORE-RULES: what makes a table, ignore-rules.py
     pavo-rules IGNORE-RULES --table TREE    only that: the table for TREE, printed
+Repositories are read by a process of each mounted directory's owner (--serve).
 The module says in /sys/fs/pavofs/mounts that something has changed, and in
 /sys/fs/pavofs/changes what. What git reads outside of the mount - the index of a
 linked work tree, the user's excludes - is looked at once a second."""
 import fcntl
 import importlib.machinery
 import importlib.util
+import json
 import os
+import pwd
 import select
+import signal
 import subprocess
 import sys
 import time
@@ -23,10 +27,18 @@ CHANGES = "/sys/fs/pavofs/changes"
 RUN = "/run/pavofs"
 verbose = "-v" in sys.argv[2:]
 
-loader = importlib.machinery.SourceFileLoader("ignore_rules", os.path.abspath(sys.argv[1]))
 sys.dont_write_bytecode = True
-ignore_rules = importlib.util.module_from_spec(importlib.util.spec_from_loader("ignore_rules", loader))
-loader.exec_module(ignore_rules)
+
+
+def load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(module)
+    return module
+
+
+ignore_rules = load("ignore_rules", os.path.abspath(sys.argv[1]))
+helper = load("mount_pavofs", os.path.join(os.path.dirname(os.path.realpath(__file__)), "mount.pavofs"))
 
 
 def log(*a):
@@ -45,14 +57,13 @@ def mountpoint(dev):
     return None
 
 
-class Mount:
-    def __init__(self, dev):
-        self.dev, self.count, self.table, self.retry = dev, None, None, 0.0
-        self.tree = None        # what's known of the repositories in it
-        self.paths = set()      # what's changed since that was
+class Rules:
+    """What's known of the repositories in the directory TOP, by who can read them: a
+    process of the directory's owner, as what they say may have git run a program, or
+    have it or this read any file."""
+    def __init__(self, top):
+        self.top, self.tree = top, None
         self.outside = {}       # a repository: files of its outside, or awaited, and how they were
-        self.said = {}
-        self.again = 0          # how often in a row a table was too old once made
 
     def due(self):
         """The repositories of which what the module can't tell of has changed."""
@@ -64,26 +75,125 @@ class Mount:
         self.outside = {r.at: {p: was for p, was in r.reads.items() if r.wrong or not os.path.realpath(p).startswith(top)}
                         for r in self.tree.repos.values()}
 
-    def renamed(self):
-        """Whether a directory has been, as far as is told of since the last update."""
-        return any(p and b".git" not in (parts := p.split(b"/")) and parts[-1] != b".gitignore" for p in self.paths)
-
-    def update(self, at, outside, look):
-        """The mount's table is what it should be, or this is tried again. LOOK reads
-        what's told of meanwhile."""
-        paths, self.paths = self.paths, set()
+    def answer(self, paths):
+        """The table once PATHS have changed, or whether it's to be asked for: None."""
+        if paths is None:
+            return {"due": bool(self.due())}
+        paths = {p.encode("latin-1") for p in paths}
         try:
+            outside = self.due()
             if self.tree is None or b"" in paths:
-                self.tree = ignore_rules.Tree(at)
+                self.tree = ignore_rules.Tree(self.top)
             else:
                 self.tree.changed(paths)
                 self.tree.refresh([r for r in self.tree.repos.values() if r.at in outside])
             self.look_outside()
-            wrong = {r.at: r.wrong for r in self.tree.repos.values() if r.wrong}
+            wrong = {os.fsdecode(r.at) or ".": r.wrong for r in self.tree.repos.values() if r.wrong}
+            return {"table": self.tree.table().decode("latin-1"), "wrong": {repr(k): repr(v) for k, v in wrong.items()}}
+        except (OSError, subprocess.CalledProcessError) as e:
+            self.tree = None
+            return {"error": str(e)}
+
+    def serve(self):
+        for line in sys.stdin:
+            print(json.dumps(self.answer(json.loads(line))), flush=True)
+
+
+class Reader:
+    """A process of the user UID that has the Rules of TOP. It may be made to say
+    anything, but of that user's files only; or nothing."""
+    def __init__(self, top, uid):
+        self.uid, who = uid, {}
+        if uid:
+            user = pwd.getpwuid(uid)
+            who = {"user": uid, "group": user.pw_gid, "extra_groups": os.getgrouplist(user.pw_name, user.pw_gid),
+                   "env": {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": user.pw_dir}}
+        self.p = subprocess.Popen([sys.executable, "-I", os.path.realpath(__file__), os.path.abspath(sys.argv[1]), "--serve", top], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, cwd="/", start_new_session=True, **who)
+
+    def ask(self, paths, seconds):
+        try:
+            self.p.stdin.write(json.dumps(None if paths is None else sorted(p.decode("latin-1") for p in paths)).encode() + b"\n")
+            self.p.stdin.flush()
+            said, end = [], time.monotonic() + seconds
+            ready = select.poll()
+            ready.register(self.p.stdout, select.POLLIN)
+            while not said or not said[-1].endswith(b"\n"):
+                left = end - time.monotonic()
+                if left <= 0 or not ready.poll(left * 1000):
+                    raise TimeoutError(f"git, or a file that it reads, takes more than {seconds} s")
+                said.append(os.read(self.p.stdout.fileno(), 1 << 20))
+                if not said[-1] or len(said) > 1 << 14:
+                    raise OSError("who reads its repositories is gone")
+            answer = json.loads(b"".join(said))
+            if not isinstance(answer, dict):
+                raise OSError("no answer")
+            return answer
+        except (OSError, ValueError, RecursionError):
+            self.end()
+            raise
+
+    def end(self):
+        p, self.p = self.p, None
+        if p:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            p.wait()
+
+
+class Mount:
+    def __init__(self, dev):
+        self.dev, self.count, self.table, self.retry = dev, None, None, 0.0
+        self.reader = None
+        self.paths = set()      # what's changed since it was last asked
+        self.asked = 0.0
+        self.said = {}
+        self.again = 0          # how often in a row a table was too old once made
+
+    def end(self):
+        if self.reader:
+            self.reader.end()
+            self.reader = None
+
+    def due(self):
+        """Whether what the module can't tell of has changed: looked at once a second."""
+        if not self.reader or time.monotonic() - self.asked < 1:
+            return False
+        self.asked = time.monotonic()
+        try:
+            return bool(self.reader.ask(None, 10).get("due"))
+        except (OSError, ValueError, RecursionError):
+            self.reader = None
+            return True
+
+    def renamed(self):
+        """Whether a directory has been, as far as is told of since the last update."""
+        return any(p and b".git" not in (parts := p.split(b"/")) and parts[-1] != b".gitignore" for p in self.paths)
+
+    def update(self, at, look):
+        """The mount's table is what it should be, or this is tried again. LOOK reads
+        what's told of meanwhile."""
+        paths, self.paths = self.paths, set()
+        try:
+            # whose it is: of the mount itself, whatever has its name
+            fd = os.open(at, os.O_PATH | os.O_NOFOLLOW)
+            top = os.fstat(fd)
+            os.close(fd)
+            if f"{os.major(top.st_dev)}:{os.minor(top.st_dev)}" != self.dev:
+                raise OSError("it's being moved")
+            if self.reader and self.reader.uid != top.st_uid:
+                self.end()
+            if not self.reader:
+                self.reader = Reader(at, top.st_uid)
+            answer = self.reader.ask(paths, 120 if top.st_uid else 3600)
+            if "error" in answer:
+                raise OSError(str(answer["error"])[:300])
+            table, wrong = str(answer["table"]).encode("latin-1"), dict(answer["wrong"])
             for where in wrong.keys() - self.said.keys():
-                log(at, os.fsdecode(where) or ".", "has nothing ignored:", wrong[where])
+                log(at, str(where)[:300], "has nothing ignored:", str(wrong[where])[:300])
             self.said = wrong
-            table = self.tree.table()
             if table == self.table:
                 self.retry = 0.0
                 return
@@ -95,22 +205,22 @@ class Mount:
                 return
             self.again = 0
             path = f"{RUN}/{self.dev.replace(':', '-')}.rules"
-            with open(path, "wb") as f:
+            with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
                 f.write(table)
-            r = subprocess.run(["mount", "-i", "-o", f"remount,rules={path}", at], stderr=subprocess.PIPE, text=True, check=False)
-            if r.returncode:
-                raise RuntimeError(r.stderr.strip())
+            if why := helper.reconfigure(at, top.st_dev, rules=path):
+                raise RuntimeError(why)
             self.table = table
             self.retry = 0.0
             if verbose:
                 log(at, "has a new table")
-        except (OSError, RuntimeError, subprocess.CalledProcessError) as e:
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as e:
             # a file may be in use in a way that keeps it in RAM; or git at work
             if not self.retry:
                 log(at, "not up to date:", e)
             if not isinstance(e, RuntimeError):
-                self.tree = None
-            self.table, self.retry = None, time.monotonic() + 1
+                self.end()
+            # one that keeps others waiting isn't asked again soon
+            self.table, self.retry = None, time.monotonic() + (300 if isinstance(e, TimeoutError) else 1)
 
 
 class Changes:
@@ -144,6 +254,9 @@ def main():
                 log(os.fsdecode(tree.path(r.at)), "has nothing ignored:", r.wrong)
         sys.stdout.buffer.write(tree.table())
         return
+    if sys.argv[2:3] == ["--serve"]:
+        Rules(sys.argv[3]).serve()
+        return
     # one is enough: the next one waits for this one's end, and is there then
     os.makedirs(RUN, mode=0o755, exist_ok=True)
     lock = open(RUN + "/lock", "w")
@@ -164,7 +277,7 @@ def main():
             said.seek(0)
             now = dict(l.split() for l in said.read(1 << 20).decode().splitlines())
             for dev in set(mounts) - set(now):
-                del mounts[dev]
+                mounts.pop(dev).end()
             for dev in set(now) - set(mounts):
                 mounts[dev] = Mount(dev)
             # after the counts: what's told of later is in the next ones
@@ -172,6 +285,8 @@ def main():
         except OSError:
             # the module isn't loaded, or is another one
             said = changes = None
+            for m in mounts.values():
+                m.end()
             mounts.clear()
             time.sleep(1)
             continue
@@ -182,14 +297,15 @@ def main():
             # one with a table of its own is its owner's to look after
             if not at or not os.path.exists(auto):
                 continue
-            outside = m.due()
-            if m.count != count or m.paths or m.retry and time.monotonic() >= m.retry or outside:
+            if time.monotonic() < m.retry - 2:
+                continue
+            if m.count != count or m.paths or m.retry and time.monotonic() >= m.retry or m.due():
                 # before the table is made: a change meanwhile is another
                 m.count = count
                 fcntl.flock(updating, fcntl.LOCK_EX)
                 # it may have been a new one, which mount.pavofs wasn't done with
                 if mountpoint(dev) == at and os.path.exists(auto):
-                    m.update(at, outside, lambda: changes.read(mounts))
+                    m.update(at, lambda: changes.read(mounts))
                 fcntl.flock(updating, fcntl.LOCK_UN)
         poll.poll(1000)
 

@@ -339,6 +339,22 @@ crashes it.
 With `later`, sync(2) didn't wait for what isn't below yet, only syncfs(2) did: found by
 that test, as its crash is after one. It does now.
 
+### Who isn't root
+
+`kernel/tools/pavo` mounts for the members of a group, by a sudo rule for it alone. What
+that has to hold against is a user who's in it, and `kmod-users.py` is that user:
+
+- **Names change.** A directory is opened as the user, by the user's own rights; and what's
+  checked, mounted and unmounted is what was opened. The module's lowerdir and mount(8)'s
+  target are descriptors, by /proc/self/fd; a remount is fspick(2)'s, on a mount whose device
+  number was looked at, as mount(8) would go by the name again.
+- **Files say what to run.** A repository's config may name a program, and any file as one
+  of patterns. So `pavo-rules` has a process for each mount that reads its repositories, of
+  the mounted directory's owner, and takes a table from it, no more; for root's mounts of a
+  user's directory too. It's killed if it takes minutes: it would keep all others waiting.
+- **What's in it** is as it was: `nosuid`, `nodev`, and `noexec` if it's so below. And only
+  filesystems that the kernel trusts, on a disk: not FUSE, whose server may be the user's.
+
 ### Big builds
 
 GCC 16.2 (15,000 files, 2.1 GiB) and KDE Plasma 6.8 with Qt 6.12 and all below it,

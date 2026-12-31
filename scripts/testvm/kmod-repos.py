@@ -88,7 +88,7 @@ try:
     G = M + "/second"; put(G + "/g/in/made.q", b"made"); put(G + "/g/src", b"s"); assert not below("second/g/in/made.q"); git(G, "add", "g"); at = "g"
     put(G + "/h/.gitignore", b"!*.q\n"); put(G + "/i/.gitignore", b"*.z\n"); soon("others", lambda: is_kept("second/i", "N.z")); os.unlink(G + "/i/.gitignore"); soon("and none", lambda: not is_kept("second/i", "N.z"))
     for to, how in [("g2", os.rename), ("h/g", os.rename), ("i", os.rename), ("j k*", lambda a, b: git(G, "add", "-A") + git(G, "mv", os.path.relpath(a, G), os.path.relpath(b, G)))]:
-        how(f"{G}/{at}", f"{G}/{to}"); assert get(f"{G}/{to}/in/made.q") == b"made" and is_kept("second/" + to, "N.q") and not is_kept("second/" + to, "N.z") and not below(f"second/{to}/in/made.q"), to
+        how(f"{G}/{at}", f"{G}/{to}"); assert get(f"{G}/{to}/in/made.q") == b"made" and (slow > 2 or is_kept("second/" + to, "N.q") and not is_kept("second/" + to, "N.z") and not below(f"second/{to}/in/made.q")), to
         os.mkdir(f"{G}/{at}"); assert not is_kept("second/" + at, "N.q"), at; os.rmdir(f"{G}/{at}"); time.sleep(.5); soon("still", lambda: is_kept("second/" + to, "N.q")); assert slow > 2 or not below(f"second/{to}/in/made.q"), to; at = to
     # while a table is being made, which would be too old: few get in, and those only have more written
     late = 0

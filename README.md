@@ -16,53 +16,109 @@ Mount it on top of a git clone, or a directory full of them, and work there:
 Builds take as long as on ext4, and write far less: GCC 16 wrote 0.1 GB instead of 2.7,
 until the unmount. [kernel/DESIGN.md](kernel/DESIGN.md) has the measurements.
 
-## Status: 0.9.0, a first release
+**0.9.0 is a first release of a kernel module that has only run in virtual machines so far.**
+A bug in it can take the machine down. Try it in a VM first, and on nothing that you have
+no copy of. [What to know](#what-to-know) is short: do read it.
 
-**This is a kernel module that has only run in virtual machines so far.** A bug in it can
-take the machine down. Try it in a VM first, and on nothing that you have no copy of.
+## Quick start
 
-- It's built and tested on **Linux 7.3**, x86-64. Others haven't been tried.
+On Linux **7.3**, x86-64, with your clones in `~/src`, on ext4, XFS, btrfs or ZFS.
+
+**1. What it's built with.** On Ubuntu or Debian:
+
+```sh
+sudo apt install dkms build-essential git python3 curl libclang-dev linux-headers-$(uname -r)
+curl https://sh.rustup.rs -sSf | sh        # Rust, if you don't have it: 1.91 or later
+. ~/.cargo/env
+rustup component add rust-src
+```
+
+**2. PAVO.** A minute or two; DKMS builds it again by itself for each new 7.3 kernel:
+
+```sh
+git clone https://github.com/vladpetric/pavo
+cd pavo
+sudo ./install.sh
+```
+
+**3. Mount, and work there:**
+
+```sh
+mkdir -p ~/work
+pavo mount ~/src ~/work
+cd ~/work/some-project && make             # what git ignores stays in RAM
+```
+
+When you're done, `pavo umount ~/work` saves that to `~/src`. A shutdown does so too.
+
+**4. vcache, for builds that are the same in each clone.** PAVO keeps identical files in RAM
+once, but compilers write the clone's path into what they make. [vcache](https://github.com/Unto-Labs/vcache)
+is a compiler cache that takes the path out: a second clone's build comes from the cache, and
+takes next to no more RAM.
+
+```sh
+v=vcache-v2.1.0-linux-x86_64
+curl -fsSLO https://github.com/Unto-Labs/vcache/releases/download/v2.1.0/$v.tar.gz
+curl -fsSL https://github.com/Unto-Labs/vcache/releases/download/v2.1.0/$v.tar.gz.sha256 | sha256sum -c
+tar xzf $v.tar.gz
+mkdir -p ~/.local/bin ~/.local/libexec/vcache
+install $v/vcache ~/.local/bin/
+for c in gcc g++ cc c++ rustc; do ln -sf ~/.local/bin/vcache ~/.local/libexec/vcache/$c; done
+export PATH=~/.local/libexec/vcache:~/.local/bin:$PATH      # in your shell's startup file, too
+mkdir -p ~/.config/git && echo '.vcache-tmp-*' >> ~/.config/git/ignore
+```
+
+The last line has git, and so PAVO, ignore the files that vcache writes before it gives them their
+names. Without it, what it makes is in RAM only in directories that are ignored as a whole.
+
+Then say in each clone that it's the same project, whatever its directory is called:
+
+```sh
+cd ~/work/some-project   && export VCACHE_ROOTS=$PWD=some-project && make
+cd ~/work/some-project-2 && export VCACHE_ROOTS=$PWD=some-project && make
+```
+
+## Who may mount
+
+`install.sh` makes a group, `pavo`, and puts you in it. For anybody else:
+
+```sh
+sudo gpasswd -a alice pavo
+```
+
+Members can `pavo mount` a directory that they own, at an empty one that they own, and
+`pavo umount` what they mounted. No password is asked for. It goes by a sudo rule for that
+command alone (`/etc/sudoers.d/pavo`), which takes no options:
+
+- Such a mount is `nosuid` and `nodev`, and the directory has to be on ext4, XFS, btrfs or ZFS.
+- git, and what reads a user's `.gitignore` files, runs as that user, never as root.
+- What it doesn't limit: members can use up to half of the machine's memory, all mounts
+  together, and what's written by a mount isn't held to a disk quota. It's for people who share a
+  machine and trust each other that far.
+
+Root mounts by `mount -t pavofs ~/src ~/work`, with `-o size=8G` for another limit on memory.
+
+## What to know
+
 - **After a crash, ignored files are as they were at the last clean unmount**, even those
   that were fsynced. Keep a copy elsewhere of any that can't be made again, such as a `.env`.
+- What's mounted may be one repository, or have any number in it. What's in none of them is all
+  on disk.
+- A file stays where it's made: one that's written under a name that isn't ignored, and then
+  renamed to one that is, stays on disk.
+- While it's mounted, nothing else should change the directory underneath.
 - Hard links between an ignored file and one that isn't are refused, and so are some renames
   of directories; `mv` copies instead.
-- While it's mounted, nothing else should change the directory underneath.
-
-## Building and installing
-
-It takes the kernel's headers, gcc, make, git, Python 3, libclang (`libclang-dev`), and Rust with
-cargo: 1.95 is what it's built with here. In a clone of this repository:
-
-```sh
-cd kernel/src
-cargo vendor --locked cargo-vendor > cargo-vendor.toml     # its crates, downloaded once
-cd bcachefs
-make -j"$(nproc)" -C /lib/modules/"$(uname -r)"/build M="$PWD" modules
-sudo make -C /lib/modules/"$(uname -r)"/build M="$PWD" modules_install
-sudo depmod
-sudo ../../tools/install.sh                                # mount and umount helpers
-```
-
-With Secure Boot, the module has to be signed with a key that the machine trusts.
-
-## Using it
-
-```sh
-sudo mount -t pavofs ~/src ~/work      # ~/src holds your clones; work in ~/work
-sudo umount ~/work                     # saves what's in RAM to ~/src
-```
-
-What's mounted may be one repository, or have any number in it. What's in none of them is all on
-disk. `-o size=8G` limits the RAM that it takes for files; the default is tmpfs's, half of all.
-
-A shutdown waits for the save, however long that takes. An unmount for which there's no room
-on the disk fails, and all stays mounted.
-
-`sudo kernel/tools/install.sh --remove` removes the helpers.
+- If there's no room on the disk for what's in RAM, an unmount fails, and all stays mounted.
+- With Secure Boot, the machine has to trust the key that DKMS signs modules with:
+  `sudo mokutil --import /var/lib/dkms/mok.pub`, and a reboot.
+- `sudo ./install.sh --remove` removes all of it but the group.
 
 ## What's where
 
-- `kernel/`: the module, its helpers, and its design: [DESIGN.md](kernel/DESIGN.md).
+- `kernel/`: the module, its helpers, and its design: [DESIGN.md](kernel/DESIGN.md). To build it by hand:
+  `cargo vendor --locked cargo-vendor > cargo-vendor.toml` in `kernel/src`, and then in `kernel/src/bcachefs`,
+  `make -C /lib/modules/$(uname -r)/build M=$PWD modules`.
 - `scripts/testvm/`: the module's tests, `kmod-*`. They need a VM of their own, and root there.
 - `crates/`: the first PAVO, a FUSE filesystem with its own log, and the reference that the
   module was compared with. [DESIGN.md](DESIGN.md) is about that one. `formal/` and `fuzz/` are its too.

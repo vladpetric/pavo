@@ -120,7 +120,7 @@ class Tree:
                     continue
                 with os.scandir(self.path(d) or b"/") as entries:
                     names = {e.name: e.is_dir(follow_symlinks=False) for e in entries}
-            except (FileNotFoundError, NotADirectoryError):
+            except (FileNotFoundError, NotADirectoryError, PermissionError):
                 continue
             if b".git" in names:
                 repo = self.repos[d] = Repo(d)

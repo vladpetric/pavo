@@ -6,7 +6,10 @@ the table up to date, before it mounts: with a table that stays as it is, a file
 that git cares about could be only in RAM.
     mount -t pavofs DIRECTORY MOUNTPOINT [-o size=...]
 With norules, everything is on the disk below. A link to this file will do:
-pavo-rules and ignore-rules.py are looked for where it is."""
+pavo-rules and ignore-rules.py are looked for where it is. `pavo`, for users, has its
+functions."""
+import contextlib
+import ctypes
 import fcntl
 import os
 import subprocess
@@ -30,6 +33,7 @@ def watched():
 
 
 def watch():
+    os.makedirs(RUN, mode=0o755, exist_ok=True)
     cmd = [beside("pavo-rules"), beside("ignore-rules.py")]
     if os.path.isdir("/run/systemd/system"):
         # not of the caller's session, and again if it fails
@@ -45,16 +49,120 @@ def watch():
         time.sleep(.01)
 
 
+def table(lower, uid=0):
+    """A file with the table for LOWER, made by the user UID: only root reads it."""
+    os.makedirs(RUN, mode=0o755, exist_ok=True)
+    who = {}
+    if uid:
+        import pwd
+        user = pwd.getpwuid(uid)
+        who = {"user": uid, "group": user.pw_gid, "extra_groups": os.getgrouplist(user.pw_name, user.pw_gid), "cwd": "/",
+               "env": {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": user.pw_dir}}
+    try:
+        t = subprocess.run([beside("pavo-rules"), beside("ignore-rules.py"), "--table", lower], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           check=False, timeout=600 if uid else None, **who)
+    except subprocess.TimeoutExpired:
+        sys.exit("mount.pavofs: not mounted: it takes too long to say what's ignored")
+    if t.returncode:
+        sys.exit("mount.pavofs: not mounted: there's no saying what's ignored")
+    path = f"{RUN}/mount-{os.getpid()}.rules"
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+        f.write(t.stdout)
+    return path
+
+
+@contextlib.contextmanager
+def unmounting(wait=None):
+    """umount.pavofs has this lock while it makes a mount read-only and unmounts it: till
+    then, the directory can't be mounted again. And pavo-rules does, when it uses one."""
+    os.makedirs(RUN, mode=0o755, exist_ok=True)
+    with open(RUN + "/updating", "a") as f:
+        end = time.time() + (wait or 0)
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | (fcntl.LOCK_NB if wait else 0))
+                break
+            except BlockingIOError:
+                if time.time() > end:
+                    break
+                time.sleep(.05)
+        yield
+
+
+def mark(dev, kind):
+    return f"{RUN}/{os.major(dev)}-{os.minor(dev)}.{kind}"
+
+
+def mounted(dev, auto, uid=None):
+    """Whether pavo-rules sees to the mount DEV, and which user has made it. The number
+    may have been another's."""
+    for kind, text in (("auto", "" if auto else None), ("user", None if uid is None else str(uid))):
+        if text is not None:
+            with open(mark(dev, kind), "w", encoding="ascii") as f:
+                f.write(text)
+        elif os.path.exists(mark(dev, kind)):
+            os.unlink(mark(dev, kind))
+
+
+def owner(dev):
+    try:
+        with open(mark(dev, "user"), encoding="ascii") as f:
+            return int(f.read())
+    except (OSError, ValueError):
+        return None
+
+
+def unit_of(at):
+    """The unit of the mount at AT, its real name: whoever calls has looked."""
+    return subprocess.run(["systemd-escape", "-p", "--suffix=mount", at], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          text=True, check=False).stdout.strip()
+
+
+def unmounted(dev, at):
+    mounted(dev, False)
+    unit = unit_of(at) if os.path.isdir("/run/systemd/system") else ""
+    if unit and os.path.exists(f"/run/systemd/system/{unit}.d/pavofs.conf"):
+        os.unlink(f"/run/systemd/system/{unit}.d/pavofs.conf")
+
+
+def reconfigure(at, dev, rules=None, ro=None):
+    """The PAVO mount DEV, if that's what is at AT, given a table, or made read-only or
+    not: what's wrong, or None. By fspick(2), on what was looked at: mount(8) would go by
+    the name again, and somebody else's mount may be there by then."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = os.open(at, os.O_PATH | os.O_NOFOLLOW)
+    try:
+        if os.fstat(fd).st_dev != dev:
+            return "it's elsewhere now"
+        fs = libc.syscall(433, fd, b"", 1 | 8)      # fspick: FSPICK_CLOEXEC, FSPICK_EMPTY_PATH
+        if fs < 0:
+            return os.strerror(ctypes.get_errno())
+    finally:
+        os.close(fd)
+    try:
+        def config(cmd, key=None, value=None):
+            if libc.syscall(431, fs, cmd, key, value, 0) == 0:
+                return None
+            why = [os.strerror(ctypes.get_errno())]
+            with contextlib.suppress(OSError):
+                while True:
+                    why.append(os.read(fs, 4096).decode(errors="replace").strip())
+            return ". ".join(why)
+        return (rules and config(1, b"rules", os.fsencode(rules))) or (ro is not None and config(0, b"ro" if ro else b"rw")) or config(7)
+    finally:
+        os.close(fs)
+
+
 def tell_systemd(lower, at):
     """At shutdown it kills an unmount after 90 seconds, and what's in RAM may take
     longer to be written below. So for this one there's no limit; it's after the
     users' programs have ended, which may be using it; and before LOWER's."""
     if not os.path.isdir("/run/systemd/system"):
         return
-    unit = subprocess.run(["systemd-escape", "-p", "--suffix=mount", os.path.realpath(at)], stdout=subprocess.PIPE, text=True, check=False).stdout.strip()
-    if not unit:
+    unit = unit_of(at)
+    if not unit or any(ord(c) < 32 for c in lower):
         return
-    quoted = os.path.realpath(lower).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    quoted = lower.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
     text = f'# mount.pavofs made this\n[Unit]\nBefore=user.slice\nRequiresMountsFor="{quoted}"\n[Mount]\nTimeoutSec=infinity\n'
     d = f"/run/systemd/system/{unit}.d"
     try:
@@ -85,37 +193,23 @@ def main():
             sys.exit(f"mount.pavofs: {lower} isn't a directory")
         os.makedirs(RUN, mode=0o755, exist_ok=True)
         watch()
-        table = subprocess.run([beside("pavo-rules"), beside("ignore-rules.py"), "--table", lower], stdout=subprocess.PIPE, check=False)
-        if table.returncode:
-            sys.exit("mount.pavofs: not mounted: there's no saying what's ignored")
-        path = f"{RUN}/mount-{os.getpid()}.rules"
-        with open(path, "wb") as f:
-            f.write(table.stdout)
+        path = table(lower, os.stat(lower).st_uid)
         opts.append("rules=" + path)
     else:
         path = None
     opts = [o for o in opts if o != "norules"]
-    # umount.pavofs has it while it makes a mount read-only and unmounts it: till
-    # then, the directory can't be mounted again
-    os.makedirs(RUN, mode=0o755, exist_ok=True)
-    unmounting = open(RUN + "/updating", "a")
-    if "remount" not in given:
-        fcntl.flock(unmounting, fcntl.LOCK_EX)
-    r = subprocess.run(["mount", "-i", "-t", "pavofs", *flags, *(["-o", ",".join(opts)] if opts else []), source, at], check=False)
-    if path:
-        os.unlink(path)
-    if r.returncode == 0 and not given & {"remount", "bind", "move"}:
-        dev = os.stat(at).st_dev
-        auto = f"{RUN}/{os.major(dev)}-{os.minor(dev)}.auto"
-        # pavo-rules sees to it if there's this. The number may have been another's:
-        # it doesn't look till we let go of the lock
+    with unmounting() if "remount" not in given else contextlib.nullcontext():
+        r = subprocess.run(["mount", "-i", "-t", "pavofs", *flags, *(["-o", ",".join(opts)] if opts else []), source, at], check=False)
         if path:
-            open(auto, "w").close()
-        elif os.path.exists(auto):
-            os.unlink(auto)
-        unmounting.close()
-        tell_systemd(next((o.split("=", 1)[1] for o in opts if o.startswith("lowerdir=")), source), at)
+            os.unlink(path)
+        # pavo-rules doesn't look till we let go of the lock
+        if r.returncode == 0 and not given & {"remount", "bind", "move"}:
+            mounted(os.stat(at).st_dev, bool(path))
+    if r.returncode == 0 and not given & {"remount", "bind", "move"}:
+        lower = next((o.split("=", 1)[1] for o in opts if o.startswith("lowerdir=")), source)
+        tell_systemd(os.path.realpath(lower), os.path.realpath(at))
     sys.exit(r.returncode)
 
 
-main()
+if __name__ == "__main__":
+    main()
