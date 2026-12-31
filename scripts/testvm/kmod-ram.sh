@@ -16,7 +16,7 @@ mkdir -p "$L/src/sub" "$L/out/kept" "$L/top"; echo old > "$L/src/below.o"
 mount -t pavofs -o "rules=$D/rules" "$L" "$M"
 cd "$M"
 # with -o later (or pavo_later=1), what's below is what it is after a sync
-export later; later=$(cat /sys/module/bcachefs/parameters/pavo_later 2> /dev/null || true)
+export later; later=$(cat /sys/module/pavofs/parameters/pavo_later 2> /dev/null || true)
 settled() { [[ $later != Y ]] || sync -f "$M"; }
 ram() { settled; [[ -e $M/$1 && ! -e $L/$1 ]]; }
 below() { settled; [[ -e $M/$1 && -e $L/$1 ]]; }

@@ -20,7 +20,7 @@ def get(p):
     with open(p, "rb") as f: return f.read()
 libc = ctypes.CDLL(None, use_errno=True)
 libc.syscall.restype = ctypes.c_long
-later = open("/sys/module/bcachefs/parameters/pavo_later").read() == "Y\n" if os.path.exists("/sys/module/bcachefs/parameters/pavo_later") else False
+later = open("/sys/module/pavofs/parameters/pavo_later").read() == "Y\n" if os.path.exists("/sys/module/pavofs/parameters/pavo_later") else False
 def below(p):
     if later and os.path.ismount(M): sh("sync", "-f", M)
     return os.path.lexists(L + "/" + p)

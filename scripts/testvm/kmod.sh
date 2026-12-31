@@ -19,16 +19,16 @@ case "${1:-}" in
 build)
     tar -c -C "$root/kernel" src | vm 'mkdir -p ~/kr && tar -x -C ~/kr'
     # a failed build must not leave the last one's module to be loaded
-    vm '. ~/.cargo/env; cd ~/kr/src/bcachefs && rm -f bcachefs.ko
+    vm '. ~/.cargo/env; cd ~/kr/src/bcachefs && rm -f pavofs.ko
         make -j"$(nproc)" -C /lib/modules/$(uname -r)/build M=$PWD modules > /tmp/kr.out 2>&1; rc=$?
         # the errors, and the warnings about our own files
         awk "BEGIN { RS = \"\"; ORS = \"\\n\\n\" } /(^|\\n)error|\\*\\*\\*|undefined/ || (/(^|\\n)warning/ && /pavo\\/|lower.rs/)" \
             /tmp/kr.out | head -'${KMOD_LINES:-150}'
-        [ $rc = 0 ] && ls -l bcachefs.ko; exit $rc'
+        [ $rc = 0 ] && ls -l pavofs.ko; exit $rc'
     ;;
 load)
-    vm 'sudo sh -c "dmesg -C; if [ -d /sys/module/bcachefs ]; then rmmod bcachefs; fi
-        insmod /home/pavo/kr/src/bcachefs/bcachefs.ko; dmesg"'
+    vm 'sudo sh -c "dmesg -C; if [ -d /sys/module/pavofs ]; then rmmod pavofs; fi
+        insmod /home/pavo/kr/src/bcachefs/pavofs.ko; dmesg"'
     ;;
 *)
     sed -n '2,/^set/s/^# \{0,1\}//p' "$0"; exit 2 ;;

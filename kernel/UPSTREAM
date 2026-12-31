@@ -10,6 +10,7 @@ locking, data_structures, types.rs, posix/{dev,mode}.rs), the build
 with them (errno, sched, vstructs, sum_refinements, cstruct-macros).
 
 Changed or replaced for PAVO:
+  bcachefs/Makefile*         the module is pavofs.ko, and none is ever downloaded
   bcachefs/mod.rs            only the modules above
   bcachefs/init/module.rs    PAVO's own init and exit
   bcachefs/errcode.rs        plain errnos

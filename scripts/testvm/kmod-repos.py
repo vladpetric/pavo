@@ -11,7 +11,7 @@ tools = sys.argv[2] if len(sys.argv) > 2 else here; slow = float(os.environ.get(
 top = tempfile.mkdtemp(prefix="kmod-repos.", dir=os.environ.get("KMOD_TMP", "/var/tmp")); L, M = top + "/l", top + "/m"
 os.environ.update(HOME=top, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="protocol.file.allow", GIT_CONFIG_VALUE_0="always",
                   GIT_AUTHOR_NAME="x", GIT_AUTHOR_EMAIL="x@x", GIT_COMMITTER_NAME="x", GIT_COMMITTER_EMAIL="x@x")
-later = os.path.exists("/sys/module/bcachefs/parameters/pavo_later") and open("/sys/module/bcachefs/parameters/pavo_later").read() == "Y\n"
+later = os.path.exists("/sys/module/pavofs/parameters/pavo_later") and open("/sys/module/pavofs/parameters/pavo_later").read() == "Y\n"
 def sh(*a, **k): return subprocess.run(a, check=True, **k)
 def git(at, *a): return subprocess.run(["git", "-C", at, *a], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
 def put(p, d=b"x", mode="wb"):

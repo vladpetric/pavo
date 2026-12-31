@@ -8,7 +8,7 @@
 //! parameters set at load, a SetOnce with perm 0, so nothing in sysfs. Ours
 //! are C's: the kernel_param in __param points at C's own
 //! param_ops_bool/uint/int, which parse, print and store the value, at load
-//! and, as perm allows, through /sys/module/bcachefs/parameters/ while the
+//! and, as perm allows, through /sys/module/pavofs/parameters/ while the
 //! module is loaded.
 //!
 //! The value is an atomic with the C type's layout - AtomicBool is bool's,

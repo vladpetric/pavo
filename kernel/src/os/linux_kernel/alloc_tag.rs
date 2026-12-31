@@ -2,7 +2,7 @@
 
 //! Allocation profiling by type: what a Box, a Vec or a pool allocates is
 //! charged to a codetag of the type allocated, so /proc/allocinfo names it -
-//! "rust:0 [bcachefs] func:btree::cache::Btree" - not the allocator every
+//! "rust:0 [pavofs] func:btree::cache::Btree" - not the allocator every
 //! Rust allocation goes through.
 //!
 //! C's alloc_hooks() makes a tag per call site, a static in the alloc_tags
@@ -26,7 +26,7 @@ mod tags {
     const NAME_WORDS: usize = 32;
     const NAME_LEN: usize = NAME_WORDS * 8;
 
-    static MODNAME: [u8; 9] = *b"bcachefs\0";
+    static MODNAME: [u8; 7] = *b"pavofs\0";
     static FILENAME: [u8; 5] = *b"rust\0";
 
     // the asm's struct alloc_tag

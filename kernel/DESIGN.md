@@ -1,8 +1,8 @@
 # PAVO in the kernel
 
-Status: steps 1 and 2 are done: a pass-through filesystem (`pavofs`) that keeps
-ignored files in RAM. Content sharing and step 3 are next. The module is GPL-2.0-only and lives in this
-directory; the rest of the repository keeps its own licence. Neither links the
+Status: 0.9.0 is a filesystem (`pavofs`) that passes all through to the one below but what
+git ignores, which it keeps in RAM, with content sharing. It has no log of its own: LOG.md
+is about a prototype of one. The module is GPL-2.0-only and lives in this directory; the rest of the repository keeps its own licence. Neither links the
 other: they share the log format (DESIGN.md §8) and a small control device.
 
 ## Why

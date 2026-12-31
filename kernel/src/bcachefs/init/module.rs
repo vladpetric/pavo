@@ -32,4 +32,5 @@ crate::init_fn! {
 
 crate::module_info!("license" = "GPL");
 crate::module_info!("description" = "PAVO: a git-aware filesystem");
+crate::module_info!("version" = "0.9.0");
 crate::module_info!("author" = "Vlad Petric");

@@ -2,3 +2,13 @@
 scripts/testvm/vm.local
 __pycache__/
 *.o
+*.cmd
+*.ko
+*.mod
+*.mod.c
+*.o.d
+modules.order
+Module.symvers
+cargo-vendor/
+cargo-vendor.toml
+kernel/src/bcachefs/cargo-target/

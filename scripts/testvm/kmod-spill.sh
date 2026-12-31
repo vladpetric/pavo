@@ -8,7 +8,7 @@ set -euo pipefail
 D=$(mktemp -d /var/tmp/kmod-spill.XXXX)
 L=$D/lower M=$D/m
 trap 'cd /; umount -q "$M" 2> /dev/null || true; umount -q "$L" 2> /dev/null || true; rm -rf --one-file-system "$D"' EXIT
-later=$(cat /sys/module/bcachefs/parameters/pavo_later 2> /dev/null || true)
+later=$(cat /sys/module/pavofs/parameters/pavo_later 2> /dev/null || true)
 trap 'echo "FAILED at line $LINENO: $BASH_COMMAND" >&2' ERR
 mkdir "$L" "$M"; truncate -s 4G "$D/img"
 printf '%s\n' '*.o' 'out/' > "$D/rules"

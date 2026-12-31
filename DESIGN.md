@@ -10,8 +10,8 @@ License: Apache-2.0 OR MIT. Nothing GPL is linked into PAVO. The git-side
 changes (§11) are GPLv2 like the rest of git, and the two talk only over a
 socket protocol.
 
-Status: design, plus `pavo-probe` (§14), which shows that the kernel features
-the design depends on work on the development host.
+Status: this is the design of the first PAVO, in `crates/`. The one that's released is a
+kernel module that came of it, and works differently: [kernel/DESIGN.md](kernel/DESIGN.md).
 
 ## 1. Goals
 

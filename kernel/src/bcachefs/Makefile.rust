@@ -2,7 +2,7 @@
 #
 # bcachefs's Rust, for the kernel build; included from fs/Makefile. cargo
 # builds our crate, mod.rs, and the crates it depends on, which rust.o links
-# into bcachefs.ko. It include!s the bindings to the kernel APIs
+# into pavofs.ko. It include!s the bindings to the kernel APIs
 # kernel::bindings doesn't cover (rust/bindings.rs), with C wrappers for those
 # that are static inlines (rust/extern.c): codegen.rs, the kernel's counterpart
 # of bcachefs-shim, built and run as a host tool.
@@ -282,7 +282,7 @@ bch-rustc-cfg = $(abspath $(objtree))/include/generated/rustc_cfg
 bch-crate = $(patsubst lib%,%,$(basename $(notdir $@)))
 bch-edition = --edition=$(or $(rs-edition),2021)
 
-# Kernel-side rlibs, linked into bcachefs.ko, with kbuild's per-object flags
+# Kernel-side rlibs, linked into pavofs.ko, with kbuild's per-object flags
 # (KASAN, KCOV, RUSTFLAGS_foo.o) as the kernel builds its own crates.
 quiet_cmd_bch_rlib = RUSTC L  $@
       cmd_bch_rlib = $(rs-env) $(RUSTC) $(filter-out --edition=%,$(_rust_flags)) \
@@ -404,7 +404,7 @@ $(obj)/mod.rlibs: $(obj)/rust/bindings.rs $(addprefix $(obj)/,$(bch-arch-asm-rs)
 # The Rust objects, linked into the module as one: rust.o, below, with the
 # objects of mod.rlibs' rlibs.
 bch-rust-gc-in := bch_builtins.o
-bcachefs-y += rust.o rust/extern.o
+pavofs-y += rust.o rust/extern.o
 
 # And what those rules write besides their targets: the rest of the codegen's
 # output, the rlibs' metadata, and the vendored stack's directory - here, as
@@ -496,16 +496,16 @@ endif
 # (a crate's float impls, say: soft-float intrinsics the kernel doesn't have).
 # scripts/rust_gc_link.rs has the roots and what's kept.
 #
-# Its inputs aren't bcachefs.o's members to kbuild, only rust.o is: they're
-# made members - of the module, or built in, as bcachefs.o is - as
+# Its inputs aren't pavofs.o's members to kbuild, only rust.o is: they're
+# made members - of the module, or built in, as pavofs.o is - as
 # Makefile.build does a composite's, so their flags (MODULE, KASAN, KCOV, ...)
-# are a member's. objtool runs on rust.o, as on any member - or on bcachefs.o,
+# are a member's. objtool runs on rust.o, as on any member - or on pavofs.o,
 # when kbuild delays it - not on its inputs: their ORC, return-site and mcount
 # tables would make every function reachable.
 #
 # rust.o is linked, a file symbol from each input: objtool refuses that
 # without --link (since 6.15). kbuild passes it only when it delays objtool to
-# bcachefs.o - IBT, LTO_CLANG, KLP_BUILD - when objtool doesn't run on rust.o
+# pavofs.o - IBT, LTO_CLANG, KLP_BUILD - when objtool doesn't run on rust.o
 # at all; without those, rust.o's run needs its own.
 bch-rust-gc-objs := $(addprefix $(obj)/,$(bch-rust-gc-in))
 # And the hard-float core's metadata: sanitizers are part of the ABI, and it

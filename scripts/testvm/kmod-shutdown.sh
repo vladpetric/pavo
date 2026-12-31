@@ -15,7 +15,7 @@ vm 'cat > /tmp/shutdown.sh' <<'S'
 set -e
 ko=$1 delay=$2 files=$3
 systemctl stop pavo-rules 2> /dev/null || true
-if grep -q '^bcachefs ' /proc/modules; then rmmod bcachefs; fi
+if grep -q '^pavofs ' /proc/modules; then rmmod pavofs; fi
 mkdir -p /etc/systemd/system.conf.d /srv/l /srv/m
 printf '[Manager]\nDefaultTimeoutStartSec=10s\nDefaultTimeoutStopSec=10s\n' > /etc/systemd/system.conf.d/pavo-test.conf
 systemctl daemon-reload

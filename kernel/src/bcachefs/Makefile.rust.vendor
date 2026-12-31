@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0
 #
 # The vendored Rust stack: a patched copy of the kernel's rust/ (vendor/UPSTREAM), in
-# os/linux_kernel/vendor, built into $(obj)/vrust and bundled into bcachefs.ko,
+# os/linux_kernel/vendor, built into $(obj)/vrust and bundled into pavofs.ko,
 # for when the kernel's own Rust can't be used (fs/Makefile.rust decides).
 # Its Rust symbols stay module-local; only the kernel's C ABI crosses the .ko
 # boundary. The kernel tree is only read.
@@ -123,7 +123,7 @@ endif
 # resolve from there.
 bch-vr-bindgen-cflags := $(LINUXINCLUDE) -I$(srctree)/rust/bindings $(KBUILD_CPPFLAGS) \
 	$(filter-out $(bcachefs-codegen-skip-cflags),$(KBUILD_CFLAGS)) \
-	-fno-builtin -D__BINDGEN__ -DMODULE -DKBUILD_MODNAME='"bcachefs"' -w \
+	-fno-builtin -D__BINDGEN__ -DMODULE -DKBUILD_MODNAME='"pavofs"' -w \
 	$(bcachefs-codegen-target)
 
 ifdef CONFIG_GCC_PLUGIN_LATENT_ENTROPY
@@ -282,7 +282,7 @@ $(VRD)/kernel.o: $(VENDOR)/kernel/lib.rs $(VRD)/build_error.o $(VRD)/bindings.o 
 	$(call if_changed_dep,bch_rlib)
 
 # The rust_helper_* C the kernel crate calls; helpers.c #includes helpers/*.c.
-# objtool, as kbuild's own C rule runs it: unless it's delayed to bcachefs.o,
+# objtool, as kbuild's own C rule runs it: unless it's delayed to pavofs.o,
 # nothing else lists the helpers' return sites, and each unpatched return
 # warns ("Unpatched return thunk in use") under UNRET/SRSO.
 quiet_cmd_bch_vr_helpers = CC [M]  $@
@@ -307,7 +307,7 @@ $(obj)/mod.rlibs: $(VRD)/kernel.o $(VRD)/zerocopy.o $(VRD)/libzerocopy_derive.so
 bch-vr-objs := $(addprefix vrust/,core.o compiler_builtins.o ffi.o build_error.o \
 	zerocopy.o pin_init.o bindings.o uapi.o kernel.o)
 bch-rust-gc-in += $(bch-vr-objs)
-bcachefs-y += vrust/helpers.o
+pavofs-y += vrust/helpers.o
 targets += $(bch-vr-objs) vrust/helpers.o $(addprefix vrust/,libmacros.so libpin_init_internal.so \
 	libzerocopy_derive.so) \
 	$(patsubst $(obj)/%,%,$(vr-arch-gen-rs) $(addprefix $(VRD)/rust/,\
