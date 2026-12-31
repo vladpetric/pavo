@@ -8,7 +8,7 @@
 # (and what is moved has a new inode number: in RAM they're from 2^62 on).
 # So there a test file fails only if the first thing in it to go wrong is something else.
 set -euo pipefail
-D=$(mktemp -d /var/tmp/kmod-pjd.XXXX)
+D=$(mktemp -d ${KMOD_TMP:-/var/tmp}/kmod-pjd.XXXX)
 trap 'cd /; umount -q "$D/m" 2> /dev/null || true; umount -q "$D/l" 2> /dev/null || true; rm -rf --one-file-system "$D"' EXIT
 mkdir "$D/l" "$D/m"; truncate -s 4G "$D/img"; mkfs.ext4 -q "$D/img"; mount -o loop "$D/img" "$D/l"
 mode=$1

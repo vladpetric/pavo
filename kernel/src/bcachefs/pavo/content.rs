@@ -208,9 +208,8 @@ pub(super) unsafe fn deny_writers<'a>(inode: *mut c::inode, mapping: *mut c::add
 ///
 /// # Safety
 /// @inode is ours, held and locked, and @from what's below it, by its name in
-/// RAM. If the caller holds a lock of a mapping's, it says it @cant_wait, and
-/// the RAM is freed later.
-pub(super) unsafe fn overflow(fs: &PavoFs, inode: *mut c::inode, from: *mut c::dentry, cant_wait: bool) -> Result<bool, Errno> {
+/// RAM. The caller has no lock of a mapping's: this writes below.
+pub(super) unsafe fn overflow(fs: &PavoFs, inode: *mut c::inode, from: *mut c::dentry) -> Result<bool, Errno> {
     unsafe {
         let Some(ram) = &fs.ram else { return Err(Errno::ENOSPC) };
         if !content_slot(inode).load(Acquire).is_null() || !fs.in_ram(from) || (*inode).i_mode as u32 & c::S_IFMT != c::S_IFREG {
@@ -243,7 +242,7 @@ pub(super) unsafe fn overflow(fs: &PavoFs, inode: *mut c::inode, from: *mut c::d
         content_slot(inode).store(KBox::into_raw(new), Release);
         drop(held);
         refresh(inode);
-        Ok(share::disown(inode, old, left, cant_wait))
+        Ok(share::disown(inode, old, left))
     }
 }
 
@@ -290,7 +289,7 @@ pub(super) unsafe fn settle(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentr
         }
         let ctime = c::inode_get_ctime(inode);
         if fs.in_ram(content(old)) {
-            overflow(fs, inode, lower_dentry(old), false)?;
+            overflow(fs, inode, lower_dentry(old))?;
         } else {
             share::own_locked(inode, old)?;
         }
@@ -554,7 +553,7 @@ pub(super) unsafe fn cap(fs: &PavoFs, inode: *mut c::inode, lower: *mut c::dentr
         }
         let mut seen = super::queue::went(fs);
         loop {
-            match overflow(fs, inode, lower, false) {
+            match overflow(fs, inode, lower) {
                 Err(e) if ram::is_full(e) && fs.queue.as_ref().is_some_and(|q| q.make_room(null_mut(), &mut seen)) => {}
                 r => return r.map(|_| ()),
             }
@@ -577,7 +576,7 @@ pub(super) unsafe fn crowded(fs: &PavoFs, inode: *mut c::inode, lower: *mut c::d
         }
         let size = (c::i_size_read(inode) as u64).max(end as u64);
         if fs.in_ram(lower) && content_slot(inode).load(Acquire).is_null() && share::object(inode).is_none() && room(&fs.lower) > size + HOLES {
-            let _ = overflow(fs, inode, lower, false);
+            let _ = overflow(fs, inode, lower);
         }
     }
 }
@@ -586,8 +585,11 @@ pub(super) unsafe fn crowded(fs: &PavoFs, inode: *mut c::inode, lower: *mut c::d
 /// takes a folio as large as the file has room for, up to 2 MiB, of zeros.
 const HOLES: u64 = 64 << 20;
 
+/// Room in RAM that a file with holes leaves for others, or as much as it has.
+const SPARE: u64 = 16 << 20;
+
 /// @inode has grown, maybe by a hole: it goes below if it has too much of them,
-/// or stays if it can't.
+/// or more than there's room for, or stays if it can't.
 ///
 /// # Safety
 /// @inode is ours, a regular file, held and locked, @lower what's below its
@@ -595,8 +597,11 @@ const HOLES: u64 = 64 << 20;
 pub(super) unsafe fn grown(fs: &PavoFs, inode: *mut c::inode, lower: *mut c::dentry) {
     unsafe {
         let holes = (c::i_size_read(inode) as u64).saturating_sub((*inode).i_blocks as u64 * 512);
-        if holes > HOLES && fs.in_ram(lower) && content_slot(inode).load(Acquire).is_null() && share::object(inode).is_none() {
-            let _ = overflow(fs, inode, lower, false);
+        // A mapping keeps it where it is: then there has to be room for what's
+        // written by that, and for others
+        let much = || holes > HOLES || holes != 0 && fs.ram.as_ref().is_some_and(|ram| holes + holes.min(SPARE) > room(&ram.mnt));
+        if fs.in_ram(lower) && content_slot(inode).load(Acquire).is_null() && share::object(inode).is_none() && much() {
+            let _ = overflow(fs, inode, lower);
         }
     }
 }

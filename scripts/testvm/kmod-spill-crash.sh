@@ -6,7 +6,7 @@
 # tracked one is there, and the next mount clears up.
 #   kmod-spill-crash.sh [ROUNDS] [SEED]
 set -euo pipefail
-D=$(mktemp -d /var/tmp/kmod-crash.XXXX) N=pavo-crash-$$
+D=$(mktemp -d ${KMOD_TMP:-/var/tmp}/kmod-crash.XXXX) N=pavo-crash-$$
 cleanup() {
     cd /; dmsetup resume "$N" 2> /dev/null || true; wait
     for m in m2 l2 m l; do umount -q "$D/$m" 2> /dev/null || true; done

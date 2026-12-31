@@ -4,7 +4,7 @@
 # one. Stops at the first failure.
 #   kmod-ram.sh
 set -euo pipefail
-D=$(mktemp -d /var/tmp/kmod-ram.XXXX)
+D=$(mktemp -d ${KMOD_TMP:-/var/tmp}/kmod-ram.XXXX)
 L=$D/lower M=$D/m
 cleanup() { cd /; umount -q "$M" 2> /dev/null || true; umount -q "$L" 2> /dev/null || true; rm -rf --one-file-system "$D"; }
 trap cleanup EXIT

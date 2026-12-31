@@ -6,7 +6,7 @@
 #   kmod-save.sh UMOUNT.PAVOFS
 set -euo pipefail
 helper=$1
-D=$(mktemp -d /var/tmp/kmod-save.XXXX)
+D=$(mktemp -d ${KMOD_TMP:-/var/tmp}/kmod-save.XXXX)
 L=$D/l M=$D/m
 had=$(readlink /sbin/umount.pavofs || true)
 trap 'cd /; umount -i -q "$M" 2> /dev/null || true; umount -q "$L" 2> /dev/null || true; rm -rf --one-file-system "$D" /sbin/umount.pavofs; [ -z "$had" ] || ln -sf "$had" /sbin/umount.pavofs' EXIT

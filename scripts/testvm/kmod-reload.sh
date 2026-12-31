@@ -6,7 +6,7 @@
 #   kmod-reload.sh MODULE [ROUNDS]
 set -euo pipefail
 ko=$1
-D=$(mktemp -d /var/tmp/kmod-reload.XXXX)
+D=$(mktemp -d ${KMOD_TMP:-/var/tmp}/kmod-reload.XXXX)
 trap 'cd /; umount -q "$D/m" 2> /dev/null || true; rm -rf --one-file-system "$D"' EXIT
 mkdir "$D/w" "$D/m"; git init -q "$D/w"; echo '*.o' > "$D/w/.gitignore"
 leaks=/sys/kernel/debug/kmemleak

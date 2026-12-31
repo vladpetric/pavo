@@ -32,6 +32,7 @@
 #include <linux/swap.h>
 #include <linux/uio.h>
 #include <linux/splice.h>
+#include <linux/statfs.h>
 #include <linux/version.h>
 #include <crypto/sha2.h>
 #include <linux/bvec.h>
@@ -1460,6 +1461,91 @@ bool rust_pavo_mapped(struct address_space *mapping, bool to_write)
 	}
 	return to_write ? mapping_writably_mapped(mapping) :
 			  mapping_mapped(mapping);
+}
+
+/*
+ * tmpfs's operations for a mapping, but with a fault that has others make way.
+ * Those are for a file that has a name, and for one that hasn't.
+ */
+struct pavo_vm_ops {
+	const struct vm_operations_struct *of;
+	struct vm_operations_struct ops;
+};
+
+static struct pavo_vm_ops pavo_vm_ops[4];
+static DEFINE_SPINLOCK(pavo_vm_ops_lock);
+
+/* Who found no room by a fault, and none was made: the fault that's tried again says so */
+static struct task_struct *pavo_gave_up[64];
+
+/* What a write may take there, at most: a folio of 2 MiB */
+static bool pavo_has_room(struct file *file)
+{
+	struct kstatfs st;
+
+	return !vfs_statfs(&file->f_path, &st) && st.f_bavail * st.f_bsize > SZ_2M;
+}
+
+/*
+ * A fault that finds no room in RAM has others go below, as a write does, with
+ * the mm's lock let go of: the worker may wait for what has it, or for a filesystem
+ * that does. Then nothing but VM_FAULT_RETRY can be returned.
+ */
+static vm_fault_t pavo_ram_fault(struct vm_fault *vmf)
+{
+	const struct pavo_vm_ops *ops = container_of(vmf->vma->vm_ops, struct pavo_vm_ops, ops);
+	struct task_struct **gave_up = &pavo_gave_up[hash_ptr(current, 6)];
+	bool failed = READ_ONCE(*gave_up) == current;
+	struct file *file = vmf->vma->vm_file;
+	vm_fault_t ret;
+
+	if (failed)
+		WRITE_ONCE(*gave_up, NULL);
+	ret = ops->of->fault(vmf);
+	if (!(ret & VM_FAULT_SIGBUS) || !(vmf->flags & FAULT_FLAG_ALLOW_RETRY) ||
+	    vmf->pgoff >= DIV_ROUND_UP_ULL(i_size_read(file_inode(file)), PAGE_SIZE))
+		return ret;
+	if (failed && (vmf->flags & FAULT_FLAG_TRIED))
+		return ret;
+	if (vmf->flags & FAULT_FLAG_RETRY_NOWAIT)
+		return VM_FAULT_RETRY;
+
+	/* the mapping may be gone once it's not locked */
+	get_file(file);
+	release_fault_lock(vmf);
+	/* if there's room by now, it's tried once more: it may be something else */
+	if (pavo_has_room(file) || !rust_pavo_others_make_way())
+		WRITE_ONCE(*gave_up, current);
+	fput(file);
+	/* x86 says that it's been tried only after a major one */
+	return VM_FAULT_RETRY | VM_FAULT_MAJOR;
+}
+
+/* @vma is a mapping now, if it's of a file in RAM: of one of tmpfs's */
+void rust_pavo_ram_mapping(struct vm_area_struct *vma)
+{
+	const struct vm_operations_struct *of = vma->vm_ops;
+	int i;
+
+	if (!of || !of->fault || file_inode(vma->vm_file)->i_sb->s_magic != TMPFS_MAGIC)
+		return;
+	for (i = 0; i < ARRAY_SIZE(pavo_vm_ops); i++) {
+		struct pavo_vm_ops *ops = &pavo_vm_ops[i];
+
+		if (!smp_load_acquire(&ops->of)) {
+			spin_lock(&pavo_vm_ops_lock);
+			if (!ops->of) {
+				ops->ops = *of;
+				ops->ops.fault = pavo_ram_fault;
+				smp_store_release(&ops->of, of);
+			}
+			spin_unlock(&pavo_vm_ops_lock);
+		}
+		if (ops->of == of) {
+			vma->vm_ops = &ops->ops;
+			return;
+		}
+	}
 }
 
 /* Nothing is mounted, or will be */

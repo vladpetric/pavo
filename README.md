@@ -171,9 +171,8 @@ Root mounts by `mount -t pavofs ~/src ~/work`, with `-o size=8G` for another lim
 - Hard links between an ignored file and one that isn't are refused, and so are some renames
   of directories; `mv` copies instead.
 - If there's no room on the disk for what's in RAM, an unmount fails, and all stays mounted.
-- A program that writes to a file by `mmap()` can be killed (SIGBUS) if RAM fills up meanwhile, as on a full tmpfs.
-- A program may hang if it maps a file to write to it, with RAM nearly full, just while the disk's filesystem is
-  being frozen, as for a snapshot. Nobody has seen it: the kernel's lock checker says that it could.
+- A program that writes to an ignored file by `mmap()` can be killed (SIGBUS) if RAM is full, and
+  nothing else in it can go to disk.
 - With SELinux, all that's mounted is `unlabeled_t`. That's no matter to users' own programs, but
   confined ones, such as a web server, may be refused.
 - With Secure Boot, the machine has to trust the key that DKMS signs modules with:

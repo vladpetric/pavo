@@ -288,7 +288,7 @@ unsafe fn overflowed(file: *mut c::file, e: Errno, full: &mut Full) -> bool {
     if !ram::is_full(e) {
         return false;
     }
-    match unsafe { content::overflow(fs_of((*file).f_inode), (*file).f_inode, lower_dentry(dentry_of(file)), false) } {
+    match unsafe { content::overflow(fs_of((*file).f_inode), (*file).f_inode, lower_dentry(dentry_of(file))) } {
         Ok(_) => true,
         Err(Errno::EXDEV) if full.tries > 0 => {
             full.tries -= 1;
@@ -710,9 +710,6 @@ impl Rest {
     }
 }
 
-/// Room in RAM that a mapping leaves for others.
-const SPARE: u64 = 16 << 20;
-
 /// In a directory's position: it's in its RamDir. A file's position may be
 /// negative, but for the few that are errors.
 const RAM_POS: i64 = i64::MIN;
@@ -1078,19 +1075,7 @@ impl StackFileOps for DataFile {
     /// faults.
     fn mmap(file: *mut c::file, vma: *mut c::vm_area_struct) -> Result<(), Errno> {
         unsafe {
-            // A fault that finds no room in RAM kills the writer. So a file
-            // that has holes there may be no room for goes below first
             let inode = (*file).f_inode;
-            if let (Some(ram), true) = (&fs_of(inode).ram, c::rust_vma_may_write_shared(vma)) {
-                let dentry = dentry_of(file);
-                let holes = (c::i_size_read(inode) as u64).saturating_sub((*inode).i_blocks as u64 * 512);
-                // its lock comes before mmap's elsewhere, so it's not waited for
-                if ram.mnt.has(content(dentry)) && holes + SPARE > content::room(&ram.mnt) && c::rust_inode_trylock(inode)
-                {
-                    let _ = content::overflow(fs_of(inode), inode, lower_dentry(dentry), true);
-                    c::inode_unlock(inode);
-                }
-            }
             // One that would see what's written later mustn't be of an object.
             // Nobody has the lock for long who isn't writing, and then there is
             // none; if it can't be had, it's as when contents move below
@@ -1105,6 +1090,11 @@ impl StackFileOps for DataFile {
                     c::rust_pavo_nap();
                 }
             }
+            let below = |real| {
+                ret_to_result_void(c::backing_file_mmap(real, vma, &mut ctx(file)))?;
+                c::rust_pavo_ram_mapping(vma);
+                Ok(())
+            };
             // it's Reading only once it needn't wait
             let map = || {
                 let _reading = Reading::of(inode);
@@ -1117,12 +1107,12 @@ impl StackFileOps for DataFile {
                     ret_to_result_void(c::rust_pavo_mapping(real.0.as_ptr(), vma))?;
                     // moved_out() waits for nobody
                     if o.file() == was {
-                        return ret_to_result_void(c::backing_file_mmap(real.0.as_ptr(), vma, &mut ctx(file)));
+                        return below(real.0.as_ptr());
                     }
                 }
                 let real = real(file)?;
                 ret_to_result_void(c::rust_pavo_mapping(real, vma))?;
-                ret_to_result_void(c::backing_file_mmap(real, vma, &mut ctx(file)))
+                below(real)
             };
             if c::rust_vma_may_write_shared(vma) { maps_of(inode).make(map) } else { map() }
         }

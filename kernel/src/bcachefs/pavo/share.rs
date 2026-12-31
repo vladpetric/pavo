@@ -382,14 +382,14 @@ pub(super) unsafe fn own_locked(inode: *mut c::inode, dentry: *mut c::dentry) ->
                 // who has it mapped would see what's written
                 let mapping = (*content_inode(inode)).i_mapping;
                 if content::mapped(mapping) || rehouse(ram, o).is_err() {
-                    return content::overflow(fs, inode, lower_dentry(dentry), false).map(|_| ());
+                    return content::overflow(fs, inode, lower_dentry(dentry)).map(|_| ());
                 }
                 share.object.store(null_mut(), Release);
                 c::rust_pavo_synchronize();
                 put(o);
                 // or has got it from the object since
                 if content::mapped(mapping) {
-                    return content::overflow(fs, inode, lower_dentry(dentry), false).map(|_| ());
+                    return content::overflow(fs, inode, lower_dentry(dentry)).map(|_| ());
                 }
             } else {
                 share.object.store(null_mut(), Release);
@@ -413,7 +413,7 @@ pub(super) unsafe fn own_locked(inode: *mut c::inode, dentry: *mut c::dentry) ->
             // it goes on below, then, from the object
             Err(e) if ram::is_full(e) && content_slot(inode).load(Acquire).is_null() => {
                 punch(fs, inode);
-                return content::overflow(fs, inode, lower_dentry(dentry), false).map(|_| ());
+                return content::overflow(fs, inode, lower_dentry(dentry)).map(|_| ());
             }
             Err(e) => return Err(e),
         }
@@ -480,9 +480,9 @@ impl Left {
 ///
 /// # Safety
 /// @inode is ours, held, and has its data elsewhere already.
-unsafe fn leave(inode: *mut c::inode, mut left: KBox<Left>, cant_wait: bool) -> bool {
+unsafe fn leave(inode: *mut c::inode, mut left: KBox<Left>) -> bool {
     unsafe {
-        if !cant_wait && !content::being_read(inode) {
+        if !content::being_read(inode) {
             return left.done(inode);
         }
         c::ihold(inode);
@@ -765,7 +765,7 @@ unsafe fn home(fs: &PavoFs, inode: *mut c::inode) -> (&LowerMnt, *mut c::inode) 
 ///
 /// # Safety
 /// @inode is ours, and locked, and had @from below it.
-pub(super) unsafe fn disown(inode: *mut c::inode, from: LowerFile, mut left: KBox<Left>, cant_wait: bool) -> bool {
+pub(super) unsafe fn disown(inode: *mut c::inode, from: LowerFile, mut left: KBox<Left>) -> bool {
     unsafe {
         let own = match NonNull::new(share_of(inode).object.swap(null_mut(), AcqRel)) {
             None => true,
@@ -784,7 +784,7 @@ pub(super) unsafe fn disown(inode: *mut c::inode, from: LowerFile, mut left: KBo
         if own {
             left.file = Some(from);
         }
-        leave(inode, left, cant_wait)
+        leave(inode, left)
     }
 }
 
@@ -1132,7 +1132,7 @@ unsafe fn host(inode: *mut c::inode, changes: u32, id: &Id) -> Result<NonNull<Ob
             // nobody else knows of it
             left.object = Some(o);
             left.last = true;
-            leave(inode, left, false);
+            leave(inode, left);
             unpin(ram, inode);
         }
         c::inode_unlock(inode);
@@ -1157,7 +1157,7 @@ unsafe fn give(inode: *mut c::inode, changes: u32, object: NonNull<Object>) {
             if !unread(inode) || c::rust_open_for_write(inode) || content::mapped((*content_inode(inode)).i_mapping) {
                 share.object.store(null_mut(), SeqCst);
                 left.object = Some(object);
-                leave(inode, left, false);
+                leave(inode, left);
                 unpin(ram, inode);
             } else {
                 punch(fs, inode);

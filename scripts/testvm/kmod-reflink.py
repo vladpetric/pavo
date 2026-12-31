@@ -6,7 +6,7 @@ nobody can tell. Stops at the first failure.
 import mmap, os, random, shutil, subprocess, sys, tempfile, threading, time
 
 fs = sys.argv[1]; can = fs != "ext4"
-top = tempfile.mkdtemp(prefix="kmod-reflink.", dir="/var/tmp"); F = top + "/fs"; pool = "pavoreflink"
+top = tempfile.mkdtemp(prefix="kmod-reflink.", dir=os.environ.get("KMOD_TMP", "/var/tmp")); F = top + "/fs"; pool = "pavoreflink"
 LS, MS = [F + "/a", F + "/b"], [top + "/ma", top + "/mb"]
 def sh(*a): subprocess.run(a, check=True)
 def mount(i, opts=""): sh("mount", "-t", "pavofs", "-o", f"rules={top}/rules{opts}", LS[i], MS[i])

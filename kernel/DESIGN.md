@@ -217,16 +217,18 @@ Not possible, and EXDEV: a hard link between the two layers; moving a directory
 from one to the other, or a file that has several names; moving a file from below
 into a directory that is only in RAM. mv and ln -f's users copy then.
 
-A write through a shared mapping can't move the file it is of: if RAM may not
-have room for all of it, it goes below when it's mapped; one that finds no room
-later gets SIGBUS, as on a full disk.
-A write(2) to a file that a mapping keeps in RAM has others go below for it, and is
-ENOSPC only once there are none that can (kmod-evict.py).
+A write through a shared mapping can't move the file it is of. So a file goes below as
+it grows by a hole that RAM may not have room for, which is before it's mapped; and a
+fault that finds no room has others go below, as a write(2) does. mmap(2) moves nothing:
+that would write to the filesystem below with the process's mmap lock held, which lockdep
+says isn't in order with an fiemap(2) that has a file locked and faults.
 
-**To be changed:** the move below at mmap(2), if there's little room in RAM, writes to
-the filesystem there with the process's mmap lock held. Lockdep says that it's not in
-order with an fiemap(2) that has a file locked and faults: a hang would take a freeze
-of that filesystem just then, and a third who wants to write to that same file.
+Nor may the fault wait with that lock. tmpfs's operations for a mapping are wrapped for
+that (shim.c's pavo_ram_fault()): the fault lets go of its lock, has others make way, and
+is tried again by the kernel. It's SIGBUS, as on a full disk, only once there are none that
+can. A write(2) to a file that a mapping keeps in RAM is ENOSPC then, too. Who faults from
+within the kernel in a way that can't be tried again gets the error at once
+(kmod-evict.py).
 
 As on tmpfs, and not as on a disk: writing through a mapping doesn't change a
 file's mtime. And what is written below at unmount has new ctimes.

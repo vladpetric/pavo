@@ -154,6 +154,7 @@ ssize_t rust_pavo_copy_direct(struct file *old, struct file *new, loff_t pos, si
 int rust_pavo_flush(struct file *file, loff_t pos, size_t len);
 void rust_pavo_nap(void);
 int rust_pavo_mapping(struct file *real, struct vm_area_struct *vma);
+void rust_pavo_ram_mapping(struct vm_area_struct *vma);
 bool rust_pavo_mapped(struct address_space *mapping, bool to_write);
 void rust_pavo_mapping_exit(void);
 void rust_pavo_memory(u64 *available, u64 *usable, u64 *all);

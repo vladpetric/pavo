@@ -6,7 +6,7 @@ was fsynced is all there after, in each of them.
 import os, random, shutil, subprocess, sys, tempfile, time
 
 rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 20; r = random.Random(int(sys.argv[2]) if len(sys.argv) > 2 else 1)
-top = tempfile.mkdtemp(prefix="kmod-reflink-crash.", dir="/var/tmp"); F, M = top + "/fs", top + "/m"
+top = tempfile.mkdtemp(prefix="kmod-reflink-crash.", dir=os.environ.get("KMOD_TMP", "/var/tmp")); F, M = top + "/fs", top + "/m"
 def sh(*a, **k): return subprocess.run(a, check=True, **k)
 some = none = 0
 try:

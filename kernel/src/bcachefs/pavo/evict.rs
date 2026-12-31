@@ -126,7 +126,7 @@ unsafe fn one(f: &Cold) -> Result<bool, Errno> {
         let still = lower_inode(inode) == f.file.inode() && (*inode).__bindgen_anon_1.i_nlink != 0 &&
             content_slot(inode).load(core::sync::atomic::Ordering::Acquire).is_null() &&
             !c::rust_open_for_write(inode) && !content::mapped((*f.file.inode()).i_mapping) && !share::has_others(inode);
-        let r = if still { content::overflow(fs, inode, f.file.as_ptr(), false) } else { Ok(false) };
+        let r = if still { content::overflow(fs, inode, f.file.as_ptr()) } else { Ok(false) };
         if r.is_ok() && still {
             // for its memory to be free soon, too
             c::filemap_flush((*super::content::content_inode(inode)).i_mapping);

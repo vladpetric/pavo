@@ -4,7 +4,7 @@
 # and go at once. Fails on the first difference.
 #   kmod-mounts.sh [SECONDS]
 set -euo pipefail
-D=$(mktemp -d /var/tmp/kmod-mounts.XXXX)
+D=$(mktemp -d ${KMOD_TMP:-/var/tmp}/kmod-mounts.XXXX)
 trap 'umount -q "$D"/m* 2>/dev/null || true; rm -rf --one-file-system "$D"' EXIT
 mkdir "$D"/{lower,other,m1,m2,m3,m4,m5,m6}
 

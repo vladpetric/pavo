@@ -7,7 +7,7 @@ Stops at the first failure.
 KMOD_PLAIN=1: that race alone, on ext4 alone."""
 import ctypes, errno, fcntl, mmap, os, random, shutil, subprocess, sys, tempfile, threading, time
 
-top = tempfile.mkdtemp(prefix="kmod-open.", dir="/var/tmp")
+top = tempfile.mkdtemp(prefix="kmod-open.", dir=os.environ.get("KMOD_TMP", "/var/tmp"))
 L, M = top + "/l", top + "/m"
 os.mkdir(L); os.mkdir(M); os.chmod(top, 0o755)
 def sh(*a): subprocess.run(a, check=True)

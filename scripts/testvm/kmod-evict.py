@@ -4,7 +4,7 @@ What goes below is what nobody has used for longest, when the RAM layer is
 nearly full and when the machine is short of memory; never what's in use, and
 nothing changes by it. Stops at the first failure.
     kmod-evict.py          in $KMOD_TMP, which needs 20 GiB, or /var/tmp"""
-import array, errno, fcntl, mmap, os, random, shutil, subprocess, tempfile, time
+import array, ctypes, errno, fcntl, mmap, os, random, shutil, subprocess, tempfile, time
 
 top = tempfile.mkdtemp(prefix="kmod-evict.", dir=os.environ.get("KMOD_TMP", "/var/tmp")); L, M = top + "/l", top + "/m"
 def sh(*a): subprocess.run(a, check=True)
@@ -100,6 +100,57 @@ try:
         for i in range(52): assert get(f"{M}/other{i}.o") == big[i * MB:(i + 1) * MB], (turn, i)
         [os.unlink(p.path) for p in os.scandir(M) if p.name.endswith(".o")]
     print("others went for one that's mapped ok", flush=True); sh("umount", M)
+
+    # What's written by a mapping has others go, too, if RAM has filled up since
+    sh("mount", "-t", "pavofs", "-o", f"rules={top}/rules,size=64M", L, M); base = info("Shmem")
+    def fits():
+        fd = holes("fits.o", 40 * MB); os.close(fd); r = in_ram(M + "/fits.o"); os.unlink(M + "/fits.o"); return r
+    def freed():
+        """What's deleted is out of RAM, and there's room for others: tmpfs says so a moment later."""
+        until(lambda: f"{info('Shmem') - base} MiB kept", lambda: info("Shmem") - base <= 3); until("no room again", fits)
+    def apart(f, *a):
+        """How it ends, in a process of its own: a fault may kill it."""
+        pid = os.fork()
+        if pid == 0:
+            ctypes.CDLL(None).prctl(4, 0) # PR_SET_DUMPABLE: a crash report of it would fill the disk
+            try: f(*a); os._exit(0)
+            except BaseException as e: print(f"{e!r}"[:300], flush=True); os._exit(1)
+        return pid
+    def ended(pid): return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    def holes(name, size):
+        fd = os.open(f"{M}/{name}", os.O_RDWR | os.O_CREAT | os.O_TRUNC); os.ftruncate(fd, size); return fd
+    def fill(m, how, at, size):
+        if how == "write": m[at:at + size] = big[at:at + size]
+        elif how == "read": assert m[at:at + size] == bytes(size)
+        else:
+            # the kernel's own copy to it
+            fd = os.open(top + "/big", os.O_RDONLY); assert os.preadv(fd, [memoryview(m)[at:at + size]], at) == size; os.close(fd)
+    put(top + "/big", big[:40 * MB])
+    for turn, how in enumerate(("write", "read", "copy") * 3):
+        freed(); fd = holes("mapped.o", 40 * MB); m = mmap.mmap(fd, 40 * MB); assert in_ram(M + "/mapped.o"), (turn, info("Shmem") - base)
+        for i in range(52): put(f"{M}/other{i}.o", big[i * MB:(i + 1) * MB])
+        # several at once, too
+        pids = [apart(fill, m, how, i * 10 * MB, 10 * MB) for i in range(4)] if turn > 2 else [apart(fill, m, how, 0, 40 * MB)]
+        ends = [ended(pid) for pid in pids]; assert not any(ends), f"by a mapping, {how}: ended by {ends}"
+        assert os.pread(fd, 41 * MB, 0) == (bytes(40 * MB) if how == "read" else big[:40 * MB]), how; assert in_ram(M + "/mapped.o"); m.close(); os.close(fd)
+        for i in range(52): assert get(f"{M}/other{i}.o") == big[i * MB:(i + 1) * MB], (turn, i)
+        [os.unlink(p.path) for p in os.scandir(M) if p.name.endswith(".o")]
+    print("others went for what a mapping wrote ok", flush=True)
+    # with none that can go it's as on a full disk, soon; and there's room again after
+    freed(); fds = [holes(f"both{i}.o", 28 * MB) for i in range(2)]; third = holes("both2.o", 6 * MB); maps = [mmap.mmap(fd, 28 * MB) for fd in fds] + [mmap.mmap(third, 6 * MB)]
+    [os.ftruncate(fd, 40 * MB) for fd in fds]; assert all(in_ram(f"{M}/both{i}.o") for i in range(3)); [m.resize(40 * MB) for m in maps[:2]]
+    t = time.time(); ends = [ended(apart(fill, m, "write", 0, 40 * MB)) for m in maps[:2]]; assert ends == [0, -7], ends
+    assert time.time() - t < 30 * float(os.environ.get("KMOD_SLOW", 1)), time.time() - t
+    maps[0].close(); os.close(fds[0]); os.unlink(M + "/both0.o"); assert ended(apart(fill, maps[1], "write", 0, 40 * MB)) == 0
+    assert maps[1][:] == big[:40 * MB]; [m.close() for m in maps[1:]]; os.close(fds[1]); os.close(third); [os.unlink(f"{M}/both{i}.o") for i in (1, 2)]
+    print("none could go for a mapping ok", flush=True)
+    freed()
+    # one with more holes than there's room for goes when it gets them, not when it's mapped
+    for i in range(52): put(f"{M}/other{i}.o", big[i * MB:(i + 1) * MB])
+    fd = holes("large.o", 40 * MB); assert not in_ram(M + "/large.o"), "it isn't below before it's mapped"
+    small = holes("small.o", 64 << 10); assert in_ram(M + "/small.o"); os.close(small)
+    with mmap.mmap(fd, 40 * MB) as m: assert ended(apart(fill, m, "write", 0, 40 * MB)) == 0
+    assert os.pread(fd, 41 * MB, 0) == big[:40 * MB]; os.close(fd); print("too many holes ok", flush=True); sh("umount", M)
 
     # mapped to be written to just as they are moved
     sh("mount", "-t", "pavofs", "-o", f"rules={top}/rules,size=64M", L, M)

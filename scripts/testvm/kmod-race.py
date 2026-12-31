@@ -5,7 +5,7 @@ at the second has to be below, whichever path it was made by.
     kmod-race.py [SECONDS]"""
 import os, random, shutil, subprocess, sys, tempfile, threading, time
 
-top = tempfile.mkdtemp(prefix="kmod-race.", dir="/var/tmp")
+top = tempfile.mkdtemp(prefix="kmod-race.", dir=os.environ.get("KMOD_TMP", "/var/tmp"))
 L, M = top + "/l", top + "/m"
 os.mkdir(L); os.mkdir(M); os.makedirs(L + "/a/sub")
 open(top + "/rules", "w").write("/a/**/*.t\n")
