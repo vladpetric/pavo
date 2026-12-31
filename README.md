@@ -3,6 +3,8 @@
 Persistent Asynchronous Versioned Overlay: a git-aware filesystem for Linux, in Rust.
 (Also Latin for "peacock".)
 
+**[The slides](docs/slides.pdf)** are the short, cheeky version: 14 pages, one peacock, traces of Clippy.
+
 Mount it on top of a git clone, or a directory full of them, and work there:
 
 - **What git ignores stays in RAM**, as on tmpfs. It's saved to the clone at a clean
@@ -183,6 +185,7 @@ Root mounts by `mount -t pavofs ~/src ~/work`, with `-o size=8G` for another lim
 - `kernel/`: the module, its helpers, and its design: [DESIGN.md](kernel/DESIGN.md). To build it by hand:
   `cargo vendor --locked cargo-vendor > cargo-vendor.toml` in `kernel/src`, and then in `kernel/src/bcachefs`,
   `make -C /lib/modules/$(uname -r)/build M=$PWD modules`.
+- `docs/slides.pdf`: what PAVO is, for people with little time.
 - `scripts/testvm/`: the module's tests, `kmod-*`. They need a VM of their own, and root there.
 - `crates/`: the first PAVO, a FUSE filesystem with its own log, and the reference that the
   module was compared with. [DESIGN.md](DESIGN.md) is about that one. `formal/` and `fuzz/` are its too.
