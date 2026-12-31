@@ -20,18 +20,51 @@ until the unmount. [kernel/DESIGN.md](kernel/DESIGN.md) has the measurements.
 A bug in it can take the machine down. Try it in a VM first, and on nothing that you have
 no copy of. [What to know](#what-to-know) is short: do read it.
 
+## Compatibility
+
+PAVO is a kernel module, so what counts is the **kernel**: Linux **6.12**, or **7.0 to 7.4**, on **x86-64**.
+`uname -r` says which one you run. Where the table has "yes" or "with", the module's tests pass on that kernel:
+
+| Distribution | Its own kernel | Works? |
+|---|---|---|
+| Ubuntu 26.04 | 7.0 | yes |
+| Ubuntu 24.04 | 6.8, or 7.0 (HWE) | with the HWE kernel, [see below](#a-newer-kernel) |
+| Debian 13 | 6.12 | yes |
+| Debian 12 | 6.1, or 6.12 (backports) | with the one from backports, [see below](#a-newer-kernel) |
+| AlmaLinux 10 | 6.12 | yes |
+| RHEL 10 | 6.12 | should: AlmaLinux 10 has the same kernel, but RHEL itself wasn't tried |
+| RHEL 9, AlmaLinux 9 | 5.14 | no |
+
+- **Other distributions** may work if their kernel is in the range, but weren't tried.
+- **Within the range**, kernel.org's 7.3 is tested the most, with xfstests as well. 7.4 was tested with
+  PAVO 0.9.1, and 7.1 and 7.2 weren't.
+- **Any other kernel is refused** by `install.sh`: older ones, 6.13 to 6.19, and those after 7.4. If an update
+  brings one that's too new, PAVO isn't there when it's booted. Your clones are, as ever: boot the
+  older kernel, or wait for a PAVO that knows the new one.
+- **Your clones** have to be on ext4, XFS, btrfs or ZFS.
+- **To build it**: Rust 1.91 or later, from rustup, and the distribution's own GCC (12 to 15 were tried).
+
+### A newer kernel
+
+Ubuntu 24.04, if `uname -r` says 6.8:
+
+```sh
+sudo apt install linux-generic-hwe-24.04
+sudo reboot
+```
+
+Debian 12:
+
+```sh
+echo 'deb http://deb.debian.org/debian bookworm-backports main' | sudo tee /etc/apt/sources.list.d/backports.list
+sudo apt update
+sudo apt install -t bookworm-backports linux-image-amd64 linux-headers-amd64
+sudo reboot
+```
+
 ## Quick start
 
-On x86-64, with your clones in `~/src`, on ext4, XFS, btrfs or ZFS. It takes Linux **6.12**, or
-**7.0 to 7.4**, which these have:
-
-| | Linux |
-|---|---|
-| Ubuntu 26.04 | its own, 7.0 |
-| Ubuntu 24.04 | 7.0, from `linux-generic-hwe-24.04` |
-| Debian 13 | its own, 6.12 |
-| Debian 12 | 6.12, from `bookworm-backports` |
-| AlmaLinux 10, and so RHEL 10 | its own, 6.12 |
+With your clones in `~/src`, on a system from the table above:
 
 **1. What it's built with.** On Ubuntu or Debian:
 
@@ -39,11 +72,14 @@ On x86-64, with your clones in `~/src`, on ext4, XFS, btrfs or ZFS. It takes Lin
 sudo apt install dkms build-essential git python3 curl libclang-dev linux-headers-$(uname -r)
 ```
 
+On Debian 13, `linux-headers-amd64` too: it brings the headers of each new kernel, without which DKMS can't
+build PAVO for it.
+
 On AlmaLinux (on RHEL, [EPEL](https://docs.fedoraproject.org/en-US/epel/getting-started/) is added in another way):
 
 ```sh
 sudo dnf install epel-release
-sudo dnf install dkms gcc make git python3 curl clang-devel kernel-devel-$(uname -r)
+sudo dnf install dkms gcc make git python3 curl clang-devel kernel-devel kernel-devel-$(uname -r)
 ```
 
 And Rust, on each:
@@ -71,6 +107,8 @@ cd ~/work/some-project && make             # what git ignores stays in RAM
 ```
 
 When you're done, `pavo umount ~/work` saves that to `~/src`. A shutdown does so too.
+
+**To update**, unmount, and in PAVO's clone: `git pull && sudo ./install.sh`.
 
 **4. vcache, for builds that are the same in each clone.** PAVO keeps identical files in RAM
 once, but compilers write the clone's path into what they make. [vcache](https://github.com/Unto-Labs/vcache)
@@ -131,6 +169,9 @@ Root mounts by `mount -t pavofs ~/src ~/work`, with `-o size=8G` for another lim
 - Hard links between an ignored file and one that isn't are refused, and so are some renames
   of directories; `mv` copies instead.
 - If there's no room on the disk for what's in RAM, an unmount fails, and all stays mounted.
+- A program that writes to a file by `mmap()` can be killed (SIGBUS) if RAM fills up meanwhile, as on a full tmpfs.
+- A program may hang if it maps a file to write to it, with RAM nearly full, just while the disk's filesystem is
+  being frozen, as for a snapshot. Nobody has seen it: the kernel's lock checker says that it could.
 - With SELinux, all that's mounted is `unlabeled_t`. That's no matter to users' own programs, but
   confined ones, such as a web server, may be refused.
 - With Secure Boot, the machine has to trust the key that DKMS signs modules with:
