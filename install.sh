@@ -24,7 +24,8 @@ if [ "${1:-}" = --remove ]; then
 fi
 
 kernel=$(uname -r)
-case $kernel in 7.3.*) ;; *) die "this is Linux $kernel, and PAVO $version is for 7.3" ;; esac
+for_kernel() { case $1 in 7.[0-4].*) ;; *) false ;; esac; }
+for_kernel "$kernel" || die "this is Linux $kernel, and PAVO $version is for 7.0 to 7.4"
 need=()
 for c in dkms make gcc git python3 sudo findmnt; do command -v $c > /dev/null || need+=("$c"); done
 [ -e "/lib/modules/$kernel/build/Makefile" ] || need+=("the headers of Linux $kernel")
@@ -59,6 +60,13 @@ tar -C "$here/kernel" --exclude=cargo-vendor --exclude='cargo-vendor.toml' --exc
 echo "== built for Linux $kernel: a few minutes"
 dkms add "$name/$version" > /dev/null
 dkms install "$name/$version" -k "$kernel" || { tail -20 "/var/lib/dkms/$name/$version/build/make.log" >&2; die "it didn't build"; }
+# and for those that may be booted next: DKMS does it by itself only for one installed later
+for k in /lib/modules/*/build/Makefile; do
+    k=${k#/lib/modules/} k=${k%/build/Makefile}
+    if [ "$k" = "$kernel" ] || ! for_kernel "$k"; then continue; fi
+    echo "== and for Linux $k"
+    dkms install "$name/$version" -k "$k" > /dev/null 2>&1 || echo "install.sh: it didn't build for Linux $k, and won't be there when that is booted" >&2
+done
 
 "$here/kernel/tools/install.sh"
 install -m 755 "$here/kernel/tools/pavo" $lib/

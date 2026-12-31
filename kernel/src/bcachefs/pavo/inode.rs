@@ -276,7 +276,7 @@ impl PavoInode {
 
     /// The one over @lower, if it's in memory.
     pub(super) fn find(sb: &SuperBlock<PavoFs>, lower: *mut c::inode) -> Option<RefGuard<Self>> {
-        let found = unsafe { c::ilookup5(sb.as_ptr(), lower as usize as u64, Some(is_over), lower.cast()) };
+        let found = unsafe { c::ilookup5(sb.as_ptr(), lower as usize as _, Some(is_over), lower.cast()) };
         // SAFETY: ilookup5()'s reference
         NonNull::new(found).map(|found| unsafe { RefGuard::adopt(found.cast::<PavoInode>().as_ref()) })
     }
@@ -402,7 +402,11 @@ crate::vfs_ops! {
     fn get_link(dentry: *mut c::dentry, inode: *mut c::inode, done: *mut c::delayed_call) -> *const c_char;
 
     fn lookup(dir: *mut c::inode, dentry: *mut c::dentry, _flags: u32) -> *mut c::dentry;
+    #[cfg(linux_ge = "7.3")]
     fn create(_idmap: RawIdmap, dir: *mut c::inode, dentry: *mut c::dentry, mode: umode_t) -> Result<(), Errno>;
+    #[cfg(not(linux_ge = "7.3"))]
+    fn create(_idmap: RawIdmap, dir: *mut c::inode, dentry: *mut c::dentry, mode: umode_t) -> Result<(), Errno>
+        => from (idmap: RawIdmap, dir: *mut c::inode, dentry: *mut c::dentry, mode: umode_t, _excl: bool) { (idmap, dir, dentry, mode) };
     fn link(old: *mut c::dentry, dir: *mut c::inode, dentry: *mut c::dentry) -> Result<(), Errno>;
     fn unlink(dir: *mut c::inode, dentry: *mut c::dentry) -> Result<(), Errno>;
     fn symlink(_idmap: RawIdmap, dir: *mut c::inode, dentry: *mut c::dentry, target: &core::ffi::CStr)

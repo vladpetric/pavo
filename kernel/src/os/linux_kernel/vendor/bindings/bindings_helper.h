@@ -68,6 +68,7 @@
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 #include <linux/xarray.h>
+#include <linux/xattr.h>
 
 /*
  * vendored: errno.h's since 7.0; before, the filesystems' own headers

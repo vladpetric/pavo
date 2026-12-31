@@ -862,7 +862,7 @@ dependencies = [
 
 [[package]]
 name = "pavo"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "clap",
  "env_logger",
@@ -874,7 +874,7 @@ dependencies = [
 
 [[package]]
 name = "pavo-core"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "bstr",
  "crc-fast",
@@ -890,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "pavo-exhaust"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "gix-hash",
  "libc",
@@ -900,7 +900,7 @@ dependencies = [
 
 [[package]]
 name = "pavo-fuse"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "io-uring",
  "libc",
@@ -909,7 +909,7 @@ dependencies = [
 
 [[package]]
 name = "pavo-probe"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "libc",
 ]

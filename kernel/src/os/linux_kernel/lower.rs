@@ -35,7 +35,8 @@ use crate::util::os_str::{OsStr, OsStrExt};
 /// The idmap everything below is reached with: none. LowerMnt::clone()
 /// refuses an idmapped mount.
 pub fn no_idmap() -> RawIdmap {
-    &raw mut c::nop_mnt_idmap
+    // const from 7.4, as RawIdmap is
+    (&raw const c::nop_mnt_idmap).cast_mut()
 }
 
 /// A pointer the VFS returned: it, or its ERR_PTR()'s error.

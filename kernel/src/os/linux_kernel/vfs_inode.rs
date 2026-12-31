@@ -461,7 +461,7 @@ impl<I: IsInode> NewInode<I> {
     /// filled in already: nothing waits on it.
     pub fn insert(self, hash: u64, test: InodeTest, data: *mut core::ffi::c_void) -> Result<RefGuard<I>, Errno> {
         let ours = self.0.as_ptr().cast::<c::inode>();
-        let got = unsafe { c::inode_insert5(ours, hash, Some(test), None, data) };
+        let got = unsafe { c::inode_insert5(ours, hash as _, Some(test), None, data) };
         if got == ours {
             unsafe { c::unlock_new_inode(got) };
             let _ = ManuallyDrop::new(self);

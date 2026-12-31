@@ -16,13 +16,13 @@ Mount it on top of a git clone, or a directory full of them, and work there:
 Builds take as long as on ext4, and write far less: GCC 16 wrote 0.1 GB instead of 2.7,
 until the unmount. [kernel/DESIGN.md](kernel/DESIGN.md) has the measurements.
 
-**0.9.0 is a first release of a kernel module that has only run in virtual machines so far.**
+**0.9 is a first release of a kernel module that has only run in virtual machines so far.**
 A bug in it can take the machine down. Try it in a VM first, and on nothing that you have
 no copy of. [What to know](#what-to-know) is short: do read it.
 
 ## Quick start
 
-On Linux **7.3**, x86-64, with your clones in `~/src`, on ext4, XFS, btrfs or ZFS.
+On Linux **7.0 to 7.4**, x86-64, with your clones in `~/src`, on ext4, XFS, btrfs or ZFS.
 
 **1. What it's built with.** On Ubuntu or Debian:
 
@@ -33,7 +33,7 @@ curl https://sh.rustup.rs -sSf | sh        # Rust, if you don't have it: 1.91 or
 rustup component add rust-src
 ```
 
-**2. PAVO.** A minute or two; DKMS builds it again by itself for each new 7.3 kernel:
+**2. PAVO.** A minute or two for each kernel you have in that range; DKMS builds it by itself for new ones:
 
 ```sh
 git clone https://github.com/vladpetric/pavo
