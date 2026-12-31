@@ -69,10 +69,8 @@ impl Table {
         }
 
         let mut buf = Buf(null_mut());
-        let mut size = 0;
         let len = unsafe {
-            c::kernel_read_file_from_path(name.as_ptr().cast(), 0, &mut buf.0, TEXT_MAX, &mut size,
-                                          c::kernel_read_file_id_READING_UNKNOWN)
+            c::rust_pavo_read_file(name.as_ptr().cast(), &mut buf.0, TEXT_MAX)
         };
         ret_to_result_void((len as c_int).min(0))?;
         let bytes: &[u8] = if len == 0 { &[] } else {
@@ -707,7 +705,7 @@ impl PavoFs {
 /// It's held, and its directory locked for as long.
 pub(super) unsafe fn name_bytes<'a>(dentry: *mut c::dentry) -> &'a [u8] {
     use crate::util::os_str::OsStrExt;
-    unsafe { crate::os::dentry::qstr_name(&(*dentry).__bindgen_anon_1.d_name) }.as_bytes()
+    unsafe { crate::os::dentry::qstr_name(crate::os::dentry::d_name(dentry)) }.as_bytes()
 }
 
 /// Whether @dentry is a directory's.

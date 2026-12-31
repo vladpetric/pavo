@@ -125,6 +125,42 @@ def unmounted(dev, at):
         os.unlink(f"/run/systemd/system/{unit}.d/pavofs.conf")
 
 
+def configure(libc, fs, cmd, key=None, value=None):
+    """fsconfig(2): what's wrong, or None."""
+    if libc.syscall(431, fs, cmd, key, value, 0) == 0:
+        return None
+    why = [os.strerror(ctypes.get_errno())]
+    with contextlib.suppress(OSError):
+        while True:
+            why.append(os.read(fs, 4096).decode(errors="replace").strip())
+    return ". ".join(why)
+
+
+def attach(source, lower, rules, onto, noexec):
+    """A PAVO mount of the directory LOWER on the directory ONTO, both open, nosuid and
+    nodev: what's wrong, or None. mount(8) takes names only, and /proc/self/fd's not in
+    each version."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    fs = libc.syscall(430, b"pavofs", 1)            # fsopen: FSOPEN_CLOEXEC
+    if fs < 0:
+        return os.strerror(ctypes.get_errno())
+    try:
+        why = (configure(libc, fs, 1, b"source", os.fsencode(source)) or configure(libc, fs, 1, b"lowerdir", b"/proc/self/fd/%d" % lower) or
+               configure(libc, fs, 1, b"rules", os.fsencode(rules)) or configure(libc, fs, 6))
+        if why:
+            return why
+        mnt = libc.syscall(432, fs, 1, 2 | 4 | (8 if noexec else 0))    # fsmount: FSMOUNT_CLOEXEC, MOUNT_ATTR_NOSUID, _NODEV, _NOEXEC
+        if mnt < 0:
+            return os.strerror(ctypes.get_errno())
+        try:
+            # move_mount: MOVE_MOUNT_F_EMPTY_PATH, MOVE_MOUNT_T_EMPTY_PATH
+            return None if libc.syscall(429, mnt, b"", onto, b"", 0x4 | 0x40) == 0 else os.strerror(ctypes.get_errno())
+        finally:
+            os.close(mnt)
+    finally:
+        os.close(fs)
+
+
 def reconfigure(at, dev, rules=None, ro=None):
     """The PAVO mount DEV, if that's what is at AT, given a table, or made read-only or
     not: what's wrong, or None. By fspick(2), on what was looked at: mount(8) would go by
@@ -140,15 +176,8 @@ def reconfigure(at, dev, rules=None, ro=None):
     finally:
         os.close(fd)
     try:
-        def config(cmd, key=None, value=None):
-            if libc.syscall(431, fs, cmd, key, value, 0) == 0:
-                return None
-            why = [os.strerror(ctypes.get_errno())]
-            with contextlib.suppress(OSError):
-                while True:
-                    why.append(os.read(fs, 4096).decode(errors="replace").strip())
-            return ". ".join(why)
-        return (rules and config(1, b"rules", os.fsencode(rules))) or (ro is not None and config(0, b"ro" if ro else b"rw")) or config(7)
+        return ((rules and configure(libc, fs, 1, b"rules", os.fsencode(rules))) or
+                (ro is not None and configure(libc, fs, 0, b"ro" if ro else b"rw")) or configure(libc, fs, 7))
     finally:
         os.close(fs)
 

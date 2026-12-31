@@ -86,15 +86,13 @@ def mount(user, source, at):
         fail(f"{at} isn't empty")
     helper.watch()
     path = helper.table(source, user.pw_uid)
-    flags = ["nosuid", "nodev"] + [o for o in ("noexec",) if o in options]
     with helper.unmounting():
         try:
-            r = subprocess.run(["mount", "-i", "-c", "-t", "pavofs", "-o", ",".join([*flags, f"lowerdir=/proc/self/fd/{below}", "rules=" + path]),
-                                source, f"/proc/self/fd/{onto}"], pass_fds=(below, onto), check=False)
+            why = helper.attach(source, below, path, onto, "noexec" in options)
         finally:
             os.unlink(path)
-        if r.returncode:
-            sys.exit(r.returncode)
+        if why:
+            fail(f"{at}: not mounted. {why}")
         # what's there now is the mount, and it's still the user's directory
         at = os.readlink(f"/proc/self/fd/{onto}")
         parent = os.open(f"/proc/self/fd/{onto}/..", os.O_PATH)

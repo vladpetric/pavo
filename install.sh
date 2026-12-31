@@ -24,8 +24,8 @@ if [ "${1:-}" = --remove ]; then
 fi
 
 kernel=$(uname -r)
-for_kernel() { case $1 in 7.[0-4].*) ;; *) false ;; esac; }
-for_kernel "$kernel" || die "this is Linux $kernel, and PAVO $version is for 7.0 to 7.4"
+for_kernel() { case $1 in 7.[0-4].* | 6.12.*) ;; *) false ;; esac; }
+for_kernel "$kernel" || die "this is Linux $kernel, and PAVO $version is for 6.12, and 7.0 to 7.4"
 need=()
 for c in dkms make gcc git python3 sudo findmnt; do command -v $c > /dev/null || need+=("$c"); done
 [ -e "/lib/modules/$kernel/build/Makefile" ] || need+=("the headers of Linux $kernel")
@@ -49,7 +49,7 @@ if [ "$(cat $lib/rust/version 2> /dev/null)" != "$rust" ]; then
 fi
 
 echo "== the module's sources, and the crates that it uses"
-for v in $(others); do dkms remove "$name/$v" --all > /dev/null; done
+for v in $(others); do dkms remove "$name/$v" --all > /dev/null; rm -rf "/usr/src/$name-$v"; done
 src=/usr/src/$name-$version
 rm -rf "$src"; mkdir -p "$src"
 tar -C "$here/kernel" --exclude=cargo-vendor --exclude='cargo-vendor.toml' --exclude='*.o' --exclude='*.ko' --exclude=target --exclude=cargo-target \
@@ -81,4 +81,13 @@ S
 visudo -cqf "$new" || die "sudo doesn't take the rule"
 install -m 440 "$new" /etc/sudoers.d/pavo; rm -f "$new"
 if [ "$user" != root ]; then gpasswd -a "$user" pavo > /dev/null; echo "== $user is in the group pavo"; fi
+# an older one may still run: the next mount loads what's installed, once it's gone
+if [ -d /sys/module/pavofs ] && [ "$(cat /sys/module/pavofs/srcversion)" != "$(modinfo -F srcversion pavofs)" ]; then
+    if grep -q ' pavofs ' /proc/self/mounts; then
+        echo "== PAVO is mounted, by the version from before: unmount it, and run this again"
+    else
+        systemctl stop pavo-rules 2> /dev/null || true
+        rmmod pavofs
+    fi
+fi
 echo "== PAVO $version is installed:  pavo mount ~/src ~/work"

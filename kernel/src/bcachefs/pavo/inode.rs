@@ -316,7 +316,10 @@ impl PavoInode<New> {
                 v.set_op_tables(&SYMLINK_INODE_OPS, &file::FILE_OPS);
                 // one short enough to be in the inode below, which is held,
                 // is followed without a call
-                (*v.as_ptr()).__bindgen_anon_5.i_link = (*lower).__bindgen_anon_5.i_link;
+                #[cfg(linux_ge = "7.0")]
+                { (*v.as_ptr()).__bindgen_anon_5.i_link = (*lower).__bindgen_anon_5.i_link }
+                #[cfg(not(linux_ge = "7.0"))]
+                c::rust_same_link(v.as_ptr(), lower);
             } else {
                 v.set_op_tables(&FILE_INODE_OPS, &file::FILE_OPS);
                 if !mode.is_reg() {
@@ -381,6 +384,19 @@ crate::vfs_ops! {
             ret_to_result_void(ret)
         }
     };
+    #[cfg(not(linux_ge = "7.0"))]
+    fn update_time(inode: *mut c::inode, times: i32) -> Result<(), Errno>
+    {
+        // as below: times is what it's called for, S_ATIME and the others
+        if times as u32 == c::fs_update_time_FS_UPD_ATIME {
+            unsafe {
+                lower::update_atime(content_inode(inode));
+                refresh(inode);
+            }
+        }
+        Ok(())
+    };
+    #[cfg(linux_ge = "7.0")]
     fn update_time(inode: *mut c::inode, ty: u32, flags: u32) -> Result<(), Errno>
     {
         // ctime and mtime change below, with the data
@@ -486,7 +502,7 @@ unsafe fn setattr(idmap: RawIdmap, dentry: *mut c::dentry, attr: &mut c::iattr) 
         attr.ia_valid &= !(c::ATTR_FILE | c::ATTR_OPEN);
 
         let fs = fs_of(inode);
-        let _write = fs.mnt_of(content(dentry)).want_write()?;
+        let write = fs.mnt_of(content(dentry)).want_write()?;
         let size = attr.ia_valid & c::ATTR_SIZE != 0;
         if size {
             // ETXTBSY for one that's being run from below
@@ -498,6 +514,8 @@ unsafe fn setattr(idmap: RawIdmap, dentry: *mut c::dentry, attr: &mut c::iattr) 
         if size {
             c::put_write_access(lower);
         }
+        // one filesystem's at a time: what follows takes the other's
+        drop(write);
         let ret = ret_to_result_void(ret).and_then(|()| {
             let (Some(ram), Some(d)) = (&fs.ram, ram_dir(inode)) else { return Ok(()) };
             lower::copy_attrs(inode, lower, lower, null_mut());
@@ -535,12 +553,13 @@ unsafe fn set_acl(dentry: *mut c::dentry, acl: *mut c::posix_acl, ty: i32) -> Re
         let fs = fs_of(inode);
         content::cap(fs, inode, lower_dentry(dentry), i64::MAX)?;
         let lower = content(dentry);
-        let _write = fs.mnt_of(lower).want_write()?;
+        let write = fs.mnt_of(lower).want_write()?;
         let ret = if acl.is_null() {
             c::vfs_remove_acl(no_idmap(), lower, name)
         } else {
             c::vfs_set_acl(no_idmap(), lower, name, acl.cast())
         };
+        drop(write);
         acls_changed(inode);
         if let (0, Some(ram), Some(d)) = (ret, &fs.ram, ram_dir(inode)) {
             ram::inherit(&ram.mnt, d, inode)?;

@@ -15,8 +15,6 @@
 //!   keep_locked() gives the lock up, locked, to a bio or the VFS.
 //! - HeldFolio: one the VFS has locked, lent to an op - which may free its
 //!   private data.
-//! - NewFolio: alloc_folio()'s, with a ref of its own, unlocked and in no page
-//!   cache till add_folio() puts it in, locked.
 //!
 //! A FolioRef is one not locked, kept by a ref someone else has - a walk's
 //! batch, or a fault's page - for its holder to lock: it has no Folio till
@@ -262,12 +260,6 @@ impl<'a, A> FolioSpan<'a, A> {
     /// Where it starts in the file.
     pub fn pos(self) -> u64 {
         self.folio.pos() + self.offset as u64
-    }
-
-    /// @iter copied in, without faulting: how much was -
-    /// copy_folio_from_iter_atomic().
-    pub fn copy_from_iter_atomic(self, iter: &mut IovIter<'_>) -> usize {
-        unsafe { c::copy_folio_from_iter_atomic(self.folio.as_ptr(), self.offset, self.len, iter.as_ptr()) }
     }
 }
 
@@ -572,43 +564,6 @@ impl<A> Drop for LockedFolio<A> {
     }
 }
 
-/// A folio for a mapping, Mapping::alloc_folio()'s, with a ref of its own:
-/// not locked, and in no page cache till add_folio() puts it in, locked.
-/// Dropped before then, its private is freed and it's put.
-pub struct NewFolio<A: AddressSpaceOps> {
-    folio:    NonNull<c::folio>,
-    in_cache: bool,
-    _ops:     PhantomData<fn() -> A>,
-}
-
-impl<A: AddressSpaceOps> NewFolio<A> {
-    /// In the page cache, which keeps it while it's locked: its ref given
-    /// up, and its lock the guard's.
-    pub fn into_cached(self) -> FolioGuard<'static, A> {
-        assert!(self.in_cache, "a new folio given out before it's in the page cache");
-        let folio = self.folio;
-        drop(self);
-        FolioGuard(folio, PhantomData)
-    }
-}
-
-impl<A: AddressSpaceOps> Deref for NewFolio<A> {
-    type Target = FolioLocked<A>;
-
-    fn deref(&self) -> &FolioLocked<A> {
-        unsafe { FolioLocked::from_raw(self.folio) }
-    }
-}
-
-impl<A: AddressSpaceOps> Drop for NewFolio<A> {
-    fn drop(&mut self) {
-        if !self.in_cache {
-            unsafe { self.free_private() }
-        }
-        unsafe { c::folio_put(self.folio.as_ptr()) }
-    }
-}
-
 /// A page cache whose operations are A's - where A is an inode, that inode's.
 /// Ordered by address: lock order, for two of them.
 #[rustc_has_incoherent_inherent_impls]
@@ -779,27 +734,6 @@ impl<A> Mapping<A> {
     }
 }
 
-impl<A: AddressSpaceOps> Mapping<A> {
-    /// A folio for this page cache, in none yet.
-    pub fn alloc_folio(self, gfp: c::gfp_t, order: u32) -> Option<NewFolio<A>> {
-        let gfp = crate::util::alloc::current_gfp_context_raw(gfp);
-        NonNull::new(unsafe { c::rust_filemap_alloc_folio(gfp, order) })
-            .map(|folio| NewFolio { folio, in_cache: false, _ops: PhantomData })
-    }
-
-    /// @folio at @index, locked: filemap_add_folio().
-    pub fn add_folio(self, folio: &mut NewFolio<A>, index: u64, gfp: c::gfp_t) -> Result<(), Errno> {
-        assert!(!folio.in_cache, "a folio added to the page cache twice");
-        let gfp = crate::util::alloc::current_gfp_context_raw(gfp);
-        let ret = unsafe { c::filemap_add_folio(self.as_ptr(), folio.as_ptr(), index as _, gfp) };
-        if let Some(e) = Errno::from_ret(ret.into()) {
-            return Err(e);
-        }
-        folio.in_cache = true;
-        Ok(())
-    }
-}
-
 /// A readahead of a mapping of A's.
 pub struct Readahead<'a, A = Any>(&'a mut c::readahead_control, PhantomData<fn() -> A>);
 
@@ -878,15 +812,15 @@ impl Wbc {
 }
 
 /// write_begin() and write_end()'s first argument, which they don't use: the
-/// kiocb from 6.17, the file before.
+/// kiocb from 6.17, the file before - by the headers: Makefile.rust.
 pub struct VfsWriter;
 
-#[cfg(linux_ge = "6.17")]
+#[cfg(not(PAVO_WRITE_BEGIN_FILE))]
 from_raw! {
     VfsWriter = *const c::kiocb => |_r| VfsWriter;
 }
 
-#[cfg(not(linux_ge = "6.17"))]
+#[cfg(PAVO_WRITE_BEGIN_FILE)]
 from_raw! {
     VfsWriter = *mut c::file => |_r| VfsWriter;
 }

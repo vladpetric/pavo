@@ -150,7 +150,7 @@ const ALLOWLIST_FUNCTION: &[&str] = &[
     "mnt_want_write_file", "mnt_drop_write_file",
     "rust_page_folio", "rust_folio_page_idx", "folio_size",
     // vfs/folio.rs: folios, mappings and readahead
-    "folio_get_private", "rust_filemap_alloc_folio", "folio_pos", "folio_nr_pages",
+    "folio_get_private", "folio_pos", "folio_nr_pages",
     "folio_get", "folio_put", "folio_detach_private", "folio_test_uptodate", "folio_test_dirty",
     "folio_mark_uptodate", "folio_end_read", "filemap_add_folio", "readahead_gfp_mask",
     "mapping_min_folio_order", "mapping_max_folio_order", "__readahead_folio", "xa_load", "xa_is_value",
@@ -253,7 +253,7 @@ const ALLOWLIST_FUNCTION: &[&str] = &[
     "rust_srcu_read_lock_fast_notrace", "rust_srcu_read_unlock_fast_notrace",
     "rust_preempt_disable_notrace", "rust_preempt_enable_notrace", "rust_perf_fetch_caller_regs",
     // os/linux_kernel/lower.rs: the filesystem below ours
-    "kern_path", "lookup_one_unlocked", "start_creating", "end_creating", "end_removing",
+    "kern_path", "lookup_one_unlocked", "lookup_one", "lock_rename", "unlock_rename", "start_creating", "end_creating", "end_removing",
     "start_renaming_dentry", "end_renaming",
     "exportfs_encode_inode_fh", "exportfs_decode_fh", "backing_file_open", "backing_tmpfile_open", "backing_file_read_iter", "backing_file_write_iter",
     "backing_file_splice_read", "backing_file_splice_write", "backing_file_mmap",
@@ -261,8 +261,8 @@ const ALLOWLIST_FUNCTION: &[&str] = &[
     "vfs_fileattr_get", "vfs_fileattr_set",
     "sb_start_write_trylock", "sb_end_write", "get_write_access", "put_write_access",
     // and the private tmpfs beside it
-    "get_fs_type", "fs_context_for_mount", "put_fs_context", "vfs_parse_fs_qstr", "fc_mount_longterm",
-    "try_lookup_noperm", "dentry_path_raw", "is_subdir", "kernel_read_file_from_path", "dentry_open", "iterate_dir",
+    "get_fs_type", "fs_context_for_mount", "put_fs_context", "vfs_parse_fs_qstr", "vfs_parse_fs_string", "fc_mount_longterm",
+    "try_lookup_noperm", "dentry_path_raw", "is_subdir", "dentry_open", "iterate_dir",
     "kernel_tmpfile_open", "vfs_copy_file_range", "vfs_fallocate", "vfs_fsync",
     // the C shim: os/linux_kernel's shim.c
     "rust_.*", "bch2_.*",

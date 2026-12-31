@@ -16,6 +16,7 @@
 #include <linux/local_lock.h>
 #include <linux/mutex.h>
 #include <linux/delay.h>
+#include <linux/fs_context.h>
 #include <linux/ktime.h>
 #include <linux/pagemap.h>
 #include <linux/percpu.h>
@@ -48,6 +49,30 @@
 #include <trace/events/lock.h>
 
 #include "shim.h"
+
+/*
+ * What older kernels have by another name or not at all. By what's there where
+ * that can be told, not by version: distributions take newer kernels' parts.
+ */
+#ifndef kthread_run_worker
+#define kthread_run_worker kthread_create_worker
+#endif
+#ifndef kmalloc_obj
+#define kmalloc_obj(what) kmalloc(sizeof(what), GFP_KERNEL)
+#endif
+#ifndef IOCB_DONTCACHE
+#define IOCB_DONTCACHE 0
+#define folio_test_dropbehind(folio) false
+#endif
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,19,0)
+#define inode_state_set(inode, flags) ((inode)->i_state |= (flags))
+#endif
+/* whichever of the two sha256_init() takes */
+struct sha256_ctx;
+struct sha256_state;
+#define PAVO_SHA256 typeof(*_Generic(&sha256_init,			\
+	void (*)(struct sha256_ctx *): (struct sha256_ctx *)NULL,	\
+	void (*)(struct sha256_state *): (struct sha256_state *)NULL))
 
 /* os/linux_kernel/lockdep.rs: the C locks' asserts */
 
@@ -1062,6 +1087,123 @@ void rust_pavo_still_looks(void)
 		WRITE_ONCE(pavo_got_on, jiffies);
 }
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,15,0) && defined(CONFIG_X86_64)
+/* percpu_asm.rs.S's offsets */
+static_assert(offsetof(struct pcpu_hot, current_task) == 0);
+static_assert(offsetof(struct pcpu_hot, preempt_count) == 8);
+static_assert(offsetof(struct pcpu_hot, cpu_number) == 12);
+#endif
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(7,0,0)
+/*
+ * d_exchange(), which isn't exported everywhere, in two moves: @a to @b's
+ * place, and @b, which that has left without one, to where @a was. The
+ * directories are locked, so who doesn't find a name in between waits.
+ */
+void rust_d_exchange(struct dentry *a, struct dentry *b)
+{
+	struct dentry *was = d_alloc(a->d_parent, &a->d_name);
+
+	if (was) {
+		d_move(a, b);
+		d_move(b, was);
+		dput(was);
+	} else {
+		/* they're looked up again */
+		d_drop(a);
+		d_drop(b);
+	}
+}
+#endif
+
+#ifdef PAVO_NO_MOUNT_LONGTERM
+/*
+ * lower.rs's: a tmpfs of @size, mounted nowhere, for kern_unmount(). Only
+ * kern_mount() makes one whose references are counted per CPU, and it takes no
+ * options: so it's given a type that sets them, else tmpfs.
+ */
+static struct file_system_type pavo_tmpfs;
+static int (*pavo_tmpfs_init_real)(struct fs_context *fc);
+static const char *pavo_tmpfs_size;
+
+static int pavo_tmpfs_init(struct fs_context *fc)
+{
+	int ret = pavo_tmpfs_init_real(fc);
+
+	if (ret)
+		return ret;
+	/* with it, tmpfs has no limits */
+	fc->sb_flags &= ~SB_KERNMOUNT;
+	ret = vfs_parse_fs_string(fc, "size", pavo_tmpfs_size, strlen(pavo_tmpfs_size));
+	if (!ret)
+		ret = vfs_parse_fs_string(fc, "nr_inodes", "0", 1);
+	if (ret) {
+		fc->ops->free(fc);
+		fc->ops = NULL;
+		return ret;
+	}
+	/* a kernel without large folios for it has no such option */
+	vfs_parse_fs_string(fc, "huge", "within_size", 11);
+	return 0;
+}
+
+struct vfsmount *rust_pavo_tmpfs(const char *size)
+{
+	if (!pavo_tmpfs.name) {
+		struct file_system_type *real = get_fs_type("tmpfs");
+
+		if (!real)
+			return ERR_PTR(-ENODEV);
+		pavo_tmpfs.fs_flags = real->fs_flags;
+		pavo_tmpfs.parameters = real->parameters;
+		pavo_tmpfs.kill_sb = real->kill_sb;
+		pavo_tmpfs.owner = THIS_MODULE;
+		pavo_tmpfs.init_fs_context = pavo_tmpfs_init;
+		pavo_tmpfs_init_real = real->init_fs_context;
+		pavo_tmpfs.name = real->name;
+		module_put(real->owner);
+	}
+	pavo_tmpfs_size = size;
+	return kern_mount(&pavo_tmpfs);
+}
+#endif
+
+/*
+ * What's in the file @name, at most @max bytes, in @buf, to be vfree()d. Not
+ * kernel_read_file(): it takes what the file is for, for security modules to
+ * judge by, and has nothing for a table of ours.
+ */
+ssize_t rust_pavo_read_file(const char *name, void **buf, size_t max)
+{
+	struct file *file = filp_open(name, O_RDONLY, 0);
+	loff_t size, pos = 0;
+	ssize_t n;
+
+	if (IS_ERR(file))
+		return PTR_ERR(file);
+	size = i_size_read(file_inode(file));
+	n = !S_ISREG(file_inode(file)->i_mode) || size <= 0 ? -EINVAL : size > max ? -EFBIG : 0;
+	if (n)
+		goto out;
+	*buf = vmalloc(size);
+	if (!*buf) {
+		n = -ENOMEM;
+		goto out;
+	}
+	while (pos < size) {
+		n = kernel_read(file, *buf + pos, size - pos, &pos);
+		if (n <= 0) {
+			/* cut short meanwhile, or so it is */
+			n = n ?: -EIO;
+			goto out;
+		}
+	}
+	n = size;
+out:
+	fput(file);
+	return n;
+}
+
 /* @dir locked before what's in it is, for lockdep to know which is which */
 void rust_inode_lock_parent(struct inode *dir)
 {
@@ -1150,6 +1292,19 @@ int rust_pavo_make_way(void)
 
 	kthread_mod_delayed_work(pavo_worker, &pavo_share, 0);
 	return wait_event_killable(pavo_room, atomic_read(&pavo_rooms) != rooms) ? -EINTR : 0;
+}
+
+/*
+ * The same, for 10 seconds at most, as the caller has a file locked that the
+ * worker may want. Whether it has made some room, as far as is known.
+ */
+bool rust_pavo_others_make_way(void)
+{
+	int rooms = atomic_read(&pavo_rooms);
+
+	kthread_mod_delayed_work(pavo_worker, &pavo_share, 0);
+	return wait_event_killable_timeout(pavo_room, atomic_read(&pavo_rooms) != rooms, 10 * HZ) > 0 &&
+		!READ_ONCE(pavo_no_room);
 }
 
 int rust_pavo_share_start(void)
@@ -1365,7 +1520,7 @@ bool rust_vma_shared(struct vm_area_struct *vma)
 int rust_pavo_blob_id(struct file *file, u8 *id)
 {
 	loff_t pos = 0, size = i_size_read(file_inode(file));
-	struct sha256_ctx sha;
+	PAVO_SHA256 sha;
 	char head[32];
 	ssize_t n = 0;
 
@@ -2201,8 +2356,7 @@ static ssize_t mounts_show(struct kobject *kobj, struct kobj_attribute *attr, ch
 }
 static struct kobj_attribute pavo_mounts_attr = __ATTR_RO(mounts);
 
-static ssize_t changes_read(struct file *file, struct kobject *kobj, const struct bin_attribute *attr,
-			    char *buf, loff_t after, size_t size)
+static ssize_t changes_fill(char *buf, loff_t after, size_t size)
 {
 	size_t len = 0;
 	u64 nr;
@@ -2222,7 +2376,23 @@ static ssize_t changes_read(struct file *file, struct kobject *kobj, const struc
 	spin_unlock(&pavo_changes_lock);
 	return len;
 }
-static const struct bin_attribute pavo_changes_attr = __BIN_ATTR(changes, 0400, changes_read, NULL, 0);
+static __maybe_unused ssize_t changes_read(struct file *file, struct kobject *kobj,
+		const struct bin_attribute *attr, char *buf, loff_t after, size_t size)
+{
+	return changes_fill(buf, after, size);
+}
+/* as it was before 6.17: a call through a pointer of another type is one that CFI stops */
+static __maybe_unused ssize_t changes_read_old(struct file *file, struct kobject *kobj,
+		struct bin_attribute *attr, char *buf, loff_t after, size_t size)
+{
+	return changes_fill(buf, after, size);
+}
+static const struct bin_attribute pavo_changes_attr = {
+	.attr = { .name = "changes", .mode = 0400 },
+	.read = _Generic(((struct bin_attribute *)NULL)->read,
+			 typeof(&changes_read): changes_read,
+			 typeof(&changes_read_old): changes_read_old),
+};
 
 #ifdef CONFIG_BCACHEFS_TESTS
 static ssize_t logtest_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t len)

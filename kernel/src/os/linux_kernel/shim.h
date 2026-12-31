@@ -123,6 +123,7 @@ void rust_pavo_writer_free(struct pavo_writer *w);
 bool rust_pavo_wanted(void);
 bool rust_pavo_no_room(void);
 int rust_pavo_make_way(void);
+bool rust_pavo_others_make_way(void);
 void rust_pavo_got_on(void);
 void rust_pavo_still_looks(void);
 bool rust_pavo_low(void);
@@ -134,7 +135,12 @@ void rust_pavo_mounted(bool any);
 void rust_pavo_leaves(bool leaves);
 void rust_pavo_free_pages(struct inode *inode);
 void rust_pavo_waits(bool waits);
+ssize_t rust_pavo_read_file(const char *name, void **buf, size_t max);
 void rust_inode_lock_parent(struct inode *dir);
+void rust_d_exchange(struct dentry *a, struct dentry *b);
+#ifdef PAVO_NO_MOUNT_LONGTERM
+struct vfsmount *rust_pavo_tmpfs(const char *size);
+#endif
 void rust_inode_lock_removed(struct inode *dir);
 struct pavo_touched;
 struct pavo_touched *rust_pavo_touched_new(dev_t dev);

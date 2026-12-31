@@ -19,5 +19,8 @@ Changed or replaced for PAVO:
   bcachefs/posix/mode.rs     without d_type()
   bcachefs/util/mod.rs, bcachefs/locking/mod.rs   less what is not taken
   os/bio/pages.rs            a fixed bounce size
+  bcachefs/scripts/rust_gc_link.rs   .discard.* sections without flags, as before 6.15
+  os/                        without the wrappers that nothing here uses
+  os/linux_kernel/lower_old.rs, static_branch_asm.h   for 6.12, which upstream isn't
   bcachefs/Cargo.toml        no bench
   os/linux_user/shim         its Cargo.toml only, for cargo; never built

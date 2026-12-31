@@ -8,7 +8,7 @@
  * line starting with a hash.
  */
 
-#include <linux/jump_label.h>
+#include "static_branch_asm.h"
 
 // Cut here.
 

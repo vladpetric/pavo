@@ -76,6 +76,14 @@ unloads in 7.3.10 without CONFIG_RUST: 193 KB of code against bcachefs's
 5 MB. Cargo's own dependencies are not in the tree; `cargo vendor` fetches
 them (Makefile.rust looks for `cargo-vendor` beside `src/bcachefs`).
 
+**Other kernels.** 7.0 to 7.4 differ little for us. 6.12, which Debian 13 and RHEL 10
+have, is further away: `lower_old.rs` has what we call of the VFS, by its later names, on
+the calls of then. RHEL's 6.12 has parts of later ones, so what it lacks is told by its
+headers (`PAVO_*` in `Makefile.rust`) and not by its number. Before `fc_mount_longterm()`,
+the tmpfs is made with a type of our own that sets its options, or each close would take a
+lock of the whole system's. Tested on Ubuntu 24.04 and 26.04, Debian 12 and 13, and
+AlmaLinux 10, each in a VM of its own, as a user installs it.
+
 pavo-core's log and record code is ours to relicense, so the module can share
 it once it builds without `std`.
 
@@ -212,6 +220,13 @@ into a directory that is only in RAM. mv and ln -f's users copy then.
 A write through a shared mapping can't move the file it is of: if RAM may not
 have room for all of it, it goes below when it's mapped; one that finds no room
 later gets SIGBUS, as on a full disk.
+A write(2) to a file that a mapping keeps in RAM has others go below for it, and is
+ENOSPC only once there are none that can (kmod-evict.py).
+
+**To be changed:** the move below at mmap(2), if there's little room in RAM, writes to
+the filesystem there with the process's mmap lock held. Lockdep says that it's not in
+order with an fiemap(2) that has a file locked and faults: a hang would take a freeze
+of that filesystem just then, and a third who wants to write to that same file.
 
 As on tmpfs, and not as on a disk: writing through a mapping doesn't change a
 file's mtime. And what is written below at unmount has new ctimes.

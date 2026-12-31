@@ -8,6 +8,7 @@
  */
 
 #include <linux/percpu.h>
+#include <linux/version.h>
 #ifdef CONFIG_X86_64
 #include <asm/alternative.h>
 #include <asm/cpufeatures.h>
@@ -25,6 +26,17 @@
 #define PREEMPT_COUNT_OP(op)	op "q"
 #else
 #define PREEMPT_COUNT_OP(op)	op "l"
+#endif
+
+/* x86's, in one struct before 6.15: shim.c checks where */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0)
+#define HOT_TASK	"current_task"
+#define HOT_PREEMPT	"__preempt_count"
+#define HOT_CPU		"cpu_number"
+#else
+#define HOT_TASK	"pcpu_hot"
+#define HOT_PREEMPT	"pcpu_hot+8"
+#define HOT_CPU		"pcpu_hot+12"
 #endif
 
 #ifdef CONFIG_PARAVIRT_XXL
@@ -74,7 +86,7 @@ macro_rules! this_cpu_cmpxchg128_asm {
 // The kernel's own per-CPU variables, %rip relative, as 6.15+ address them
 
 macro_rules! current_task_asm {
-    () => { concat_literals!("mov %" __stringify(__percpu_seg) ":current_task(%rip), {val}") };
+    () => { concat_literals!("mov %" __stringify(__percpu_seg) ":" HOT_TASK "(%rip), {val}") };
 }
 
 macro_rules! this_cpu_ptr_asm {
@@ -86,16 +98,16 @@ macro_rules! per_cpu_offset_asm {
 }
 
 macro_rules! cpu_number_asm {
-    () => { concat_literals!("mov %" __stringify(__percpu_seg) ":cpu_number(%rip), {val:e}") };
+    () => { concat_literals!("mov %" __stringify(__percpu_seg) ":" HOT_CPU "(%rip), {val:e}") };
 }
 
 macro_rules! preempt_count_inc_asm {
-    () => { concat_literals!(PREEMPT_COUNT_OP("inc") " %" __stringify(__percpu_seg) ":__preempt_count(%rip)") };
+    () => { concat_literals!(PREEMPT_COUNT_OP("inc") " %" __stringify(__percpu_seg) ":" HOT_PREEMPT "(%rip)") };
 }
 
 // sets ZF if the count, which holds need_resched inverted, is now 0
 macro_rules! preempt_count_dec_asm {
-    () => { concat_literals!(PREEMPT_COUNT_OP("dec") " %" __stringify(__percpu_seg) ":__preempt_count(%rip)") };
+    () => { concat_literals!(PREEMPT_COUNT_OP("dec") " %" __stringify(__percpu_seg) ":" HOT_PREEMPT "(%rip)") };
 }
 
 #elif defined(CONFIG_X86_64)
@@ -119,7 +131,7 @@ macro_rules! this_cpu_cmpxchg128_asm {
 }
 
 macro_rules! current_task_asm {
-    () => { concat_literals!("mov current_task(%rip), {val}") };
+    () => { concat_literals!("mov " HOT_TASK "(%rip), {val}") };
 }
 
 macro_rules! this_cpu_ptr_asm {
@@ -135,11 +147,11 @@ macro_rules! cpu_number_asm {
 }
 
 macro_rules! preempt_count_inc_asm {
-    () => { concat_literals!(PREEMPT_COUNT_OP("inc") " __preempt_count(%rip)") };
+    () => { concat_literals!(PREEMPT_COUNT_OP("inc") " " HOT_PREEMPT "(%rip)") };
 }
 
 macro_rules! preempt_count_dec_asm {
-    () => { concat_literals!(PREEMPT_COUNT_OP("dec") " __preempt_count(%rip)") };
+    () => { concat_literals!(PREEMPT_COUNT_OP("dec") " " HOT_PREEMPT "(%rip)") };
 }
 
 #elif defined(CONFIG_ARM64)

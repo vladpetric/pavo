@@ -6,6 +6,10 @@
 //! with a lockdep class per call site: timer_setup().
 
 use crate::c;
+#[cfg(PAVO_INIT_TIMER_KEY)]
+use c::init_timer_key as timer_init_key;
+#[cfg(not(PAVO_INIT_TIMER_KEY))]
+use c::timer_init_key;
 use core::cell::UnsafeCell;
 use core::ffi::CStr;
 use super::time::{Coarse, Deadline};
@@ -38,7 +42,7 @@ impl TimerList {
             -> impl ::pin_init::PinInit<Self> {
         unsafe {
             ::pin_init::pin_init_from_closure(move |slot: *mut Self| {
-                c::timer_init_key(slot.cast(), Some(run), 0, name.as_ptr().cast(), key.as_ptr());
+                timer_init_key(slot.cast(), Some(run), 0, name.as_ptr().cast(), key.as_ptr());
                 (&raw mut (*slot).func).write(func);
                 Ok(())
             })

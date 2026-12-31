@@ -1205,6 +1205,12 @@ pub(super) fn make_way() -> Result<(), Errno> {
     ret_to_result_void(unsafe { c::rust_pavo_make_way() })
 }
 
+/// make_way() for who has a file locked, which the worker may be waiting for: not
+/// for ever, then. Whether there may be room now.
+pub(super) fn others_make_way() -> bool {
+    unsafe { c::rust_pavo_others_make_way() }
+}
+
 /// @sb is mounted over @below.
 pub(super) fn mounting(sb: *mut c::super_block, below: *mut c::super_block, in_ram: bool) -> Result<(), Errno> {
     let counted: Result<(), Errno> = with_table(|t| match t.disks.iter_mut().find(|(s, _)| *s == below) {

@@ -37,6 +37,7 @@
 #include <linux/pagevec.h>
 #endif
 #include <linux/poll.h>
+#include <linux/posix_acl.h>
 #include <linux/random.h>
 #include <linux/rmap.h>
 #include <linux/sched/clock.h>
@@ -189,7 +190,9 @@ const unsigned int RUST_CONST_HELPER_DCACHE_OP_HASH	= DCACHE_OP_HASH;
 const unsigned int RUST_CONST_HELPER_DCACHE_OP_COMPARE	= DCACHE_OP_COMPARE;
 
 /* path lookups' flags, and a superblock's: vfs/ioctl.rs's subvolume create */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7,0,0) /* a number before, which codegen.rs binds as it is */
 const unsigned int RUST_CONST_HELPER_LOOKUP_FOLLOW	= LOOKUP_FOLLOW;
+#endif
 const unsigned int RUST_CONST_HELPER_LOOKUP_DIRECTORY	= LOOKUP_DIRECTORY;
 const unsigned int RUST_CONST_HELPER_LOOKUP_NO_XDEV	= LOOKUP_NO_XDEV;
 const unsigned long RUST_CONST_HELPER_SB_POSIXACL	= SB_POSIXACL;
@@ -247,16 +250,6 @@ static inline void __user *rust_compat_ptr(u32 uptr)
 	return compat_ptr(uptr);
 }
 #endif
-
-/* alloc_hooks()'s macro; from 6.19 it takes a mempolicy */
-static inline struct folio *rust_filemap_alloc_folio(gfp_t gfp, unsigned int order)
-{
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,19,0)
-	return filemap_alloc_folio(gfp, order);
-#else
-	return filemap_alloc_folio(gfp, order, NULL);
-#endif
-}
 
 /* in a union in struct folio, which bindgen names by number */
 static inline struct address_space *rust_folio_mapping(struct folio *folio)
@@ -476,5 +469,39 @@ static inline int rust_backing_file_setfl(struct file *real, unsigned int flags)
 	spin_unlock(&real->f_lock);
 	return 0;
 }
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(7,0,0)
+/* What lower_old.rs and pavo/ do in another way before 7.0, as of 6.12 */
+#ifdef __BINDGEN__
+/* enums' from then on, by the names bindgen gives those */
+const unsigned int RUST_CONST_HELPER_mount_flags_MNT_NOATIME	= MNT_NOATIME;
+const unsigned int RUST_CONST_HELPER_mount_flags_MNT_NODIRATIME	= MNT_NODIRATIME;
+const unsigned int RUST_CONST_HELPER_mount_flags_MNT_RELATIME	= MNT_RELATIME;
+const unsigned int RUST_CONST_HELPER_mount_flags_MNT_READONLY	= MNT_READONLY;
+const unsigned int RUST_CONST_HELPER_fs_update_time_FS_UPD_ATIME	= S_ATIME;
+#endif
+
+/* @d still has its name in @dir, which is locked */
+static inline bool rust_d_is_in(struct dentry *d, struct dentry *dir)
+{
+	return d->d_parent == dir && !d_unhashed(d);
+}
+
+/* in unions, which bindgen names by number */
+static inline loff_t *rust_read_to(struct file *file)
+{
+	return &file->f_ra.prev_pos;
+}
+
+static inline void rust_same_link(struct inode *to, struct inode *from)
+{
+	to->i_link = from->i_link;
+}
+
+static inline unsigned int rust_posix_acl_count(const struct posix_acl *acl)
+{
+	return acl->a_count;
+}
+#endif
 
 #endif /* _BCACHEFS_CODEGEN_H */

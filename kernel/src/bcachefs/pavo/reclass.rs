@@ -191,7 +191,7 @@ unsafe fn directory(fs: &PavoFs, ram: &Ram, parent: *mut c::dentry, d: *mut c::d
         let was = LowerRef::get(lower_dentry(d));
         let _mounter = fs.lower.as_mounter();
         let home = fs.below(parent);
-        let new = Creating::start(home.mnt, home.dir, &(*d).__bindgen_anon_1.d_name)?.mkdir(umode_t(0o700))?;
+        let new = Creating::start(home.mnt, home.dir, crate::os::dentry::d_name(d))?.mkdir(umode_t(0o700))?;
         let done = copy_meta(was.as_ptr(), home.mnt, new.as_ptr(), None)
             .and_then(|()| ram.adopt(inode, fs.home_of(parent, was.as_ptr())?.dir, &was, &new));
         if let Err(e) = done {
@@ -226,7 +226,7 @@ unsafe fn other(fs: &PavoFs, parent: *mut c::dentry, d: *mut c::dentry) -> Resul
         }
         let _mounter = fs.lower.as_mounter();
         let home = fs.below(parent);
-        let start = || Creating::start(home.mnt, home.dir, &(*d).__bindgen_anon_1.d_name);
+        let start = || Creating::start(home.mnt, home.dir, crate::os::dentry::d_name(d));
         let new = if (*inode).i_mode as u32 & c::S_IFMT == c::S_IFLNK {
             lower::with_link(was.as_ptr(), |target| start()?.symlink(target))?
         } else {

@@ -304,7 +304,7 @@ pub(super) unsafe fn settle(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentr
             // one that has no xattrs gives it another number, some day
             let _ = c::rust_pavo_keep_ino(moved.dentry(), (*inode).i_ino as u64, btime(fs, lower_dentry(old))?);
         }
-        let name = (*new).__bindgen_anon_1.d_name;
+        let name = *crate::os::dentry::d_name(new);
         let onto = NonNull::new((*new).d_inode).map(|_| lower_dentry(new)).filter(|d| !fs.in_ram(*d));
         let link = |name: &c::qstr| Creating::start(home.mnt, home.dir, name)?.link(moved.dentry());
         let named = if onto.is_none() {
@@ -507,7 +507,9 @@ unsafe fn copy_xattrs(from: *mut c::dentry, new: *mut c::dentry) -> Result<(), E
         ret_to_result_void((len as i32).min(0))?;
         let mut value: Vec<u8> = Vec::new();
         for name in list[..len as usize].split_inclusive(|b| *b == 0) {
-            if name.starts_with(b"system.posix_acl_") {
+            // an ACL has been copied; SELinux's label is by where a file is, and the
+            // filesystem there gives it one
+            if name.starts_with(b"system.posix_acl_") || name == b"security.selinux\0" {
                 continue;
             }
             let name = name.as_ptr().cast();

@@ -63,13 +63,14 @@ try:
     fd = os.open(old[21], os.O_RDONLY); view = mmap.mmap(fd, 0, prot=mmap.PROT_READ); os.utime(old[21], ns=(10**18, 10**18))
     time.sleep(1.1); new = []
     for i in range(140):
-        p = f"{M}/new{i}.o"; new.append(p); data[p] = r.randbytes(MB); put(p, data[p]); time.sleep(.02)
+        p = f"{M}/new{i}.o"; new.append(p); data[p] = r.randbytes(MB); put(p, data[p]); time.sleep(.02 * float(os.environ.get("KMOD_SLOW", 1)))
     time.sleep(2)
     where = {p: in_ram(p) for p in data}
     kept = [sum(where[p] for p in ps) for ps in (old[22:], again, new)]
     print(f"in RAM: {kept[0]} of 138 not used since, {kept[1]} of 20 that were, {kept[2]} of 140 new", flush=True)
     assert where[old[20]] and where[old[21]], "one in use went below"
-    assert kept[1] == 20 and kept[2] >= 136 and 60 <= kept[0] <= 90, kept
+    # what's written faster than the disk takes goes there itself
+    assert kept[1] == 20 and kept[2] >= (136 if float(os.environ.get("KMOD_SLOW", 1)) == 1 else 126) and 60 <= kept[0] <= 90, kept
     assert 16 <= 256 - (info("Shmem") - base) <= 48, "room left: " + str(256 - info("Shmem") + base)
     for p, d in data.items(): assert get(p) == d, p
     for p, a in before.items(): assert attrs(p) == a, (p, attrs(p), a)
@@ -79,6 +80,26 @@ try:
     with open(gone[0], "ab") as f: f.write(b"more")
     assert get(gone[0]) == data[gone[0]] + b"more"; os.rename(gone[1], M + "/kept.c"); assert get(M + "/kept.c") == data[gone[1]]
     [os.unlink(p) for p in data if p not in gone[:2]]; sh("umount", M)
+
+    # One that's mapped to be written to can't go: the others do, when it grows. Unless it's
+    # all of it: then there is no room
+    sh("mount", "-t", "pavofs", "-o", f"rules={top}/rules,size=64M", L, M)
+    for turn in range(12):
+        fd = os.open(M + "/grows.o", os.O_RDWR | os.O_CREAT | os.O_TRUNC); os.pwrite(fd, bytes(4096), 0)
+        with mmap.mmap(fd, 4096) as m:
+            for i in range(52): put(f"{M}/other{i}.o", big[i * MB:(i + 1) * MB])
+            m[:6] = b"before"; at = 4096
+            while at < 40 * MB: at += os.pwrite(fd, big[at:40 * MB], at)
+            m[6:11] = b"after"; assert os.pread(fd, 41 * MB, 0) == b"beforeafter" + bytes(4085) + big[4096:40 * MB], turn
+            assert in_ram(M + "/grows.o")
+            if turn == 11:
+                try:
+                    while True: at += os.pwrite(fd, big[:MB], at)
+                except OSError as e: assert e.errno == errno.ENOSPC and 56 * MB <= at <= 64 * MB, (e, at)
+        os.close(fd)
+        for i in range(52): assert get(f"{M}/other{i}.o") == big[i * MB:(i + 1) * MB], (turn, i)
+        [os.unlink(p.path) for p in os.scandir(M) if p.name.endswith(".o")]
+    print("others went for one that's mapped ok", flush=True); sh("umount", M)
 
     # mapped to be written to just as they are moved
     sh("mount", "-t", "pavofs", "-o", f"rules={top}/rules,size=64M", L, M)

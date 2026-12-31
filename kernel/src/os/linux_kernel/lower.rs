@@ -26,6 +26,10 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 use kernel::str::CString;
 
 use crate::c;
+#[cfg(linux_ge = "7.0")]
+use crate::c as vfs;
+#[cfg(not(linux_ge = "7.0"))]
+use crate::os::lower_old as vfs;
 use crate::os::caller::RawIdmap;
 use crate::os::posix_acl::PosixAcl;
 use crate::posix::mode::umode_t;
@@ -86,7 +90,7 @@ impl LowerRef {
     /// @dir is a directory's dentry, held.
     pub unsafe fn lookup(dir: *mut c::dentry, name: &c::qstr) -> Result<Self, Errno> {
         let mut name = own_qstr(name);
-        or_err(unsafe { c::lookup_one_unlocked(no_idmap(), &mut name, dir) }).map(LowerRef)
+        or_err(unsafe { vfs::lookup_one_unlocked(no_idmap(), &mut name, dir) }).map(LowerRef)
     }
 }
 
@@ -106,7 +110,7 @@ impl LowerRef {
     /// meanwhile.
     pub unsafe fn cached(dir: *mut c::dentry, name: &c::qstr) -> Result<Option<Self>, Errno> {
         let mut name = own_qstr(name);
-        let d = unsafe { c::try_lookup_noperm(&mut name, dir) };
+        let d = unsafe { vfs::try_lookup_noperm(&mut name, dir) };
         let Some(d) = NonNull::new(d) else { return Ok(None) };
         let d = LowerRef(errptr_to_result(d)?);
         Ok((!d.inode().is_null()).then_some(d))
@@ -242,6 +246,13 @@ impl LowerMnt {
         })
     }
 
+    /// By with_store()'s caller, as the C has its options in a static.
+    #[cfg(PAVO_NO_MOUNT_LONGTERM)]
+    fn tmpfs(size: &CStr) -> Result<NonNull<c::vfsmount>, Errno> {
+        or_err(unsafe { c::rust_pavo_tmpfs(size.as_ptr().cast()) })
+    }
+
+    #[cfg(not(PAVO_NO_MOUNT_LONGTERM))]
     fn tmpfs(size: &CStr) -> Result<NonNull<c::vfsmount>, Errno> {
         let ty = NonNull::new(unsafe { c::get_fs_type(c"tmpfs".as_ptr().cast()) }).ok_or(Errno::ENODEV)?;
         // which takes a reference of its own
@@ -251,7 +262,7 @@ impl LowerMnt {
 
         let set = |key: &CStr, value: &CStr| {
             let value = crate::os::dentry::qstr(OsStr::from_bytes(value.to_bytes()));
-            ret_to_result_void(unsafe { c::vfs_parse_fs_qstr(fc, key.as_ptr().cast(), &value) })
+            ret_to_result_void(unsafe { vfs::vfs_parse_fs_qstr(fc, key.as_ptr().cast(), &value) })
         };
         let mnt = set(c"source", c"pavofs")
             .and_then(|()| set(c"size", size))
@@ -262,7 +273,7 @@ impl LowerMnt {
             // 4 KiB ones, tmpfs's default, reading, writing and faulting in take
             // two to seven times as long. A kernel without them has no option
             .map(|()| { let _ = set(c"huge", c"within_size"); })
-            .and_then(|()| or_err(unsafe { c::fc_mount_longterm(fc) }));
+            .and_then(|()| or_err(unsafe { vfs::fc_mount_longterm(fc) }));
         unsafe { c::put_fs_context(fc) };
         mnt
     }
@@ -592,7 +603,7 @@ impl<'a> Creating<'a> {
     pub unsafe fn start(mnt: &'a LowerMnt, dir: *mut c::dentry, name: &c::qstr) -> Result<Self, Errno> {
         let write = mnt.want_write()?;
         let mut name = own_qstr(name);
-        let dentry = or_err(unsafe { c::start_creating(no_idmap(), dir, &mut name) })?;
+        let dentry = or_err(unsafe { vfs::start_creating(no_idmap(), dir, &mut name) })?;
         let new = Creating { dentry: Some(dentry), _write: write };
         // start_creating() finds what's there, too
         if !unsafe { (*dentry.as_ptr()).d_inode }.is_null() {
@@ -618,12 +629,12 @@ impl<'a> Creating<'a> {
     }
 
     pub fn create(&mut self, mode: umode_t) -> Result<LowerRef, Errno> {
-        ret_to_result_void(unsafe { c::vfs_create(no_idmap(), self.dentry(), mode.0, null_mut()) })?;
+        ret_to_result_void(unsafe { vfs::vfs_create(no_idmap(), self.dentry(), mode.0, null_mut()) })?;
         self.made()
     }
 
     pub fn mkdir(&mut self, mode: umode_t) -> Result<LowerRef, Errno> {
-        let r = or_err(unsafe { c::vfs_mkdir(no_idmap(), self.dir(), self.dentry(), mode.0, null_mut()) });
+        let r = or_err(unsafe { vfs::vfs_mkdir(no_idmap(), self.dir(), self.dentry(), mode.0, null_mut()) });
         // another dentry, maybe; none, if it failed
         self.dentry = r.ok();
         r?;
@@ -632,14 +643,14 @@ impl<'a> Creating<'a> {
 
     pub fn mknod(&mut self, mode: umode_t, dev: c::dev_t) -> Result<LowerRef, Errno> {
         ret_to_result_void(unsafe {
-            c::vfs_mknod(no_idmap(), self.dir(), self.dentry(), mode.0, dev, null_mut())
+            vfs::vfs_mknod(no_idmap(), self.dir(), self.dentry(), mode.0, dev, null_mut())
         })?;
         self.made()
     }
 
     pub fn symlink(&mut self, target: &CStr) -> Result<LowerRef, Errno> {
         ret_to_result_void(unsafe {
-            c::vfs_symlink(no_idmap(), self.dir(), self.dentry(), target.as_ptr().cast(), null_mut())
+            vfs::vfs_symlink(no_idmap(), self.dir(), self.dentry(), target.as_ptr().cast(), null_mut())
         })?;
         self.made()
     }
@@ -648,7 +659,7 @@ impl<'a> Creating<'a> {
     /// @old is a dentry of the same filesystem, held.
     pub unsafe fn link(&mut self, old: *mut c::dentry) -> Result<LowerRef, Errno> {
         ret_to_result_void(unsafe {
-            c::vfs_link(old, no_idmap(), self.dir(), self.dentry(), null_mut())
+            vfs::vfs_link(old, no_idmap(), self.dir(), self.dentry(), null_mut())
         })?;
         self.made()
     }
@@ -658,7 +669,7 @@ impl Drop for Creating<'_> {
     fn drop(&mut self) {
         // before _write's: the lock nests in the write access
         if let Some(d) = self.dentry {
-            unsafe { c::end_creating(d.as_ptr()) }
+            unsafe { vfs::end_creating(d.as_ptr()) }
         }
     }
 }
@@ -673,20 +684,20 @@ pub unsafe fn remove(mnt: &LowerMnt, dir: *mut c::dentry, victim: *mut c::dentry
 {
     let _write = mnt.want_write()?;
     unsafe {
-        let d = or_err(c::start_removing_dentry(dir, victim))?.as_ptr();
+        let d = or_err(vfs::start_removing_dentry(dir, victim))?.as_ptr();
         let inode = (*(*d).d_parent).d_inode;
         let ret = if is_dir {
-            c::vfs_rmdir(no_idmap(), inode, d, null_mut())
+            vfs::vfs_rmdir(no_idmap(), inode, d, null_mut())
         } else {
-            c::vfs_unlink(no_idmap(), inode, d, null_mut())
+            vfs::vfs_unlink(no_idmap(), inode, d, null_mut())
         };
         // Its dentry would have stayed, as that of a name that isn't there,
         // but for ours holding it: so another does. A name is often made again
         // at once, and the directory needn't be searched for it then
         if ret == 0 && !mnt.shared.load(Relaxed) && !is_dir {
-            c::rust_d_add_negative((*d).d_parent, &(*d).__bindgen_anon_1.d_name);
+            c::rust_d_add_negative((*d).d_parent, crate::os::dentry::d_name(d));
         }
-        c::end_removing(d);
+        vfs::end_removing(d);
         ret_to_result_void(ret)
     }
 }
@@ -701,15 +712,15 @@ pub unsafe fn rename(mnt: &LowerMnt, old_dir: *mut c::dentry, old: *mut c::dentr
 {
     let _write = mnt.want_write()?;
     let mut name = own_qstr(name);
-    let mut rd: c::renamedata = unsafe { core::mem::zeroed() };
+    let mut rd: vfs::renamedata = unsafe { core::mem::zeroed() };
     rd.mnt_idmap  = no_idmap();
     rd.old_parent = old_dir;
     rd.new_parent = new_dir;
     rd.flags      = flags;
     unsafe {
-        ret_to_result_void(c::start_renaming_dentry(&mut rd, 0, old, &mut name))?;
-        let ret = c::vfs_rename(&mut rd);
-        c::end_renaming(&mut rd);
+        ret_to_result_void(vfs::start_renaming_dentry(&mut rd, 0, old, &mut name))?;
+        let ret = vfs::vfs_rename(&mut rd);
+        vfs::end_renaming(&mut rd);
         ret_to_result_void(ret)
     }
 }
@@ -814,8 +825,11 @@ pub unsafe fn update_atime(inode: *mut c::inode) {
         let atime = c::fs_update_time_FS_UPD_ATIME;
         // best effort, as the VFS's
         match (*(*inode).i_op).update_time {
+            #[cfg(linux_ge = "7.0")]
             Some(f) => f(inode, atime, 0),
-            None    => c::generic_update_time(inode, atime, 0),
+            #[cfg(not(linux_ge = "7.0"))]
+            Some(f) => f(inode, atime as i32),
+            None    => vfs::generic_update_time(inode, atime, 0),
         };
         c::sb_end_write(sb);
     }

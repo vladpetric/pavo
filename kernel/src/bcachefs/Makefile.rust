@@ -113,6 +113,15 @@ $(error bcachefs requires Rust: see above)
 endif
 endif
 
+# What a kernel before 7.0 may lack, or have from a newer one, as its
+# distribution chose: by its headers, for the C and the Rust alike.
+bch-header-lacks = $(if $(shell grep -lw $(1) $(srctree)/include/linux/$(2) 2>/dev/null),,-D$(3)=1)
+bcachefs-config-cppflags += \
+	$(call bch-header-lacks,fc_mount_longterm,mount.h,PAVO_NO_MOUNT_LONGTERM) \
+	$(call bch-header-lacks,timer_init_key,timer.h,PAVO_INIT_TIMER_KEY) \
+	$(call bch-header-lacks,write_begin..const.struct.kiocb,fs.h,PAVO_WRITE_BEGIN_FILE)
+ccflags-y += $(filter -DPAVO_%,$(bcachefs-config-cppflags))
+
 # Where the leaf crates find core: the kernel's, or the vendored stack's - never
 # both, or rustc may pick a stale one (E0464).
 bch-rust-L := -L$(abspath $(objtree))/rust
@@ -147,7 +156,7 @@ bcachefs-codegen-skip-cflags := \
 	-fzero-call-used-regs=% -fno-stack-clash-protection \
 	-fno-inline-functions-called-once -fsanitize=bounds-strict \
 	-fstrict-flex-arrays=% -fmin-function-alignment=% \
-	-fzero-init-padding-bits=% -mno-fdpic \
+	-fzero-init-padding-bits=% -mno-fdpic -ftrivial-auto-var-init=% \
 	-fdiagnostics-show-context -fdiagnostics-show-context=% \
 	--param=% --param asan-% -fno-isolate-erroneous-paths-dereference \
 	-ffixed-r2 -mmultiple -mno-readonly-in-sdata \
@@ -236,6 +245,11 @@ endif
 # one of its own in .text.unlikely: the code that runs is denser.
 RUSTFLAGS_mod.o += -Cllvm-args=-hot-cold-split=true
 
+# The features kbuild lets a module's Rust use - with the vendored stack, those
+# of the kernel it's from: another's may be of a rustc too old for them, or ours
+# too new.
+bch-rust-features = $(if $(bcachefs-vendor-rust),arbitrary_self_types$(comma)asm_goto$(comma)generic_arg_infer$(comma)used_with_arg,$(rust_allowed_features))
+
 # mod.rs's auto_traits, negative_impls, min_specialization, rustc_attrs,
 # context_ext, local_waker, type_alias_impl_trait, async_fn_traits,
 # unboxed_closures, allocator_api, marker_trait_attr, with_negative_coherence,
@@ -243,7 +257,7 @@ RUSTFLAGS_mod.o += -Cllvm-args=-hot-cold-split=true
 # nonzero_internals (types.rs's Biased) and core_intrinsics (for
 # bch_return_address), which kbuild's -Zallow-features doesn't list. (The
 # vendored path allows any feature.)
-bch-rust-allow-features = -Zallow-features=$(rust_allowed_features),auto_traits,negative_impls,min_specialization,rustc_attrs,context_ext,local_waker,type_alias_impl_trait,async_fn_traits,unboxed_closures,allocator_api,marker_trait_attr,with_negative_coherence,associated_type_defaults,unsize,coerce_unsized,const_type_name,ptr_metadata,layout_for_ptr,nonzero_internals,core_intrinsics
+bch-rust-allow-features = -Zallow-features=$(bch-rust-features),auto_traits,negative_impls,min_specialization,rustc_attrs,context_ext,local_waker,type_alias_impl_trait,async_fn_traits,unboxed_closures,allocator_api,marker_trait_attr,with_negative_coherence,associated_type_defaults,unsize,coerce_unsized,const_type_name,ptr_metadata,layout_for_ptr,nonzero_internals,core_intrinsics
 
 # And our CONFIG defines, which the kernel's rustc_cfg doesn't have, not being
 # in its .config: -DCONFIG_FOO=1 is --cfg CONFIG_FOO. The Rust tests them as
@@ -365,7 +379,7 @@ bch-rust-lints = $(filter -W% -A% -D% -F%,$(_rust_flags)) $(bch-rust-lints-extra
 bch-cargo-rustflags = $(filter-out --target=% --edition=% -W% -A% -D% -F%,$(_rust_flags)) \
 	$(modkern_rustflags) $(bch-core-cfgs) @$(bch-rustc-cfg) -Zunstable-options \
 	--sysroot=/dev/null $(bch-rust-L) -Zcrate-attr=no_std \
-	-Zcrate-attr='feature($(rust_allowed_features))' $(bch-rust-externs) $(bch-rust-extern-cfgs) \
+	-Zcrate-attr='feature($(bch-rust-features))' $(bch-rust-externs) $(bch-rust-extern-cfgs) \
 	$(bch-rust-allow-features) $(if $(bch-g2pk-hf),--cfg g2p_extern)
 
 # Where cargo puts what it builds for the target: under its name - a target

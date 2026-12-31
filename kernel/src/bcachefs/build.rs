@@ -28,6 +28,10 @@ fn main() {
     if rustc_version() >= (1, 97) {
         println!("cargo::rustc-cfg=bch_return_address");
     }
+    // What the kernel lacks: Makefile.rust.
+    println!("cargo::rustc-check-cfg=cfg(PAVO_NO_MOUNT_LONGTERM)");
+    println!("cargo::rustc-check-cfg=cfg(PAVO_INIT_TIMER_KEY)");
+    println!("cargo::rustc-check-cfg=cfg(PAVO_WRITE_BEGIN_FILE)");
     // The module's version, which an external module build gives it.
     println!("cargo::rustc-check-cfg=cfg(bch_version)");
     println!("cargo:rerun-if-changed=build_config.rs");

@@ -86,7 +86,8 @@ fn kept_whole(sections: &str) -> BTreeSet<&str> {
         let code_or_data = ["text", "rodata", "data", "bss"].iter().any(|k| {
             name.strip_prefix('.').and_then(|n| n.strip_prefix(k)).is_some_and(|r| r.is_empty() || r.starts_with('.'))
         });
-        (!flags.is_empty() && !flags.contains('L') &&
+        // an annotation's may have no flags: .discard.retpoline_safe, before 6.15
+        (!flags.contains('L') &&
          ((flags.contains('A') && !code_or_data) || name.starts_with(".discard."))).then_some(name)
     }).collect()
 }

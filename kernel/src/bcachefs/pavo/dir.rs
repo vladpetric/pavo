@@ -350,7 +350,10 @@ unsafe fn move_name(fs: &PavoFs, old: *mut c::dentry, new: *mut c::dentry, flags
 unsafe fn moved(old: *mut c::dentry, new: *mut c::dentry, flags: u32) {
     unsafe {
         if flags & c::RENAME_EXCHANGE != 0 {
-            c::d_exchange(old, new)
+            #[cfg(linux_ge = "7.0")]
+            c::d_exchange(old, new);
+            #[cfg(not(linux_ge = "7.0"))]
+            c::rust_d_exchange(old, new)
         } else {
             c::d_move(old, new)
         }

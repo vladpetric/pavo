@@ -27,6 +27,10 @@
 //! call site, as the kernel crate's.
 
 use crate::c;
+#[cfg(PAVO_INIT_TIMER_KEY)]
+use c::init_timer_key as timer_init_key;
+#[cfg(not(PAVO_INIT_TIMER_KEY))]
+use c::timer_init_key;
 use crate::util::alloc::AllocError;
 use crate::util::ffi::Opaque;
 use cstruct_macros::stable_enum;
@@ -352,7 +356,7 @@ impl RawDelayedWork {
                 let dwork = slot.cast::<c::delayed_work>();
                 c::init_work_with_key(&raw mut (*dwork).work, Some(func), false,
                                       name.as_ptr().cast(), key.as_ptr());
-                c::timer_init_key(&raw mut (*dwork).timer, Some(c::delayed_work_timer_fn),
+                timer_init_key(&raw mut (*dwork).timer, Some(c::delayed_work_timer_fn),
                                   c::TIMER_IRQSAFE, timer_name.as_ptr().cast(), timer_key.as_ptr());
                 Ok(())
             })

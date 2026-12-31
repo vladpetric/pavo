@@ -28,6 +28,7 @@ use core::marker::PhantomData;
 use core::ops;
 
 pub mod delay;
+#[cfg(linux_ge = "6.16")]
 pub mod hrtimer;
 
 /// The number of nanoseconds per microsecond.

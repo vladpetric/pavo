@@ -16,7 +16,7 @@ printf '%s\n' '*.o' 'out/' > "$D/rules"
 # the root, where the spill has its directory for a while
 state() {
     (cd "$1" && find . -path ./.pavo -prune -o -path ./lost+found -prune -o \( -name '*.o' -o -path '*/out*' \) -print0 | sort -z |
-        tar --null --no-recursion -T - --numeric-owner --xattrs --xattrs-include='*' --acls --format=posix \
+        tar --null --no-recursion -T - --numeric-owner --xattrs --xattrs-include='*' --xattrs-exclude=security.selinux --acls --format=posix \
             --pax-option=delete=atime,delete=ctime -c 2> /dev/null | sha256sum
      find . -path ./.pavo -prune -o -path ./lost+found -prune -o -path . -o -type d -printf '%p d %m %U:%G %T@\n' \
         -o -printf '%p %y %m %U:%G %s %n %l %T@\n' | sort)
@@ -51,6 +51,12 @@ PY
     got=$(state "$L")
     [[ $got == "$want" ]] || { echo "size=$size: not the same below" >&2; diff <(echo "$want") <(echo "$got") | head -20; exit 1; }
     [[ ! -e $L/.pavo ]]
+    # the label that SELinux, if it's there, gives what's made in that place
+    if [[ -e /sys/fs/selinux/enforce ]]; then
+        touch -r "$L/src" "$D/when"; touch "$L/src/made"; label=$(stat -c %C "$L/src/1.o")
+        [[ $label == "$(stat -c %C "$L/src/made")" ]] || { echo "size=$size: labelled $label"; exit 1; }
+        rm "$L/src/made"; touch -r "$D/when" "$L/src"
+    fi
     [[ $(du -k "$L/out/sparse" | cut -f1) -lt 100 ]]
     mount -t pavofs -o "rules=$D/rules,size=$size" "$L" "$M"
     [[ $(state "$M") == "$want" ]]

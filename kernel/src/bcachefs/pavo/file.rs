@@ -111,6 +111,18 @@ unsafe fn opened_below<'a>(file: *mut c::file) -> Option<&'a Open> {
     unsafe { open_slot(file).load(Acquire).as_ref() }
 }
 
+/// Where @file's reads have got to.
+///
+/// # Safety
+/// @file is open.
+#[inline(always)]
+unsafe fn read_to(file: *mut c::file) -> *mut i64 {
+    #[cfg(linux_ge = "7.0")]
+    unsafe { &raw mut (*file).__bindgen_anon_3.f_ra.prev_pos }
+    #[cfg(not(linux_ge = "7.0"))]
+    unsafe { c::rust_read_to(file) }
+}
+
 /// @file's Open, made if it has none.
 ///
 /// # Safety
@@ -122,7 +134,7 @@ unsafe fn open_of<'a>(file: *mut c::file) -> Result<&'a Open, Errno> {
         }
         let real = open_below(file)?;
         // it goes on where rust_pavo_read_cached() has read to
-        (*real.0.as_ptr()).__bindgen_anon_3.f_ra.prev_pos = (*file).__bindgen_anon_3.f_ra.prev_pos;
+        *read_to(real.0.as_ptr()) = *read_to(file);
         let new = KBox::into_raw(new_open(real)?);
         // or another thread's, that was faster
         Ok(&*match open_slot(file).compare_exchange(core::ptr::null_mut(), new, AcqRel, Acquire) {
@@ -244,22 +256,46 @@ unsafe fn dentry_of(file: *mut c::file) -> *mut c::dentry {
     unsafe { crate::os::file::File::from_raw(file) }.dentry()
 }
 
+/// What's been done for a write that found no room.
+struct Full {
+    went:  u64,
+    /// How often others are to make way yet
+    tries: u32,
+}
+
+impl Full {
+    fn of(fs: &super::PavoFs) -> Self {
+        Full { went: went(fs), tries: 100 }
+    }
+}
+
 /// Whether what failed with @e can be tried again: @file's contents had no
-/// room in RAM, and are below now.
+/// room in RAM, and are below now; or, if a mapping keeps them there, others'
+/// may have gone.
 ///
 /// # Safety
 /// @file is an open file of ours, its inode locked, and nobody is Reading it
 /// here.
-unsafe fn overflowed(file: *mut c::file, e: Errno, seen: &mut u64) -> bool {
+unsafe fn overflowed(file: *mut c::file, e: Errno, full: &mut Full) -> bool {
     if ram::is_full(e) {
         share::full();
         // it may be what's gone, and still below, that takes the room there
         let inode = unsafe { (*file).f_inode };
-        if let Some(q) = &unsafe { fs_of(inode) }.queue && q.make_room(core::ptr::null_mut(), seen) {
+        if let Some(q) = &unsafe { fs_of(inode) }.queue && q.make_room(core::ptr::null_mut(), &mut full.went) {
             return true;
         }
     }
-    ram::is_full(e) && unsafe { content::overflow(fs_of((*file).f_inode), (*file).f_inode, lower_dentry(dentry_of(file)), false) }.is_ok()
+    if !ram::is_full(e) {
+        return false;
+    }
+    match unsafe { content::overflow(fs_of((*file).f_inode), (*file).f_inode, lower_dentry(dentry_of(file)), false) } {
+        Ok(_) => true,
+        Err(Errno::EXDEV) if full.tries > 0 => {
+            full.tries -= 1;
+            share::others_make_way()
+        }
+        Err(_) => false,
+    }
 }
 
 /// The file below @file, which has any flags fcntl(2) has changed in @file
@@ -304,6 +340,12 @@ unsafe extern "C" fn accessed(file: *mut c::file) {
     }
 }
 
+#[cfg(not(linux_ge = "7.0"))]
+unsafe extern "C" fn end_write(file: *mut c::file, _pos: i64, _ret: isize) {
+    unsafe { refresh((*file).f_inode) }
+}
+
+#[cfg(linux_ge = "7.0")]
 unsafe extern "C" fn end_write(iocb: *mut c::kiocb, _ret: isize) {
     unsafe { refresh((*(*iocb).ki_filp).f_inode) }
 }
@@ -311,9 +353,38 @@ unsafe extern "C" fn end_write(iocb: *mut c::kiocb, _ret: isize) {
 unsafe fn ctx(file: *mut c::file) -> c::backing_file_ctx {
     c::backing_file_ctx {
         cred:      unsafe { fs_of((*file).f_inode) }.lower.cred(),
+        #[cfg(not(linux_ge = "7.0"))]
+        user_file: file,
         accessed:  Some(accessed),
         end_write: Some(end_write),
     }
+}
+
+/// Where a splice to or from the file below is, for the VFS to move on.
+#[cfg(linux_ge = "7.0")]
+#[inline(always)]
+fn splice_pos(iocb: &mut c::kiocb) -> *mut c::kiocb {
+    iocb
+}
+#[cfg(not(linux_ge = "7.0"))]
+fn splice_pos(iocb: &mut c::kiocb) -> *mut i64 {
+    &mut iocb.ki_pos
+}
+
+/// @ctx to be told as much, and as, @to is.
+///
+/// # Safety
+/// @to is live.
+#[inline(always)]
+unsafe fn asked_as(ctx: &mut c::dir_context, to: *mut c::dir_context) {
+    #[cfg(linux_ge = "7.0")]
+    unsafe {
+        ctx.count = (*to).count;
+        ctx.dt_flags_mask = (*to).dt_flags_mask;
+    }
+    // each stops by itself
+    #[cfg(not(linux_ge = "7.0"))]
+    let _ = (ctx, to);
 }
 
 /// An inode of ours, locked for a write to it: inode_lock().
@@ -501,16 +572,16 @@ impl StackFileOps for DirFile {
             open.rest = None;
             let mut told = Told { ctx: core::mem::zeroed(), to: ctx, n: 0, full: false };
             told.ctx.actor = Some(Told::add);
-            told.ctx.count = (*ctx).count;
-            told.ctx.dt_flags_mask = (*ctx).dt_flags_mask;
+            asked_as(&mut told.ctx, ctx);
             let ret = list(file, (&raw mut told).cast(), real, others);
             (*ctx).pos = told.ctx.pos;
             ret?;
             if told.full {
                 let mut all = Rest { ctx: core::mem::zeroed(), names: Vec::new(), each: Vec::new(), err: None };
                 all.ctx.actor = Some(Rest::add);
-                all.ctx.count = i32::MAX;
-                all.ctx.dt_flags_mask = (*ctx).dt_flags_mask;
+                asked_as(&mut all.ctx, ctx);
+                #[cfg(linux_ge = "7.0")]
+                { all.ctx.count = i32::MAX }
                 let ret = list(file, (&raw mut all).cast(), real, others);
                 if ret.is_err() || all.err.is_some() {
                     // no memory for it: from where it is, then
@@ -684,8 +755,7 @@ impl Listing {
                 pos, full: false, some: false,
             };
             l.ctx.actor = Some(Self::add);
-            l.ctx.count = (*to).count;
-            l.ctx.dt_flags_mask = (*to).dt_flags_mask;
+            asked_as(&mut l.ctx, to);
             (*real).f_pos = (*to).pos & POS;
             let ret = c::iterate_dir(real, (&raw mut l).cast());
             (*to).pos = l.ctx.pos | pos;
@@ -749,8 +819,7 @@ impl Batch {
             let dentry = crate::os::file::File::from_raw(file).dentry();
             let mut b = Batch { ctx: core::mem::zeroed(), dir: (*file).f_inode, names: Vec::new(), each: Vec::new(), err: None, some: false };
             b.ctx.actor = Some(Self::add);
-            b.ctx.count = (*to).count;
-            b.ctx.dt_flags_mask = (*to).dt_flags_mask;
+            asked_as(&mut b.ctx, to);
             (*real).f_pos = (*to).pos;
             ret_to_result_void(c::iterate_dir(real, (&raw mut b).cast()))?;
             if let (Some(e), true) = (b.err, b.each.is_empty()) {
@@ -928,14 +997,14 @@ impl StackFileOps for DataFile {
             // past the end leaves a hole
             let hole = (*iocb).ki_pos > c::i_size_read((*file).f_inode);
             let mut done = 0;
-            let mut seen = went(fs_of((*file).f_inode));
+            let mut full = Full::of(fs_of((*file).f_inode));
             loop {
                 let in_ram = fs.in_ram(content(dentry_of(file)));
                 let ret = ret_len(real(file).map(|real| {
                     c::backing_file_write_iter(real, iter, iocb, (*iocb).ki_flags, &mut ctx(file))
                 }));
                 if !in_ram {
-                    if let (Some(e), Some(q)) = (Errno::from_ret(ret as i64), &fs.queue) && ram::is_full(e) && q.make_room(core::ptr::null_mut(), &mut seen) {
+                    if let (Some(e), Some(q)) = (Errno::from_ret(ret as i64), &fs.queue) && ram::is_full(e) && q.make_room(core::ptr::null_mut(), &mut full.went) {
                         continue;
                     }
                     return if ret < 0 && done > 0 { done } else { done + ret };
@@ -951,7 +1020,7 @@ impl StackFileOps for DataFile {
                     }
                     Some(e) if ram::is_full(e) && (*iocb).ki_flags & c::IOCB_NOWAIT as i32 != 0 =>
                         return if done > 0 { done } else { Errno::EAGAIN.to_errno() as isize },
-                    Some(e) if overflowed(file, e, &mut seen) => {}
+                    Some(e) if overflowed(file, e, &mut full) => {}
                     Some(_) => return if done > 0 { done } else { ret },
                 }
             }
@@ -970,7 +1039,7 @@ impl StackFileOps for DataFile {
             }
             ret_len(real(file).map(|real| {
                 let mut iocb = sync_kiocb(file, *pos);
-                let ret = c::backing_file_splice_read(real, &mut iocb, pipe, len, flags, &mut ctx(file));
+                let ret = c::backing_file_splice_read(real, splice_pos(&mut iocb), pipe, len, flags, &mut ctx(file));
                 *pos = iocb.ki_pos;
                 ret
             }))
@@ -990,15 +1059,15 @@ impl StackFileOps for DataFile {
                 return e.to_errno() as isize;
             }
             content::crowded(fs_of((*file).f_inode), (*file).f_inode, lower_dentry(dentry_of(file)), *pos, len as i64);
-            let mut seen = went(fs_of((*file).f_inode));
+            let mut full = Full::of(fs_of((*file).f_inode));
             loop {
                 let ret = ret_len(real(file).map(|real| {
                     let mut iocb = sync_kiocb(file, *pos);
-                    let ret = c::backing_file_splice_write(pipe, real, &mut iocb, len, flags, &mut ctx(file));
+                    let ret = c::backing_file_splice_write(pipe, real, splice_pos(&mut iocb), len, flags, &mut ctx(file));
                     *pos = iocb.ki_pos;
                     ret
                 }));
-                if !Errno::from_ret(ret as i64).is_some_and(|e| overflowed(file, e, &mut seen)) {
+                if !Errno::from_ret(ret as i64).is_some_and(|e| overflowed(file, e, &mut full)) {
                     return ret;
                 }
             }
@@ -1079,7 +1148,7 @@ impl StackFileOps for DataFile {
             if mode & !(c::FALLOC_FL_KEEP_SIZE as i32) == 0 {
                 content::crowded(fs_of((*file).f_inode), (*file).f_inode, lower_dentry(dentry_of(file)), offset, len);
             }
-            let mut seen = went(fs_of((*file).f_inode));
+            let mut full = Full::of(fs_of((*file).f_inode));
             loop {
                 let ret = {
                     let real = real(file)?;
@@ -1088,7 +1157,7 @@ impl StackFileOps for DataFile {
                 };
                 refresh((*file).f_inode);
                 match ret {
-                    Err(e) if overflowed(file, e, &mut seen) => {}
+                    Err(e) if overflowed(file, e, &mut full) => {}
                     ret => return ret,
                 }
             }
@@ -1161,7 +1230,7 @@ unsafe fn write_range<R>(file_in: *mut c::file, file_out: *mut c::file, modifies
             let len = len.min(c::i_size_read((*file_in).f_inode));
             content::crowded(fs_of((*file_out).f_inode), (*file_out).f_inode, lower_dentry(dentry_of(file_out)), pos, len);
         }
-        let mut seen = went(fs_of((*file_out).f_inode));
+        let mut full = Full::of(fs_of((*file_out).f_inode));
         loop {
             let ret = {
                 let _reading = Reading::of((*file_in).f_inode);
@@ -1171,7 +1240,7 @@ unsafe fn write_range<R>(file_in: *mut c::file, file_out: *mut c::file, modifies
             };
             refresh((*file_out).f_inode);
             match ret {
-                Err(e) if overflowed(file_out, e, &mut seen) => {}
+                Err(e) if overflowed(file_out, e, &mut full) => {}
                 ret => return ret,
             }
         }

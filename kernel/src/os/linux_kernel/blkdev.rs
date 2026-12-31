@@ -7,7 +7,6 @@ use crate::c;
 use crate::os::kernel::dev_from_kernel;
 use crate::posix::dev::dev_t;
 use crate::util::errno::{Errno, errptr_to_result, ret_to_result_void};
-use crate::os::kobject::Kobject;
 use crate::util::Printbuf;
 use core::ffi::{c_void, CStr};
 use core::ptr::NonNull;
@@ -104,11 +103,6 @@ impl crate::util::ToText for BlockDevice {
     fn to_text(&self, out: &mut Printbuf) {
         out.write_bytes(unsafe { CStr::from_ptr(self.bd_device.kobj.name.cast()) }.to_bytes());
     }
-}
-
-/// Its sysfs directory's kobject.
-pub fn kobj(bdev: &BlockDevice) -> &Kobject {
-    unsafe { Kobject::from_raw((&raw const bdev.bd_device.kobj).cast_mut()) }
 }
 
 /// @path's device, by number: lookup_bdev() - no IO, nothing claimed.

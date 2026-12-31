@@ -61,16 +61,21 @@ pub unsafe fn qstr_name<'a>(q: &c::qstr) -> &'a OsStr {
     OsStr::from_bytes(bytes)
 }
 
-#[cfg(CONFIG_UNICODE)]
-// SAFETY, of the CStatic: immutable, its only parts that aren't Sync pointers
-static CASEFOLD_OPS: crate::types::CStatic<c::dentry_operations> = unsafe {
-    crate::types::CStatic::new(c::dentry_operations {
-        d_hash:    Some(c::generic_ci_d_hash),
-        d_compare: Some(c::generic_ci_d_compare),
-        // zero is NULL, an op not implemented
-        ..::pin_init::zeroed()
-    })
-};
+/// @d's name, as the VFS has it.
+///
+/// # Safety
+/// @d is held for 'a, and isn't renamed meanwhile.
+#[inline(always)]
+pub unsafe fn d_name<'a>(d: *mut c::dentry) -> &'a c::qstr {
+    unsafe {
+        // 6.18 made d_name a const union member, __d_name its writable alias
+        #[cfg(linux_ge = "6.18")]
+        let name = &(*d).__bindgen_anon_1.d_name;
+        #[cfg(not(linux_ge = "6.18"))]
+        let name = &(*d).d_name;
+        name
+    }
+}
 
 /// A dentry whose inode, if it has one, is an I.
 #[rustc_has_incoherent_inherent_impls]
@@ -119,14 +124,7 @@ impl<'a, I> Dentry<'a, I> {
 
     /// name(), as the VFS has it.
     pub fn qstr(&self) -> &'a c::qstr {
-        unsafe {
-            // 6.18 made d_name a const union member, __d_name its writable alias
-            #[cfg(linux_ge = "6.18")]
-            let name = &(*self.raw).__bindgen_anon_1.d_name;
-            #[cfg(not(linux_ge = "6.18"))]
-            let name = &(*self.raw).d_name;
-            name
-        }
+        unsafe { d_name(self.raw) }
     }
 
     /// Drop it, and what's cached under it.
@@ -151,55 +149,6 @@ impl<'a, I> Dentry<'a, I> {
     /// inode_opt()'s.
     fn vfs_inode_opt(&self) -> Option<&'a VfsInode> {
         unsafe { (*self.raw).d_inode.cast::<VfsInode>().as_ref() }
-    }
-
-    /// DCACHE_OP_HASH and DCACHE_OP_COMPARE, set while @inode is casefolded.
-    /// d_lock held.
-    #[cfg(CONFIG_UNICODE)]
-    fn set_casefold_flags<S>(&self, inode: &VfsInode<S>) {
-        let op = c::DCACHE_OP_HASH | c::DCACHE_OP_COMPARE;
-        // SAFETY: referenced; d_flags is written under d_lock, which is held,
-        // and read without it - READ_ONCE(), WRITE_ONCE()
-        unsafe {
-            let p = &raw mut (*self.raw).d_flags;
-            let flags = core::ptr::read_volatile(p);
-            core::ptr::write_volatile(p, if inode.flag(c::S_CASEFOLD) { flags | op } else { flags & !op });
-        }
-    }
-
-    /// Casefolding was turned on or off on this directory: drop its cached
-    /// children, whose names were folded the old way, and use its ops or
-    /// not.
-    pub fn casefold_changed(&self) {
-        #[cfg(CONFIG_UNICODE)]
-        if let Some(dir) = self.vfs_inode_opt().filter(|i| i.is_dir()) {
-            self.shrink_children();
-            let _d_lock = self.d_lock().lock();
-            self.set_casefold_flags(dir);
-        }
-    }
-
-    /// For a directory @inode, before it's this dentry's: the dentry ops that
-    /// fold names, which it uses while @inode is casefolded.
-    pub fn set_casefold_ops<S>(&self, inode: &VfsInode<S>) {
-        #[cfg(CONFIG_UNICODE)]
-        if inode.is_dir() {
-            let _d_lock = self.d_lock().lock();
-            // SAFETY: referenced; d_op is set under d_lock, before the flags
-            // that have it used
-            unsafe { (*self.raw).d_op = &*CASEFOLD_OPS };
-            self.set_casefold_flags(inode);
-        }
-        #[cfg(not(CONFIG_UNICODE))]
-        let _ = inode;
-    }
-}
-
-impl<S, St> VfsInode<S, St> {
-    pub fn casefold_changed(&self) {
-        let Some(d) = NonNull::new(unsafe { c::d_find_alias(self.as_ptr()) }) else { return };
-        unsafe { Dentry::<Any>::borrow_raw(d.as_ptr()) }.casefold_changed();
-        unsafe { c::dput(d.as_ptr()) }
     }
 }
 
@@ -244,19 +193,13 @@ impl<'a, I: IsInode> Dentry<'a, I> {
         unsafe { c::d_instantiate(self.raw, vfs_inode::into_raw(inode)) }
     }
 
-    /// A dentry for @inode, connected or not, as exportfs wants one - its
-    /// casefold ops set, for a directory: d_obtain_alias(), which takes the
-    /// reference. An error, its errno, as an ERR_PTR.
+    /// A dentry for @inode, connected or not, as exportfs wants one:
+    /// d_obtain_alias(), which takes the reference. An error, its errno, as an ERR_PTR.
     pub fn obtain_alias<E: Into<Errno>>(inode: Result<RefGuard<I>, E>) -> *mut c::dentry {
         let inode = match inode {
             Ok(inode) => vfs_inode::into_raw(inode),
             Err(e)    => return err_ptr_of(e),
         };
-        let dentry = unsafe { c::d_obtain_alias(inode) };
-        if errptr_to_result(NonNull::new(dentry).expect("a dentry, or an error")).is_ok() {
-            // SAFETY: the dentry's, which holds the inode's reference
-            unsafe { Dentry::<I>::borrow_raw(dentry).set_casefold_ops(&*inode.cast::<VfsInode>()) };
-        }
-        dentry
+        unsafe { c::d_obtain_alias(inode) }
     }
 }

@@ -59,7 +59,11 @@ impl PosixAcl {
 
     pub(crate) fn count(&self) -> usize {
         // SAFETY: the header, the struct_group the fields are in
+        #[cfg(linux_ge = "7.0")]
         unsafe { (*self.as_raw()).__bindgen_anon_1.hdr.as_ref().a_count as usize }
+        // SAFETY: a live one
+        #[cfg(not(linux_ge = "7.0"))]
+        unsafe { c::rust_posix_acl_count(self.as_raw()) as usize }
     }
 
     /// Its entries, as (tag, perm, id): the id in the initial user namespace,
@@ -90,7 +94,7 @@ impl NewPosixAcl {
     /// @nr entries, to be set: posix_acl_alloc(), with the current scope's
     /// flags.
     pub fn alloc(nr: u32) -> Option<Self> {
-        NonNull::new(unsafe { c::posix_acl_alloc(nr, current_gfp()) }).map(|p| NewPosixAcl(PosixAcl(p)))
+        NonNull::new(unsafe { c::posix_acl_alloc(nr as _, current_gfp()) }).map(|p| NewPosixAcl(PosixAcl(p)))
     }
 
     /// Entry @i set to (@tag, @perm, @id), the id in the initial user

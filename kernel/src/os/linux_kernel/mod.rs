@@ -6,12 +6,8 @@ pub mod alloc_tag;
 pub mod bio;
 pub mod blkdev;
 pub mod caller;
-pub mod checksum;
 pub mod chrdev;
 pub mod compress;
-pub mod crypto;
-#[cfg(CONFIG_DEBUG_FS)]
-pub mod debugfs;
 pub mod dentry;
 pub mod dir_context;
 pub mod export;
@@ -29,10 +25,11 @@ pub mod jump_label;
 pub mod kernel;
 pub mod keyring;
 pub mod kiocb;
-pub mod kobject;
 pub mod kthread;
 pub mod lockdep;
 pub mod lower;
+#[cfg(not(linux_ge = "7.0"))]
+mod lower_old;
 pub mod module;
 #[path = "../module_param.rs"]
 pub mod module_param;
@@ -57,11 +54,9 @@ pub mod slab;
 pub mod spinlock;
 pub mod stacktrace;
 pub mod super_block;
-pub mod sysfs;
 pub mod time;
 pub mod timer;
 pub mod tracepoint;
-pub mod unicode;
 pub mod user_pages;
 pub mod vfs_inode;
 pub mod vm;

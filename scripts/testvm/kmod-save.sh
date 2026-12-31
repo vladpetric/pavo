@@ -39,7 +39,7 @@ for size in 2G 4M; do
     umount "$M"; same "$L" "changed after a remount"
 
     # the disk full: it says so, and everything is as it was
-    install "$helper" /sbin/umount.pavofs
+    install -D "$helper" "$D/umount.pavofs"; rm -f /sbin/umount.pavofs; mv "$D/umount.pavofs" /sbin/
     start; for i in {1..60}; do head -c 500000 /dev/urandom > "$M/out/last$i"; done; want=$(state "$M")
     fallocate -l $(($(df --output=avail -B1 "$L" | tail -1) - (1 << 20))) "$L/ballast" || true
     refused 'no room\|no space' mount -o remount,ro "$M"; same "$M" "refused, with room for some"; [[ ! -e $L/.pavo ]]

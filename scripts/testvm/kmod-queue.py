@@ -60,7 +60,7 @@ try:
     print("the same after ok", flush=True)
 
     # the number it keeps is its own business, and not a copy's
-    p = next(k for k, v in files.items() if v[0] >= 1 << 62); assert os.listxattr(f"{M}/{p}") == [] and "trusted.pavo.ino" in os.listxattr(f"{L}/{p}")
+    p = next(k for k, v in files.items() if v[0] >= 1 << 62); assert set(os.listxattr(f"{M}/{p}")) <= {"security.selinux"} and "trusted.pavo.ino" in os.listxattr(f"{L}/{p}")
     assert refused(lambda: os.getxattr(f"{M}/{p}", "trusted.pavo.ino"), errno.ENODATA) and refused(lambda: os.setxattr(f"{M}/{p}", "trusted.pavo.ino", b"0" * 16), errno.EPERM)
     sh("cp", "-a", f"{L}/{p}", L + "/copy"); assert "trusted.pavo.ino" in os.listxattr(L + "/copy") and os.stat(M + "/copy").st_ino == os.stat(L + "/copy").st_ino != os.stat(f"{M}/{p}").st_ino
     print("its number ok", flush=True)

@@ -22,13 +22,34 @@ no copy of. [What to know](#what-to-know) is short: do read it.
 
 ## Quick start
 
-On Linux **7.0 to 7.4**, x86-64, with your clones in `~/src`, on ext4, XFS, btrfs or ZFS.
+On x86-64, with your clones in `~/src`, on ext4, XFS, btrfs or ZFS. It takes Linux **6.12**, or
+**7.0 to 7.4**, which these have:
+
+| | Linux |
+|---|---|
+| Ubuntu 26.04 | its own, 7.0 |
+| Ubuntu 24.04 | 7.0, from `linux-generic-hwe-24.04` |
+| Debian 13 | its own, 6.12 |
+| Debian 12 | 6.12, from `bookworm-backports` |
+| AlmaLinux 10, and so RHEL 10 | its own, 6.12 |
 
 **1. What it's built with.** On Ubuntu or Debian:
 
 ```sh
 sudo apt install dkms build-essential git python3 curl libclang-dev linux-headers-$(uname -r)
-curl https://sh.rustup.rs -sSf | sh        # Rust, if you don't have it: 1.91 or later
+```
+
+On AlmaLinux (on RHEL, [EPEL](https://docs.fedoraproject.org/en-US/epel/getting-started/) is added in another way):
+
+```sh
+sudo dnf install epel-release
+sudo dnf install dkms gcc make git python3 curl clang-devel kernel-devel-$(uname -r)
+```
+
+And Rust, on each:
+
+```sh
+curl https://sh.rustup.rs -sSf | sh        # if you don't have it: 1.91 or later
 . ~/.cargo/env
 rustup component add rust-src
 ```
@@ -110,6 +131,8 @@ Root mounts by `mount -t pavofs ~/src ~/work`, with `-o size=8G` for another lim
 - Hard links between an ignored file and one that isn't are refused, and so are some renames
   of directories; `mv` copies instead.
 - If there's no room on the disk for what's in RAM, an unmount fails, and all stays mounted.
+- With SELinux, all that's mounted is `unlabeled_t`. That's no matter to users' own programs, but
+  confined ones, such as a web server, may be refused.
 - With Secure Boot, the machine has to trust the key that DKMS signs modules with:
   `sudo mokutil --import /var/lib/dkms/mok.pub`, and a reboot.
 - `sudo ./install.sh --remove` removes all of it but the group.

@@ -153,16 +153,6 @@ impl<T> SuperBlock<T> {
         let ns = unsafe { (*self.as_ptr()).s_user_ns };
         unsafe { c::kuid_has_mapping(ns, uid) && c::kgid_has_mapping(ns, gid) }
     }
-
-    /// Frozen, by @who - writes stopped and what's dirty synced: freeze_super().
-    pub fn freeze(&self, who: c::freeze_holder) -> Result<(), Errno> {
-        ret_to_result_void(unsafe { c::freeze_super(self.as_ptr(), who, core::ptr::null()) })
-    }
-
-    /// freeze()'s undone: thaw_super(). An error is a freeze @who didn't hold.
-    pub fn thaw(&self, who: c::freeze_holder) -> Result<(), Errno> {
-        ret_to_result_void(unsafe { c::thaw_super(self.as_ptr(), who, core::ptr::null()) })
-    }
 }
 
 from_raw! {
@@ -474,7 +464,10 @@ impl<T: FsType> NewSuper<T> {
 
     /// Its dentries' ops, before it has a dentry: set_default_d_op().
     pub fn set_dentry_ops(&self, ops: &'static CStatic<c::dentry_operations>) {
+        #[cfg(linux_ge = "7.0")]
         unsafe { c::set_default_d_op(self.raw(), &**ops) }
+        #[cfg(not(linux_ge = "7.0"))]
+        unsafe { (*self.raw()).s_d_op = &**ops }
     }
 
     /// Its xattr handlers, where XattrHandlers' don't do: a NULL-terminated
@@ -550,16 +543,6 @@ impl<T: FsType> NewSuper<T> {
 
     pub fn set_flags(&self, flags: c_ulong) {
         unsafe { (*self.raw()).s_flags |= flags };
-    }
-
-    /// Its encoding, if @map has one, of the data it owns: which lives until
-    /// kill_sb drops it, after generic_shutdown_super(), the encoding's last
-    /// user.
-    #[cfg(CONFIG_UNICODE)]
-    pub fn set_encoding(&self, map: for<'a> fn(&'a Data<T>) -> Option<&'a crate::os::unicode::UnicodeMap>) {
-        if let Some(p) = map(self.sb().data()).map(|m| m.as_ptr()) {
-            unsafe { (*self.raw()).s_encoding = p.cast() };
-        }
     }
 
     /// Its root, made from @root's reference - d_make_root() - which makes it

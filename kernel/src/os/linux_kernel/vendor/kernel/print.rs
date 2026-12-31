@@ -52,6 +52,7 @@ pub(crate) fn with_formatted<R>(args: fmt::Arguments<'_>, f: impl FnOnce(*const 
 // In this vendored, bundled-into-a-module build the target kernel is CONFIG_RUST=n
 // and never invokes this; `call_printk` formats via `%s` instead. Kept exported to
 // stay close to upstream.
+#[cfg(linux_ge = "6.16")]
 #[expect(clippy::missing_safety_doc)]
 #[export]
 unsafe extern "C" fn rust_fmt_argument(

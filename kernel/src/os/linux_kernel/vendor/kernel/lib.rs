@@ -62,6 +62,7 @@ pub mod cpu;
 // vendored-trim-618-drivermodel: pub mod cpufreq;
 pub mod cpumask;
 pub mod cred;
+#[cfg(linux_ge = "6.16")]
 pub mod debugfs;
 // vendored-trim-618-drivermodel: pub mod device;
 // vendored-trim-618-drivermodel: pub mod device_id;
@@ -128,6 +129,7 @@ pub mod rbtree;
 pub mod revocable;
 pub mod safety;
 // vendored-trim-618-drivermodel: pub mod scatterlist;
+#[cfg(linux_ge = "6.16")]
 pub mod security;
 pub mod seq_file;
 // vendored-trim-618-drivermodel(cfg): #[cfg(CONFIG_RUST_SERIAL_DEV_BUS_ABSTRACTIONS)]
@@ -147,6 +149,7 @@ pub mod types;
 pub mod uaccess;
 // vendored-trim-618-drivermodel(cfg): #[cfg(CONFIG_USB = "y")]
 // vendored-trim-618-drivermodel: pub mod usb;
+#[cfg(linux_ge = "6.16")]
 pub mod workqueue;
 pub mod xarray;
 
