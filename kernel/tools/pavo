@@ -73,6 +73,9 @@ def mount_of(fd):
 
 def mount(user, source, at):
     helper = load("mount_pavofs", os.path.join(here, "mount.pavofs"))
+    # what's being unmounted is looked at when it's gone, and not kept busy
+    with helper.unmounting():
+        pass
     below, source = opened(source, user, "the directory")
     onto, at = opened(at, user, "the mountpoint")
     kind, options = mount_of(below)

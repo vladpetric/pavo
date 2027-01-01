@@ -171,8 +171,6 @@ Root mounts by `mount -t pavofs ~/src ~/work`, with `-o size=8G` for another lim
 - Hard links between an ignored file and one that isn't are refused, and so are some renames
   of directories; `mv` copies instead.
 - If there's no room on the disk for what's in RAM, an unmount fails, and all stays mounted.
-- An unmount saves first. Don't mount again in the same place till it's done: that's refused, and the
-  unmount may then fail too, as busy, with all still mounted.
 - A program that writes to an ignored file by `mmap()` can be killed (SIGBUS) if RAM is full, and
   nothing else in it can go to disk.
 - With SELinux, all that's mounted is `unlabeled_t`. That's no matter to users' own programs, but

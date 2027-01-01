@@ -26,6 +26,10 @@ base=${PAVO_XFS_BASE:-/mnt/xfsbase}
 if [[ -n ${PAVO_KMOD:-} ]]; then
     mkdir -p "$base/$name"
     opts=$opts${PAVO_RULES:+,rules=$PAVO_RULES}
+    # after an unmount that's still saving, as mount.pavofs does, which this goes round
+    mkdir -p /run/pavofs
+    exec 9>> /run/pavofs/updating
+    flock 9
     exec /usr/bin/mount -i -t pavofs -o "dev,suid,lowerdir=$base/$name,$opts" "$name" "$mnt"
 fi
 # PAVO_BIN: the daemon to run (a build next to the installed one);

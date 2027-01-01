@@ -4,7 +4,7 @@ installed by install.sh. Two users are made, and one of them tries what it mustn
 able to: to mount or unmount what's not its own, to have root read or run anything for
 it, and to have a name mean something else by the time that root goes by it.
     kmod-users.py [SECONDS]         of the races"""
-import os, pwd, shutil, stat, subprocess, sys, tempfile, time
+import fcntl, os, pwd, shutil, stat, subprocess, sys, tempfile, time
 
 seconds = float(sys.argv[1]) if len(sys.argv) > 1 else 20
 top = tempfile.mkdtemp(prefix="kmod-users.", dir=os.environ.get("KMOD_TMP", "/var/tmp")); os.chmod(top, 0o755); A, B = "pavo-t-a", "pavo-t-b"
@@ -29,7 +29,7 @@ try:
 
     # what's its own: by a member, and as any mount is
     ok(A, "pavo", "mount", "src", "work"); assert mounts() == [H + "/work"]
-    ok(A, "sh", "-c", "echo 1 > work/app/x.o; echo 2 > work/app/x.c"); assert not os.path.exists(H + "/src/app/x.o") and get(H + "/src/app/x.c") == "2\n"
+    ok(A, "sh", "-c", "echo 1 > work/app/x.o; echo 2 > work/app/x.c"); os.sync(); assert not os.path.exists(H + "/src/app/x.o") and get(H + "/src/app/x.c") == "2\n"
     ok(A, "sh", "-c", "echo '*.c' > work/app/.gitignore"); soon("its rules", lambda: os.path.exists(H + "/src/app/x.o")); ok(A, "sh", "-c", "echo 3 > work/app/y.c; echo '*.o' > work/app/.gitignore; echo 4 > work/app/z.o"); soon("again", lambda: os.path.exists(H + "/src/app/y.c"))
     who = [l.split() for l in subprocess.run(["ps", "-eo", "user:20,args"], stdout=subprocess.PIPE, text=True).stdout.splitlines() if "--serve " + H in l and "sudo" not in l]; assert who and {w[0] for w in who} == {A}, who
     no(A, "PAVO mount already", "pavo", "mount", "src", "work/app"); no(A, "on pavofs", "pavo", "mount", "work/app", "other")
@@ -54,6 +54,20 @@ try:
     rules = [f"/run/pavofs/{f}" for f in os.listdir("/run/pavofs") if f.endswith(".rules")]; assert rules
     for f in rules: assert not os.stat(f).st_mode & 0o077 and "root:" not in get(f) and "$" not in get(f), f
     ok(A, "pavo", "umount", "work"); print("nothing gained ok", flush=True)
+
+    # mounted again while it's still being unmounted: it waits, and neither fails
+    def unmounts():
+        """Whether an unmount has its lock."""
+        with open("/run/pavofs/updating", "a") as f:
+            try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB); return False
+            except BlockingIOError: return True
+    for k in range(12):
+        ok(A, "pavo", "mount", "src", "work"); ok(A, sys.executable, "-c", f"for i in range(60000): open('work/app/%d.o' % i, 'w').write('{k}')")
+        p = subprocess.Popen(["umount", H + "/work"]) if k % 2 else subprocess.Popen([sys.executable, "-c", "import sys, subprocess; sys.exit(subprocess.run(['setpriv', '--reuid', sys.argv[1], '--regid', sys.argv[2], '--init-groups', 'pavo', 'umount', 'work'], cwd=sys.argv[3]).returncode)", str(pwd.getpwnam(A).pw_uid), str(pwd.getpwnam(A).pw_gid), H])
+        while p.poll() is None and not unmounts(): time.sleep(.001)
+        assert p.poll() is None, "unmounted before anything could be tried"; time.sleep(k // 2 * .02); ok(A, "pavo", "mount", "src", "work"); assert p.wait() == 0, "not unmounted"
+        assert mounts() == [H + "/work"] and all(get(f"{H}/src/app/{i}.o") == str(k) for i in range(0, 60000, 97)); ok(A, "pavo", "umount", "work")
+    print("mounted again ok", flush=True)
 
     # a path that's another's from one moment to the next: with a mount of theirs there
     sh("mount", "-t", "pavofs", O + "/src", O + "/work"); os.mkdir(O + "/work/keep"); open(O + "/work/app/b.o", "w").write("theirs"); before = [l for l in open("/proc/self/mountinfo") if f" {O}/work " in l]
