@@ -139,6 +139,16 @@ cd ~/work/some-project   && export VCACHE_ROOTS=$PWD=some-project && make
 cd ~/work/some-project-2 && export VCACHE_ROOTS=$PWD=some-project && make
 ```
 
+**5. Faster switches between branches.** git writes a checkout's files one after another, unless
+it's told to use all cores:
+
+```sh
+git config --global checkout.workers 0      # git 2.32 or later
+```
+
+That's git's own setting, and helps without PAVO too. From Linux 6.6 to 6.12, 40,000 files, a
+switch in PAVO took 2.0 s with it, on 20 CPUs, and 4.7 s without.
+
 ## Who may mount
 
 `install.sh` makes a group, `pavo`, and puts you in it. For anybody else:

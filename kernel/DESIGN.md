@@ -479,6 +479,35 @@ remembers which rules are for names in it. They went from 490 million cycles to 
 all that PAVO adds from 2,628 to 2,328, of ext4's 17,300. The rest is in no one place: an
 inode and a dentry of ours for each below, made, looked up, locked and freed.
 
+git makes the files by itself, one after another, or by several processes at once, if
+`checkout.workers` says so. Seconds, VM 1 (20 CPUs), medians of 3 or more each way, the modes
+taking turns, `git status` before each:
+
+| | 1 worker | 16 | 0: one for each CPU |
+|---|---|---|---|
+| ext4 | 4.08, 3.95 | 1.69, 1.73 | 1.67, 1.71 |
+| PAVO | 4.88, 4.59 | 2.00, 2.01 | 1.96, 2.01 |
+| PAVO, later | 3.85, 3.65 | 1.45, 1.33 | 1.42, 1.31 |
+
+Without the `git status`, a checkout that soon after another takes up to twice as long, on ext4
+too: git reads the files again that are as old, to the second, as its index.
+
+Where it goes, with 16:
+
+| | ext4 | PAVO | PAVO, later |
+|---|---|---|---|
+| the index, and the trees compared | 0.15-0.17 | 0.16-0.20 | 0.17-0.18 |
+| old files removed, by one process | 0.76-0.87 | 1.01-1.12 | 0.39-0.53 |
+| new ones unpacked and written, by all | 0.51-0.65 | 0.59-0.69 | 0.58-0.69 |
+| starting those, and the new index | 0.13-0.14 | 0.13-0.14 | 0.13-0.14 |
+
+Tried, and not kept: our inodes looked up without the lock that all filesystems' have in
+common (find_inode_rcu()). A twentieth of the CPUs' time went to waiting for it, but without that
+nothing got faster, by 1 worker, 16, or 16 processes that make and remove files.
+
+So with `later` most of what's left is git's, and unpacking is the largest part: less than that
+takes files that are only unpacked when they're read, and git to say which those are.
+
 ### Folios
 
 The tmpfs is mounted with huge=within_size: its folios are as large as the file
