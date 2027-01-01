@@ -2,7 +2,9 @@
 """PAVO for who isn't root, but in the group pavo:
     pavo mount DIRECTORY MOUNTPOINT     both have to be yours
     pavo umount MOUNTPOINT              one that you mounted so
-It runs itself again by sudo, which install.sh lets the group do with this file and
+and for anybody:
+    pavo switch ...                     git switch, faster: pavo-switch
+For the first two it runs itself again by sudo, which install.sh lets the group do with this file and
 no other. As root it trusts nothing that it's given: a directory is opened as the
 user, and what's checked, mounted and unmounted is what was opened, whatever has
 the name by then. What the user's files say, the user's own processes read."""
@@ -145,8 +147,10 @@ def umount(user, at):
 
 def main():
     a = sys.argv[1:]
+    if a[:1] == ["switch"]:
+        os.execv(os.path.join(here, "pavo-switch"), ["pavo-switch", *a[1:]])
     if (a[:1], len(a)) not in ((["mount"], 3), (["umount"], 2)):
-        sys.exit("usage: pavo mount DIRECTORY MOUNTPOINT\n       pavo umount MOUNTPOINT")
+        sys.exit("usage: pavo mount DIRECTORY MOUNTPOINT\n       pavo umount MOUNTPOINT\n       pavo switch ...        as git switch")
     if os.geteuid() != 0:
         me = os.path.realpath(__file__)
         r = subprocess.run(["sudo", "-n", "--", me, *a], check=False)

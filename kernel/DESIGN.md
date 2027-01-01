@@ -505,8 +505,50 @@ Tried, and not kept: our inodes looked up without the lock that all filesystems'
 common (find_inode_rcu()). A twentieth of the CPUs' time went to waiting for it, but without that
 nothing got faster, by 1 worker, 16, or 16 processes that make and remove files.
 
-So with `later` most of what's left is git's, and unpacking is the largest part: less than that
-takes files that are only unpacked when they're read, and git to say which those are.
+So with `later` most of what's left is git's. Two ways around that were tried, each by a prototype.
+It replaced the files itself by 16 threads, wrote git's index itself, and went from 6.6 to 6.12 and
+back; medians of 5:
+
+| | git, all workers | all by 16 threads | lazily |
+|---|---|---|---|
+| ext4 | 1.75, 1.80 | 0.99, 0.92 | 0.55, 0.55 |
+| PAVO | 2.06, 2.07 | 0.99, 0.94 | 0.59, 0.57 |
+| PAVO, later | 1.44, 1.37 | 0.93, 0.89 | 0.51, 0.52 |
+| PAVO, and then all files read | 2.31 | 1.25 | 2.08 |
+| PAVO, and then a small build | 26.2 | 25.0 | 24.5 |
+
+Lazily: the new files are made with their sizes only, and filled when they're read (by fanotify's
+FAN_PRE_ACCESS, as for storage that keeps files elsewhere), or in the background, which takes another
+second. What that wins over the threads is 0.4 s, lost again once most files are read. For that it
+takes root, a process that files depend on, and changes in the module. Not kept.
+
+`pavo switch` is the other one, done by git's own commands, so that line endings, links and modes stay
+git's. `read-tree` makes the new index; then 2 `checkout-index` for each CPU, one for each CPU at once,
+replace a share of the files each, on a copy of that index, and note the files' times in it. The
+copies differ in nothing but those, so their parts go together at the same offsets. Before that, git is asked
+what's been touched or staged, and each file is looked at once more. Whatever isn't the plain case is `git switch`'s, with
+nothing changed yet. In seconds, medians of 3:
+
+| | git, 1 worker | all workers | `pavo switch` |
+|---|---|---|---|
+| ext4 | 4.26, 4.11 | 1.76, 1.82 | 1.33, 1.30 |
+| PAVO | 4.93, 4.71 | 2.09, 2.15 | 1.37, 1.34 |
+| PAVO, later | 3.93, 3.76 | 1.46, 1.35 | 1.51, 1.32 |
+
+About 0.65 of it is writing the files, 0.35 asking git. What git would see has to be seen here too: a file
+that's edited in the second that it was written in, to the same size, has the times and size that the
+index has, to the second. git compares contents then, if the index is of that second as well. Here the
+index may be of the next, so the files are compared with it to the nanosecond at the end, and git is told to
+read those that differ.
+
+`scripts/testvm/switch.py` has it and `git switch` do the same on two copies, in some 60 cases and
+others at random, and compares files, index, status, reflog, output and exit status. It also has writers fail,
+files change at the worst moments, and signals at any: git leaves files missing then, and this doesn't.
+13 versions of it, each without one of the checks, all failed there.
+
+Linux 7.3.10 stopped once under the prototype, with 20 CPUs: a CPU looked for ever for a free ID in
+mm_get_cid(), in clone(), when a process had more threads than there are CPUs. None of ours is in that
+trace. Hence processes here, and not threads.
 
 ### Folios
 

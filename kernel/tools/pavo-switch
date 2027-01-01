@@ -1,0 +1,449 @@
+#!/usr/bin/python3 -I
+"""git switch, faster where many files change:
+    pavo switch [-q] BRANCH     or -, or any other arguments of git switch
+Git removes the old files one by one, and then has several processes write the new
+ones. Here each process does both for its share: git checkout-index, on a copy of the
+new index that git read-tree has made. What each says of its files' times is put
+together as the index, at the same offsets, as the copies differ in nothing else.
+
+This is for the plain case: from a branch to another that's here, when nothing that
+changes has been touched, and nothing is in the way. Whatever else there is, git
+switch does, as always, and nothing has been changed before it. From when files are
+being changed on, a signal waits until that's done; and if they can't be written,
+the old ones are put back."""
+import hashlib
+import os
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+MANY = 1000             # changes; with fewer it isn't worth it
+TICK = 20_000_000       # file times are as coarse as the kernel's
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+CPUS = os.cpu_count() or 1
+DONE, CHANGED = 0, 3    # what a part of ours exits with
+
+
+class Plain(Exception):
+    """This one is for git switch."""
+
+
+class Switch:
+    def __init__(self, args):
+        self.asked, self.held = [], []
+        self.attributes = os.path.join(os.environ.get("XDG_CONFIG_HOME") or "~/.config", "git/attributes")
+        self.quiet = args[:1] in (["-q"], ["--quiet"])
+        names = args[self.quiet:]
+        if len(names) != 1 or names[0].startswith("-") and names[0] != "-":
+            raise Plain
+        self.name = names[0]
+
+    # git, asked
+
+    def git(self, *args, index=None):
+        env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", **({"GIT_INDEX_FILE": index} if index else {})}
+        p = subprocess.Popen(["git", "-c", "index.skipHash=true", *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, env=env)
+        self.asked.append(p)
+        return p
+
+    @staticmethod
+    def answer(p):
+        out = p.communicate()[0]
+        if p.returncode:
+            raise Plain
+        return out
+
+    def said(self, *args):
+        return os.fsdecode(self.answer(self.git(*args))).strip()
+
+    def give_back(self):
+        """What others would wait for, or find."""
+        for p in self.asked:
+            if p.poll() is None:
+                p.terminate()
+                p.wait()
+        while self.held:
+            path = self.held[-1]
+            if os.path.isdir(path):
+                shutil.rmtree(path, ignore_errors=True)
+            elif os.path.lexists(path):
+                os.unlink(path)
+            self.held.pop()
+
+    def hold(self, make):
+        """What MAKE makes, for give_back(): no signal comes between the two."""
+        was = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+        try:
+            self.held.append(make())
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, was)
+        return self.held[-1]
+
+    # whether it's the plain case
+
+    def where(self):
+        if {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"} & set(os.environ):
+            raise Plain
+        says = self.said("rev-parse", "--show-toplevel", "--absolute-git-dir", "--show-object-format", "--verify", "HEAD^{commit}").split("\n")
+        if len(says) != 4 or says[2] != "sha1":
+            raise Plain
+        self.top, self.dir, _, self.head = says
+        # git refuses, or clears away
+        if any(os.path.lexists(os.path.join(self.dir, x)) for x in ("MERGE_HEAD", "MERGE_MSG", "SQUASH_MSG", "CHERRY_PICK_HEAD", "REVERT_HEAD",
+                                                                    "rebase-merge", "rebase-apply", "BISECT_LOG", "index.lock")):
+            raise Plain
+        self.hook = self.said("rev-parse", "--path-format=absolute", "--git-path", "hooks/post-checkout")
+        self.was = self.said("symbolic-ref", "--short", "HEAD")
+        if self.name == "-":
+            self.name = self.said("rev-parse", "--abbrev-ref", "@{-1}")
+        ref = f"refs/heads/{self.name}"
+        found = self.said("for-each-ref", "--format=%(refname)%00%(objectname)%00%(worktreepath)%00%(upstream)", ref).split("\0")
+        if len(found) != 4 or found[0] != ref or found[2]:
+            raise Plain
+        self.to, self.follows = found[1], found[3]
+        for line in self.said("config", "--list", "-z").split("\0"):
+            key, _, value = line.partition("\n")
+            if value != "false" and key in ("core.fsmonitor", "core.sparsecheckout", "core.ignorecase", "core.precomposeunicode", "core.splitindex",
+                                            "extensions.partialclone", "submodule.recurse", "core.checkstat", "core.worktree"):
+                raise Plain
+            if key == "core.attributesfile":
+                self.attributes = value
+
+    def copied(self, name, data, ns):
+        """An index of ours: git goes by its time, too."""
+        path = os.path.join(self.tmp, name)
+        with open(path, "wb") as f:
+            f.write(data)
+        os.utime(path, ns=(ns, ns))
+        return path
+
+    def look(self):
+        """What changes, and that it can."""
+        trees = self.git("-C", self.top, "diff-tree", "-r", "-z", "--raw", "--no-renames", self.head, self.to)
+        try:
+            raw = trees.communicate(timeout=.03)[0]
+            if raw.count(b"\0") < 2 * MANY:
+                raise Plain
+        except subprocess.TimeoutExpired:
+            raw = None
+        lock = os.path.join(self.dir, "index.lock")
+        index = os.path.join(self.dir, "index")
+        try:
+            s = os.stat(index)
+
+            def make():
+                self.lock = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+                return lock
+            self.hold(make)
+            os.fchmod(self.lock, stat.S_IMODE(s.st_mode))
+            with open(index, "rb") as f:
+                s, old = os.fstat(f.fileno()), f.read()
+        except OSError as e:
+            raise Plain from e
+        if old[:8] != b"DIRC\0\0\0\x02" or any(x.startswith("sharedindex.") for x in os.listdir(self.dir)):
+            raise Plain
+        shm = os.environ.get("PAVO_SWITCH_TMP") or ("/dev/shm" if os.access("/dev/shm", os.W_OK) else None)
+        self.tmp = self.hold(lambda: tempfile.mkdtemp(prefix="pavo-switch.", dir=shm))
+        mine = self.copied("old", old, s.st_mtime_ns)
+        for again in (False, True):
+            self.since = time.time_ns() - TICK
+            # no stale answer for a fresh copy
+            new = shutil.copy2(mine, os.path.join(self.tmp, "new"))
+            made = self.git("-C", self.top, "read-tree", "-m", "-i", self.head, self.to, index=new)
+            touched = self.git("-C", self.top, "diff-files", "--name-only", "-z", index=mine)
+            staged = self.git("-C", self.top, "diff-index", "--cached", "--name-only", "--no-renames", "-z", self.head, index=mine)
+            flags = self.git("-C", self.top, "ls-files", "-v", "-z", index=mine)
+            if raw is None:
+                raw = self.answer(trees)
+            fields = raw.split(b"\0")
+            changes = list(zip(fields[::2], fields[1::2]))
+            paths = {p for _, p in changes}
+            others = set(self.answer(staged).split(b"\0"))
+            for l in self.answer(flags).split(b"\0"):
+                if l[:1] != b"H" and l:
+                    others.add(l[2:])
+                    if l[:1] in b"SsMm":
+                        raise Plain
+            self.answer(made)
+            touched = set(self.answer(touched).split(b"\0"))
+            if not paths.isdisjoint(others) or any(p.endswith(b".gitattributes") for p in touched | others | paths):
+                raise Plain
+            if paths.isdisjoint(touched):
+                break
+            # it may only be that the index doesn't know the files' times
+            if again:
+                raise Plain
+            self.git("-C", self.top, "update-index", "-q", "--refresh", index=mine).wait()
+        self.replaced = [p for h, p in changes if h[1:4] != b"000" and h[8:11] != b"000"]
+        self.gone = [p for h, p in changes if h[8:11] == b"000"]
+        self.added = [p for h, p in changes if h[1:4] == b"000"]
+        self.new = [p for h, p in changes if h[8:11] != b"000"]
+        if not self.new or any(x not in (b"100", b"120", b"000") for h, _ in changes for x in (h[1:4], h[8:11])):
+            raise Plain
+        self.index_new = new
+        self.filters()
+        self.directories()
+
+    def filters(self):
+        """One that's a program may want to be asked for all files at once: git lfs."""
+        here = [l for l in self.answer(self.git("-C", self.top, "ls-files", "-z", "--", ":(glob)**/.gitattributes")).split(b"\0") if l]
+        for path in [*here, os.path.join(os.fsencode(self.dir), b"info/attributes"),
+                     os.fsencode(os.path.expanduser(self.attributes)), b"/etc/gitattributes"]:
+            try:
+                with open(os.path.join(os.fsencode(self.top), path), "rb") as f:
+                    if b"filter" in f.read():
+                        raise Plain
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                raise Plain from e
+
+    def directories(self):
+        """Those of all changes: none is a link, or a file, and none becomes one."""
+        self.dirs = {}
+        gone = set(self.gone)
+        top = os.fsencode(self.top)
+        for path in self.new + self.gone:
+            d = path.rpartition(b"/")[0]
+            while d and d not in self.dirs:
+                try:
+                    self.dirs[d] = stat.S_ISDIR(os.lstat(os.path.join(top, d)).st_mode)
+                    if not self.dirs[d] or not os.access(os.path.join(top, d), os.W_OK | os.X_OK):
+                        raise Plain
+                except FileNotFoundError:
+                    self.dirs[d] = False    # to be made
+                except OSError as e:
+                    raise Plain from e
+                if d in gone:
+                    raise Plain
+                d = d.rpartition(b"/")[0]
+        if not self.dirs.keys().isdisjoint(self.new):
+            raise Plain
+
+    # in parts, each a process
+
+    def parts(self, work, items, n=min(CPUS, 16)):
+        """WORK for each of ITEMS: what the worst of N processes said."""
+        children = []
+        was = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+        for i in range(n):
+            pid = os.fork()
+            if pid == 0:
+                how = 1
+                try:
+                    # what one does about a signal isn't this one's to do
+                    os.chdir(self.top)
+                    how = max([DONE, *map(work, items[i::n])])
+                finally:
+                    os._exit(how)
+            children.append(pid)
+        signal.pthread_sigmask(signal.SIG_SETMASK, was)
+        return max(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) & 0xff for pid in children)
+
+    def as_it_was(self, item):
+        """Nobody has changed this one since git was asked."""
+        path, there = item
+        try:
+            s = os.lstat(path)
+        except FileNotFoundError:
+            return CHANGED if there else DONE
+        return DONE if there and s.st_ctime_ns < self.since and (stat.S_ISREG(s.st_mode) or stat.S_ISLNK(s.st_mode)) else CHANGED
+
+    @staticmethod
+    def remove(path):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        return DONE
+
+    def clear(self, paths):
+        """PATHS gone, and the directories that are left empty."""
+        ok = self.parts(self.remove, paths) == DONE
+        up = set()
+        for p in paths:
+            d = p.rpartition(b"/")[0]
+            while d and d not in up:
+                up.add(d)
+                d = d.rpartition(b"/")[0]
+        for d in sorted(up, reverse=True):
+            full = os.path.join(os.fsencode(self.top), d)
+            try:
+                if full != self.cwd:        # git leaves that, too
+                    os.rmdir(full)
+            except OSError:
+                pass
+        return ok
+
+    # the switch
+
+    def entries(self):
+        """Where the new files are in the index; and the others that have changed so
+        lately that only git's look at their contents tells."""
+        with open(self.index_new, "rb") as f:
+            self.index, when = f.read(), os.fstat(f.fileno()).st_mtime_ns // 10**9
+        index, new = self.index, set(self.new)
+        if index[:8] != b"DIRC\0\0\0\x02":
+            raise Plain
+        late = (when - 2).to_bytes(4, "big")
+        at, self.at, self.late = 12, [], []
+        for _ in range(int.from_bytes(index[8:12], "big")):
+            end = index.index(b"\0", at + 62)
+            name = index[at + 62:end]
+            if name in new:
+                self.at.append((name, at))
+            elif index[at + 8:at + 12] >= late:
+                self.late.append((name, at))
+            at += (end - at + 8) // 8 * 8
+        if [n for n, _ in self.at] != self.new:
+            raise Plain
+
+    def write(self):
+        """The new files, and the index with their times; None if that fails."""
+        n = len(self.new)
+        jobs = min(2 * CPUS, n)
+        cuts = [n * i // jobs for i in range(jobs + 1)]
+        whole, left, running, failed = bytearray(self.index), list(range(jobs)), {}, False
+        ahead = time.time_ns() + 3600 * 10**9       # git needn't look at what it has just written
+        while left or running:
+            while left and len(running) < CPUS and not failed:
+                i = left.pop(0)
+                index = self.copied(f"index.{i}", self.index, ahead)
+                names = os.path.join(self.tmp, f"names.{i}")
+                with open(names, "wb") as f:
+                    f.write(b"\0".join(self.new[cuts[i]:cuts[i + 1]]) + b"\0")
+                with open(names, "rb") as f:
+                    p = subprocess.Popen(["git", "-c", "index.skipHash=true", "-C", self.top, "checkout-index", "-f", "-u", "-z", "--stdin"], stdin=f,
+                                         stdout=subprocess.DEVNULL, env={**os.environ, "GIT_INDEX_FILE": index}, start_new_session=True)
+                running[p.pid] = (p, i, index)
+            if failed and not running:
+                break
+            pid, status = os.wait()
+            p, i, index = running.pop(pid)
+            p.returncode = os.waitstatus_to_exitcode(status)
+            with open(index, "rb") as f:
+                data = f.read()
+            os.unlink(index)
+            start, end = self.at[cuts[i]][1], self.at[cuts[i + 1]][1] if cuts[i + 1] < n else None
+            if end is None:
+                name, at = self.at[-1]
+                end = at + (62 + len(name) + 8) // 8 * 8
+            if p.returncode or len(data) != len(whole):
+                failed = True
+                continue
+            whole[start:end] = data[start:end]
+        return None if failed else whole
+
+    def check(self, whole):
+        """A file that somebody has changed since: git is to look at its contents. To the
+        second, its times may be the same."""
+        def same(item):
+            name, at = item
+            e = whole[at:at + 40]
+            try:
+                s = os.lstat(name)
+            except OSError:
+                return DONE     # it's seen to be gone
+            had = [int.from_bytes(e[i:i + 4], "big") for i in (0, 4, 8, 12, 36)]
+            return DONE if had == [s.st_ctime_ns // 10**9 & 0xffffffff, s.st_ctime_ns % 10**9, s.st_mtime_ns // 10**9 & 0xffffffff, s.st_mtime_ns % 10**9,
+                                   s.st_size & 0xffffffff] else CHANGED
+        items = self.at + self.late
+        if self.parts(same, items) != DONE:
+            os.chdir(self.top)
+            for item in items:
+                if same(item) != DONE:
+                    whole[item[1] + 36:item[1] + 40] = bytes(4)
+            os.chdir(self.cwd)
+
+    def back(self):
+        """As before."""
+        self.clear(self.added)
+        self.give_back()
+        names = b"\0".join(self.replaced + self.gone) + b"\0"
+        for how in (["-u"], []):
+            if subprocess.run(["git", "-C", self.top, "checkout-index", "-f", *how, "-z", "--stdin"], input=names, check=False,
+                              start_new_session=True).returncode == 0:
+                return
+        print("pavo switch: not all files could be put back. git status says which", file=sys.stderr)
+
+    def run(self):
+        self.cwd = os.getcwdb()
+        self.where()
+        self.look()
+        self.entries()
+        if self.parts(self.as_it_was, [(p, True) for p in self.replaced + self.gone] + [(p, False) for p in self.added]) != DONE:
+            raise Plain
+        got = []
+        for s in SIGNALS:
+            if signal.getsignal(s) != signal.SIG_IGN:
+                signal.signal(s, lambda number, _: got.append(number))
+        done = False
+        try:
+            if self.clear(self.gone):
+                # by one, as git's processes would trip over each other's
+                for d in {p.rpartition(b"/")[0] for p in self.new}:
+                    os.makedirs(os.path.join(os.fsencode(self.top), d), exist_ok=True)
+                if whole := self.write():
+                    self.check(whole)
+                    whole[-20:] = hashlib.sha1(whole[:-20]).digest()
+                    with open(self.lock, "wb") as f:
+                        f.write(whole)
+                    os.rename(self.held.pop(0), os.path.join(self.dir, "index"))
+                    done = True
+        finally:
+            if not done:
+                self.back()
+                print("pavo switch: the files couldn't be changed, and are as before", file=sys.stderr)
+        if not done:
+            return 1, got
+        self.give_back()
+        code = subprocess.run(["git", "symbolic-ref", "-m", f"checkout: moving from {self.was} to {self.name}", "HEAD", f"refs/heads/{self.name}"],
+                              check=False, start_new_session=True).returncode
+        return code or self.tell(), got
+
+    def tell(self):
+        """What git says then; and its hook."""
+        if not self.quiet:
+            # which looks at the contents of those that only have other times
+            subprocess.run(["git", "--no-pager", "-C", self.top, "diff", "--no-ext-diff", "--no-renames", "--name-status", "HEAD"], check=False)
+            print(f"Switched to branch '{self.name}'", file=sys.stderr, flush=True)
+            if self.follows:
+                lines = self.git("-C", self.top, "status", "--long", "-uno").communicate()[0].split(b"\n")
+                sys.stdout.buffer.write(b"".join(l + b"\n" for l in lines[1:lines.index(b"")]) if b"" in lines else b"")
+                sys.stdout.flush()
+        if os.access(self.hook, os.X_OK):
+            return int(subprocess.run([self.hook, self.head, self.to, "1"], cwd=self.top, stdout=sys.stderr, check=False).returncode != 0)
+        return 0
+
+
+def main():
+    args = sys.argv[1:]
+    try:
+        s = Switch(args)
+
+        def stopped(number, _):
+            s.give_back()
+            signal.signal(number, signal.SIG_DFL)
+            os.kill(os.getpid(), number)
+        for n in SIGNALS:
+            if signal.getsignal(n) != signal.SIG_IGN:
+                signal.signal(n, stopped)
+        try:
+            code, got = s.run()
+        finally:
+            s.give_back()
+    except Plain:
+        fast = [] if subprocess.run(["git", "config", "checkout.workers"], stdout=subprocess.DEVNULL, check=False).returncode == 0 else ["-c", "checkout.workers=0"]
+        os.execvp("git", ["git", *fast, "switch", *args])
+    if got:
+        signal.signal(got[0], signal.SIG_DFL)
+        os.kill(os.getpid(), got[0])
+    sys.exit(code)
+
+
+main()

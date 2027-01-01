@@ -139,15 +139,31 @@ cd ~/work/some-project   && export VCACHE_ROOTS=$PWD=some-project && make
 cd ~/work/some-project-2 && export VCACHE_ROOTS=$PWD=some-project && make
 ```
 
-**5. Faster switches between branches.** git writes a checkout's files one after another, unless
-it's told to use all cores:
+**5. Faster switches between branches:**
+
+```sh
+pavo switch some-branch         # instead of git switch some-branch
+```
+
+git removes a checkout's old files one by one, and writes the new ones one by one too, unless it's
+told otherwise. This does both on all cores. git still says what changes and writes each file, and
+the result is the same. From Linux 6.6 to 6.12, 40,000 files, on 20 CPUs, in seconds:
+
+| | in PAVO | on ext4 |
+|---|---|---|
+| `git switch` | 4.8 | 4.2 |
+| with `checkout.workers` 0 | 2.1 | 1.8 |
+| `pavo switch` | 1.4 | 1.3 |
+
+It works outside of PAVO's mounts as well, and for anybody. It's for going to a branch that you have,
+where at least 1,000 files change. All else goes to `git switch` itself, with the same arguments:
+changed files in the way, `-c`, Git LFS and other filters, sparse checkouts, submodules that change.
+
+For `git checkout`, `git switch`, and what else runs them, there's git's own setting:
 
 ```sh
 git config --global checkout.workers 0      # git 2.32 or later
 ```
-
-That's git's own setting, and helps without PAVO too. From Linux 6.6 to 6.12, 40,000 files, a
-switch in PAVO took 2.0 s with it, on 20 CPUs, and 4.7 s without.
 
 ## Who may mount
 

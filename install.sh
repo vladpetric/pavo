@@ -69,7 +69,7 @@ for k in /lib/modules/*/build/Makefile; do
 done
 
 "$here/kernel/tools/install.sh"
-install -m 755 "$here/kernel/tools/pavo" $lib/
+install -m 755 "$here/kernel/tools/pavo" "$here/kernel/tools/pavo-switch" $lib/
 ln -sf $lib/pavo /usr/local/bin/pavo
 getent group pavo > /dev/null || groupadd --system pavo
 new=$(mktemp)
